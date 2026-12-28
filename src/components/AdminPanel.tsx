@@ -1428,10 +1428,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-extrabold text-[#132a1c]">
-                    DuitNow, Touch &apos;n Go &amp; Malaysia Gateways ({gateways.length})
+                    Self-Hosted QR Payment Gateways ({gateways.length})
                   </h2>
                   <p className="text-[11px] text-[#5c7264]">
-                    Upload your real QR code or enter DuitNow/TNG/Bank details. Dynamic RM amount auto-fills when users scan!
+                    100% self-hosted (no third-party redirects). Change your QR, logo, or account anytime—users scan with auto-filled RM amount, orders stay Pending until you click Approve in Requests (instant live wallet credit).
                   </p>
                 </div>
                 <button
@@ -1442,12 +1442,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       id: `gw-${Date.now()}`,
                       name: 'Boost / GrabPay QR',
                       provider: 'boost',
-                      subtitle: 'Instant Malaysia eWallet QR · Auto-Amount',
-                      accountName: 'RGF ROYAL GOAT FARM SDN BHD',
-                      accountNumber: '01128495520',
-                      bankName: 'Boost / DuitNow MY',
+                      subtitle: 'Self-Hosted Malaysia QR · Auto-Amount',
+                      accountName: 'RGF ROYAL FARM',
+                      accountNumber: '120156849462',
+                      bankName: 'DuitNow National QR (MY)',
                       duitnowPayload: '',
-                      qrImageSrc: '',
+                      qrImageSrc: LOGOS.chowQrImg,
                       preferDynamicAmountQr: true,
                       enabled: true
                     });

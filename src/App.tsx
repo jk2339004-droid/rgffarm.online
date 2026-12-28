@@ -2177,7 +2177,7 @@ export default function App() {
         return;
       }
       // Open dedicated Payment Process Page with QR, countdown timer & auto-filled amount
-      const orderId = `RGF-${Date.now().toString().slice(-6)}`;
+      const orderId = `RGF-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
       setPendingPaymentOrder({
         orderId,
         amount: val,
@@ -7886,7 +7886,7 @@ export default function App() {
                       <div className="pt-1 border-t border-[#bbf7d0] flex items-center justify-between text-[10px] font-bold">
                         <span className="truncate">Auto-Fill QR · Zero Fee</span>
                         <span className="whitespace-nowrap shrink-0">
-                          {siteConfig.requireDepositApproval ? 'Admin / Webhook Verify' : 'Instant Approve'}
+                          {siteConfig.requireDepositApproval ? 'Self-Hosted QR · Admin Verify' : 'Instant Approve'}
                         </span>
                       </div>
 

@@ -1160,18 +1160,106 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
           </div>
         </div>
 
-        {/* Minimal Footer Actions (Noisy receipt drawer & telemetry hidden per user feedback) */}
+        {/* Clean 3-Step Guide + Optional Receipt / Reference Proof */}
         {!isExpired && (
-          <div className="space-y-1.5 pt-0.5">
+          <div className="space-y-2 pt-0.5">
             {!hasLiveHostedRedirect && (
-              <button
-                type="button"
-                disabled={isExpired || paymentPhase !== 'idle'}
-                onClick={() => void handleSubmitPaidProof()}
-                className="w-full min-h-[42px] rounded-xl bg-[#edf6ef] hover:bg-[#dcfce7] border border-[#b8dfc0] text-[#14532d] text-xs font-extrabold transition"
-              >
-                Already Paid? Notify Admin (RM {amount.toFixed(2)})
-              </button>
+              <>
+                <div className="grid grid-cols-3 gap-1.5 text-center bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-2 text-[10px] font-bold text-[#3f5949]">
+                  <div>
+                    <span className="inline-flex w-4 h-4 rounded-full bg-[#ed3068] text-white text-[9px] font-black items-center justify-center mr-1">
+                      1
+                    </span>
+                    Scan / Save QR
+                  </div>
+                  <div>
+                    <span className="inline-flex w-4 h-4 rounded-full bg-[#ed3068] text-white text-[9px] font-black items-center justify-center mr-1">
+                      2
+                    </span>
+                    Pay RM {amount.toFixed(0)}
+                  </div>
+                  <div>
+                    <span className="inline-flex w-4 h-4 rounded-full bg-[#16a34a] text-white text-[9px] font-black items-center justify-center mr-1">
+                      3
+                    </span>
+                    Tap Paid Below
+                  </div>
+                </div>
+
+                <div className="bg-white border border-[#cde0d1] rounded-xl overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowOptionalProof((prev) => !prev)}
+                    className="w-full px-3 py-2 flex items-center justify-between text-[11px] font-bold text-[#3f5949] hover:bg-[#f7f9f5] transition"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <FileImage className="w-3.5 h-3.5 text-[#15803d]" />
+                      <span>
+                        {receiptImage || referenceNote.trim()
+                          ? 'Payment Proof Attached (Tap to edit)'
+                          : 'Add Ref No. / Receipt Screenshot (Optional)'}
+                      </span>
+                    </span>
+                    {showOptionalProof ? (
+                      <ChevronUp className="w-4 h-4 text-[#5c7264]" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 text-[#5c7264]" />
+                    )}
+                  </button>
+
+                  {showOptionalProof && (
+                    <div className="px-3 pb-3 pt-1 space-y-2 border-t border-[#e4ece6] text-left">
+                      <input
+                        type="text"
+                        value={referenceNote}
+                        onChange={(e) => setReferenceNote(e.target.value)}
+                        placeholder="Bank / TNG Reference No. (optional)"
+                        className="w-full px-3 py-2 rounded-lg border border-[#cde0d1] bg-[#f7f9f5] text-[11.5px] font-semibold"
+                      />
+                      <input
+                        ref={receiptInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => void handleReceiptFileSelect(e)}
+                        className="hidden"
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={receiptUploading}
+                          onClick={() => receiptInputRef.current?.click()}
+                          className="flex-1 py-2 px-3 rounded-lg bg-[#edf6ef] hover:bg-[#dcfce7] border border-[#b8dfc0] text-[#14532d] text-[11px] font-extrabold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>
+                            {receiptUploading
+                              ? 'Reading...'
+                              : receiptImage
+                              ? 'Change Screenshot'
+                              : 'Upload Receipt'}
+                          </span>
+                        </button>
+                        {receiptImage && (
+                          <img
+                            src={receiptImage}
+                            alt="Receipt preview"
+                            className="w-10 h-10 rounded-lg object-cover border border-[#cde0d1] shrink-0"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isExpired || paymentPhase !== 'idle'}
+                  onClick={() => void handleSubmitPaidProof()}
+                  className="w-full min-h-[44px] rounded-xl bg-[#16a34a] hover:bg-[#15803d] border-b-[3px] border-[#14532d] active:border-b active:translate-y-[1px] text-white text-xs font-extrabold transition"
+                >
+                  Already Paid? Notify Admin (RM {amount.toFixed(2)})
+                </button>
+              </>
             )}
             <button
               type="button"
