@@ -150,7 +150,7 @@ function isAdminDomainRoute(): boolean {
   return cleanPath === '/admin' || cleanPath.endsWith('/admin') || window.location.hash === '#admin';
 }
 
-const TIER_ART_VERSION = 17;
+const TIER_ART_VERSION = 18;
 
 const FIXED_DEPOSIT_PRESETS = ['100', '150', '450', '1350', '4480', '13440', '32400', '65000', '130000'] as const;
 const FIXED_WITHDRAW_PRESETS = ['10', '20', '70', '200', '700', '2000', '7000', '15000', '30000'] as const;
@@ -7884,7 +7884,7 @@ export default function App() {
                         </strong>
                       </div>
                       <div className="pt-1 border-t border-[#bbf7d0] flex items-center justify-between text-[10px] font-bold">
-                        <span className="truncate">Auto-Fill QR · Zero Fee</span>
+                        <span className="truncate">Verified Original QR · Zero Fee</span>
                         <span className="whitespace-nowrap shrink-0">
                           {siteConfig.requireDepositApproval ? 'Self-Hosted QR · Admin Verify' : 'Instant Approve'}
                         </span>

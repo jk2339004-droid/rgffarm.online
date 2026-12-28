@@ -555,15 +555,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           ...prev,
           qrImageSrc: result.imageDataUrl,
           duitnowPayload: result.decodedPayload ? result.decodedPayload : prev.duitnowPayload,
-          preferDynamicAmountQr: result.isEmvCo ? true : prev.preferDynamicAmountQr
+          // Keep original uploaded QR untouched by default so Malaysian bank/eWallet apps scan error-free
+          preferDynamicAmountQr: false
         };
       });
       if (result.isEmvCo) {
-        showToast('EMVCo DuitNow QR decoded! Dynamic RM amount auto-fill enabled.');
+        showToast('Malaysia QR decoded & saved! Original scannable QR preserved (no scan error).');
       } else if (result.decodedPayload) {
-        showToast('QR image uploaded & decoded.');
+        showToast('QR image uploaded & decoded (original photo preserved).');
       } else {
-        showToast('QR photo uploaded! Toggle dynamic option off to show raw photo if needed.');
+        showToast('QR photo uploaded and set as exact scannable image.');
       }
     } catch {
       showToast('Could not read QR image. Please try a clearer PNG/JPG.');
@@ -1448,7 +1449,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       bankName: 'DuitNow National QR (MY)',
                       duitnowPayload: '',
                       qrImageSrc: LOGOS.chowQrImg,
-                      preferDynamicAmountQr: true,
+                      preferDynamicAmountQr: false,
                       enabled: true
                     });
                   }}
@@ -1637,7 +1638,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       className="w-full px-3 py-1.5 rounded-xl border border-[#bae6fd] bg-white text-[11px]"
                     />
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <label className="px-3 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer">
                       <Upload className="w-3.5 h-3.5" />
                       <span>Upload Logo</span>
@@ -1648,6 +1649,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         className="hidden"
                       />
                     </label>
+                    {editingGateway.logoSrc && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetLogo = editingGateway.logoSrc || '';
+                          if (!targetLogo) return;
+                          setGateways((prev) =>
+                            prev.map((item) => ({ ...item, logoSrc: targetLogo }))
+                          );
+                          showToast('Logo applied to ALL payment gateways!');
+                        }}
+                        className="px-2.5 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-[10.5px] font-bold"
+                      >
+                        Apply to All
+                      </button>
+                    )}
                     {editingGateway.logoSrc && (
                       <button
                         type="button"
@@ -1764,7 +1781,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           })
                         }
                       />
-                      <span>Auto-Embed Selected RM Amount into QR on Checkout</span>
+                      <span>
+                        Auto-Embed RM Amount (Keep OFF for static/personal DuitNow QRs to prevent scan errors)
+                      </span>
                     </label>
                     <label className="inline-flex items-center gap-1.5 font-bold cursor-pointer">
                       <input

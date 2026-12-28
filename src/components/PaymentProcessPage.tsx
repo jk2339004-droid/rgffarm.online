@@ -467,7 +467,10 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
     );
 
     try {
-      const slipUrl = generatedPayload
+      const isStaticSlip =
+        selectedGateway.preferDynamicAmountQr === false &&
+        Boolean(selectedGateway.qrImageSrc?.trim());
+      const slipUrl = generatedPayload || isStaticSlip
         ? await renderBrandedDuitNowSlipDataUrl({
             payload: generatedPayload,
             provider: selectedGateway.provider,
@@ -475,7 +478,8 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
             accountNumber: selectedGateway.accountNumber,
             amount,
             orderId,
-            logoSrc: resolveGatewayLogo(selectedGateway)
+            logoSrc: resolveGatewayLogo(selectedGateway),
+            exactQrImageSrc: isStaticSlip ? selectedGateway.qrImageSrc.trim() : undefined
           })
         : qrDataUrl || selectedGateway.qrImageSrc;
 
@@ -1063,6 +1067,9 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
                     />
                     <p className="mt-1.5 text-center text-[11px] font-mono font-bold text-[#ed3068]">
                       ID: {selectedGateway.accountNumber} · Pay RM {amount.toFixed(2)}
+                    </p>
+                    <p className="mt-0.5 text-center text-[10px] font-bold text-[#4b6355]">
+                      Enter exact <strong>RM {amount.toFixed(2)}</strong> after scanning in your eWallet
                     </p>
                   </div>
                 ) : (

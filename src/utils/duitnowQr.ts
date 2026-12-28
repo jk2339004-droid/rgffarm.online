@@ -113,15 +113,19 @@ export function buildDynamicDuitNowPayload(
   if (isEmvCoPayload(rawBase)) {
     const parsed = parseEmvTags(rawBase).filter((t) => t.tag !== '63');
     if (parsed.length >= 3) {
+      const pfi = parsed.find((t) => t.tag === '00')?.value || '';
+      const poi = parsed.find((t) => t.tag === '01')?.value || '';
+      // PayNet / TNG static QRs (00=02, 01=11) MUST keep 01=11 so Malaysian bank apps never reject them
+      const preserveStaticPoi = pfi === '02' || poi === '11';
       const updated = parsed.map((item) => {
-        if (item.tag === '01') return { tag: '01', value: '12' }; // Dynamic fixed-amount QR
+        if (item.tag === '01') return { tag: '01', value: preserveStaticPoi ? '11' : '12' };
         if (item.tag === '53') return { tag: '53', value: '458' }; // MYR
         if (item.tag === '54') return { tag: '54', value: formattedAmount };
         return item;
       });
 
       if (!updated.some((t) => t.tag === '01')) {
-        updated.splice(1, 0, { tag: '01', value: '12' });
+        updated.splice(1, 0, { tag: '01', value: preserveStaticPoi ? '11' : '12' });
       }
       if (!updated.some((t) => t.tag === '53')) {
         updated.push({ tag: '53', value: '458' });
@@ -169,9 +173,9 @@ export function buildDynamicDuitNowPayload(
 }
 
 export function getGatewayQrColor(_provider: GatewayProvider): string {
-  // Exact Malaysia National QR (DuitNow) magenta-pink sampled from the uploaded QR (#ed3068)
-  // on crisp #FFFFFF keeps visual fidelity and strong contrast for eWallet & banking cameras.
-  return '#ed3068';
+  // High-contrast #000000 on #FFFFFF ensures reliable scanning on older Android/iOS banking apps
+  // when Admin explicitly enables generated dynamic QRs (default static uses the exact pink uploaded image).
+  return '#000000';
 }
 
 export async function renderQrCodeDataUrl(
@@ -197,8 +201,11 @@ export async function renderBrandedDuitNowSlipDataUrl(params: {
   amount: number;
   orderId: string;
   logoSrc?: string;
+  exactQrImageSrc?: string;
 }): Promise<string> {
-  const qrDataUrl = await renderQrCodeDataUrl(params.payload, params.provider);
+  const qrDataUrl =
+    params.exactQrImageSrc?.trim() ||
+    (await renderQrCodeDataUrl(params.payload, params.provider));
 
   const canvas = document.createElement('canvas');
   canvas.width = 640;
@@ -250,7 +257,9 @@ export async function renderBrandedDuitNowSlipDataUrl(params: {
   ctx.fillStyle = '#FEF08A';
   ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
   ctx.fillText(
-    `AUTO-FILLED AMOUNT: RM ${params.amount.toFixed(2)}`,
+    params.exactQrImageSrc
+      ? `PAY EXACT AMOUNT: RM ${params.amount.toFixed(2)}`
+      : `AUTO-FILLED AMOUNT: RM ${params.amount.toFixed(2)}`,
     canvas.width / 2 + (params.logoSrc ? 24 : 0),
     98
   );
@@ -258,6 +267,9 @@ export async function renderBrandedDuitNowSlipDataUrl(params: {
   // Draw sharp QR code with generous white quiet zone
   const qrImg = await new Promise<HTMLImageElement>((resolve, reject) => {
     const image = new Image();
+    if (qrDataUrl && !qrDataUrl.startsWith('data:')) {
+      image.crossOrigin = 'anonymous';
+    }
     image.onload = () => resolve(image);
     image.onerror = () => reject(new Error('QR load failed'));
     image.src = qrDataUrl;
@@ -265,7 +277,10 @@ export async function renderBrandedDuitNowSlipDataUrl(params: {
 
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(85, 148, 470, 470);
-  ctx.drawImage(qrImg, 90, 153, 460, 460);
+  const qScale = Math.min(460 / (qrImg.width || 460), 460 / (qrImg.height || 460));
+  const qw = (qrImg.width || 460) * qScale;
+  const qh = (qrImg.height || 460) * qScale;
+  ctx.drawImage(qrImg, 90 + (460 - qw) / 2, 153 + (460 - qh) / 2, qw, qh);
 
   // Footer summary
   ctx.fillStyle = '#0F172A';
