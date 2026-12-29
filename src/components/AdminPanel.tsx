@@ -180,6 +180,10 @@ interface AdminPanelProps {
   onRefreshServerUsers?: () => void;
   onRescueLocalUsers?: () => void;
   onRestoreCloudData?: (members: ManagedUser[], cloudReqs: DepositWithdrawRequest[]) => void;
+  onSaveSiteControls?: (nextCfg?: SiteConfig, silent?: boolean) => void;
+  siteControlsSaving?: boolean;
+  siteControlsSyncedAt?: string | null;
+  onAdminRestoreLegacyBalance?: (userId: string) => void;
   onClose: () => void;
   showToast: (msg: string) => void;
 }
@@ -248,6 +252,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onRefreshServerUsers,
   onRescueLocalUsers,
   onRestoreCloudData,
+  onSaveSiteControls,
+  siteControlsSaving = false,
+  siteControlsSyncedAt = null,
+  onAdminRestoreLegacyBalance,
   onClose,
   showToast
 }) => {
@@ -968,80 +976,217 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
         {/* ==================== TAB 2: RULES & SYSTEM ==================== */}
         {activeTab === 'system' && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5">
-              <div className="flex items-center gap-2 border-b border-[#e4ece6] pb-2.5">
-                <ShieldCheck className="w-4 h-4 text-[#16a34a]" />
-                <h2 className="text-sm font-extrabold text-[#132a1c]">
-                  Plan &amp; Deposit Enforcement Rules
-                </h2>
+          <div className="space-y-4">
+            {/* Unique Feature Control Center — synced across all user phones */}
+            <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#e4ece6] pb-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-[#edf6ef] border border-[#b8dfc0] flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-4 h-4 text-[#16a34a]" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-extrabold text-[#132a1c] leading-tight">
+                      Feature Control Center
+                    </h2>
+                    <p className="text-[11px] text-[#5c7264] truncate">
+                      {merchantAdminToken
+                        ? siteControlsSyncedAt
+                          ? `Live synced to all phones · ${siteControlsSyncedAt}`
+                          : 'Connected — every switch auto-syncs to all phones'
+                        : 'Unlock Server Admin in Users & Finance to push changes to all phones'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={siteControlsSaving}
+                  onClick={() => onSaveSiteControls?.(siteConfig, false)}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold inline-flex items-center gap-1.5 shrink-0 transition ${
+                    merchantAdminToken
+                      ? 'bg-[#14532d] hover:bg-[#166534] text-white'
+                      : 'bg-[#f1f5f9] text-[#475569] border border-[#cbd5e1]'
+                  }`}
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>
+                    {siteControlsSaving ? 'Syncing...' : 'Sync Controls to All Phones'}
+                  </span>
+                </button>
               </div>
 
-              {[
-                {
-                  key: 'requirePlanForTasks' as const,
-                  title: 'Require Deposit & Active Plan for Bonus / Tasks',
-                  desc: 'When ON, users without an active plan & deposit cannot run Order Processing, Working Hall tasks, or claim bonuses.'
-                },
-                {
-                  key: 'requireDepositApproval' as const,
-                  title: 'Require Admin Approval for Deposits',
-                  desc: 'When ON, user deposits stay Pending until Admin approves them in Deposits & Users.'
-                },
-                {
-                  key: 'allowWithdrawals' as const,
-                  title: 'Allow User Withdrawals',
-                  desc: 'Toggle withdrawal submissions on the Wallet page.'
-                },
-                {
-                  key: 'showEntryNotices' as const,
-                  title: 'Show 2-Page Entry Notice Popup',
-                  desc: 'Display the Jadual Staf RS & Farm Licence popups when entering the site.'
-                },
-                {
-                  key: 'planCloseAutoReturnEnabled' as const,
-                  title: 'Auto-Return Old Plan Balance on Plan Switch',
-                  desc: 'When ON, switching to a new plan auto-credits old plan return bonus immediately. When OFF, Admin approves the exact RM return amount.'
-                },
-                {
-                  key: 'maintenanceMode' as const,
-                  title: 'Site Maintenance Mode',
-                  desc: 'Temporarily lock user pages with a custom maintenance notice.'
-                }
-              ].map((rule) => {
-                const enabled =
-                  rule.key === 'planCloseAutoReturnEnabled'
-                    ? siteConfig.planCloseAutoReturnEnabled !== false
-                    : Boolean(siteConfig[rule.key]);
-                return (
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
+                {[
+                  {
+                    group: 'Core Site & Access',
+                    tone: 'bg-[#f4f8f5] border-[#d3e5d7]',
+                    items: [
+                      {
+                        key: 'maintenanceMode' as const,
+                        title: 'Maintenance Mode',
+                        desc: 'Lock user pages during updates.',
+                        defaultOn: false,
+                        dangerWhenOn: true
+                      },
+                      {
+                        key: 'allowRegistrations' as const,
+                        title: 'New Signups (Register)',
+                        desc: 'Allow new members to register.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'showEntryNotices' as const,
+                        title: 'Entry Notice Popup',
+                        desc: 'Show Jadual Staf & Licence popups.',
+                        defaultOn: true
+                      }
+                    ]
+                  },
+                  {
+                    group: 'Money & Rules',
+                    tone: 'bg-[#f0fdf4] border-[#bbf7d0]',
+                    items: [
+                      {
+                        key: 'allowDeposits' as const,
+                        title: 'Deposits & Recharge QR',
+                        desc: 'Allow members to submit deposits.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'allowWithdrawals' as const,
+                        title: 'User Withdrawals',
+                        desc: 'Allow payout requests on Wallet.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'requireDepositApproval' as const,
+                        title: 'Deposit Admin Approval',
+                        desc: 'Hold deposits Pending until approved.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'requirePlanForTasks' as const,
+                        title: 'Require Plan for Tasks',
+                        desc: 'Need active plan to earn/run tasks.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'planCloseAutoReturnEnabled' as const,
+                        title: 'Auto-Return Old Plan',
+                        desc: 'Auto-credit old plan on upgrade.',
+                        defaultOn: true
+                      }
+                    ]
+                  },
+                  {
+                    group: 'Member Features',
+                    tone: 'bg-[#f8fafc] border-[#cbd5e1]',
+                    items: [
+                      {
+                        key: 'liveChatEnabled' as const,
+                        title: 'Live Support Chat',
+                        desc: 'Allow 1-on-1 messages to Admin.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'cashCodesEnabled' as const,
+                        title: 'Cash Code Redeem',
+                        desc: 'Allow claiming bonus cash codes.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'dailySpinEnabled' as const,
+                        title: 'Paid-Plan Lucky Spin',
+                        desc: 'Allow Bonus Spin for paid plans.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'allowCheckIn' as const,
+                        title: 'Daily Check-In',
+                        desc: 'Allow daily check-in interactions.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'allowBankBinding' as const,
+                        title: 'Bank / E-Wallet Binding',
+                        desc: 'Allow adding new payout accounts.',
+                        defaultOn: true
+                      },
+                      {
+                        key: 'moderatorApplicationsEnabled' as const,
+                        title: 'Moderator Jobs',
+                        desc: 'Accept new moderator applications.',
+                        defaultOn: true
+                      }
+                    ]
+                  }
+                ].map((section) => (
                   <div
-                    key={rule.key}
-                    className="flex items-start justify-between gap-3 py-2 border-b border-[#edf3ee] last:border-b-0"
+                    key={section.group}
+                    className={`rounded-2xl border p-3 space-y-2 ${section.tone}`}
                   >
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-[#132a1c]">{rule.title}</p>
-                      <p className="text-[11px] text-[#5c7264] mt-0.5 leading-snug">{rule.desc}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateConfig(rule.key, !enabled);
-                        showToast(`${rule.title} ${!enabled ? 'enabled' : 'disabled'}.`);
-                      }}
-                      className={`px-3 py-1.5 rounded-lg text-[11px] font-extrabold shrink-0 transition ${
-                        enabled
-                          ? 'bg-[#16a34a] text-white'
-                          : 'bg-[#e4ece6] text-[#4b6355]'
-                      }`}
-                    >
-                      {enabled ? 'ON' : 'OFF'}
-                    </button>
+                    <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#14532d] pb-1 border-b border-black/5">
+                      {section.group}
+                    </p>
+                    {section.items.map((rule) => {
+                      const enabled = rule.defaultOn
+                        ? siteConfig[rule.key] !== false
+                        : Boolean(siteConfig[rule.key]);
+                      return (
+                        <div
+                          key={rule.key}
+                          className="flex items-center justify-between gap-2.5 bg-white rounded-xl px-2.5 py-2 border border-black/5"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-[11.5px] font-bold text-[#132a1c] leading-tight">
+                              {rule.title}
+                            </p>
+                            <p className="text-[10px] text-[#5c7264] mt-0.5 leading-snug">
+                              {rule.desc}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextCfg = { ...siteConfig, [rule.key]: !enabled };
+                              setSiteConfig(nextCfg);
+                              if (merchantAdminToken) {
+                                onSaveSiteControls?.(nextCfg, true);
+                              }
+                              showToast(`${rule.title} ${!enabled ? 'ON' : 'OFF'}.`);
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-[10.5px] font-extrabold shrink-0 transition ${
+                              enabled
+                                ? 'dangerWhenOn' in rule && rule.dangerWhenOn
+                                  ? 'bg-[#dc2626] text-white'
+                                  : 'bg-[#16a34a] text-white'
+                                : 'bg-[#e2e8f0] text-[#475569]'
+                            }`}
+                          >
+                            {enabled ? 'ON' : 'OFF'}
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              })}
+                ))}
+              </div>
             </div>
 
-            <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {String(siteConfig.adminPasscode || '').trim() === '1234' && (
+                <div className="md:col-span-2 bg-[#fffbeb] border border-[#f59e0b] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400e]">
+                  <div>
+                    <strong className="block font-extrabold">
+                      Launch Security Alert: Default Admin Passcode (1234) is Still Active!
+                    </strong>
+                    <p className="text-[11px] opacity-90 mt-0.5">
+                      Before sharing your site publicly with real users, change the /admin passcode below and your Server Admin passcode inside Users &amp; Finance.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+            <div className="md:col-span-2 bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5">
               <h2 className="text-sm font-extrabold text-[#132a1c] border-b border-[#e4ece6] pb-2.5">
                 Admin Domain Credentials, Thresholds &amp; Backup
               </h2>
@@ -1602,6 +1747,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
               </div>
             </div>
+          </div>
           </div>
         )}
 
@@ -2735,6 +2881,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               managedUsers={managedUsers}
               onApproveRequest={onApproveRequest}
               onRejectRequest={onRejectRequest}
+              serverUnlocked={Boolean(merchantAdminToken)}
+              onCopyText={(_text, label) => showToast(label)}
             />
             <AdminCloudUsersBar
               managedUsers={managedUsers}
@@ -2952,6 +3100,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <strong>{u.spinCredits ?? 0} · {u.validReferralsCount ?? 0}</strong>
                         </div>
                       </div>
+
+                      {u.legacySnapshot && (
+                        <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-2.5 py-2 text-[10px] text-[#92400e] flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="font-extrabold block">
+                              Old Phone Data: RM {Number(u.legacySnapshot.walletBalance || 0).toFixed(2)}
+                              {Number(u.legacySnapshot.totalEarnings || 0) > 0
+                                ? ` · Earned RM ${Number(u.legacySnapshot.totalEarnings).toFixed(0)}`
+                                : ''}
+                              {u.legacySnapshot.activePlanId
+                                ? ` · Plan ${u.legacySnapshot.activePlanId.toUpperCase()}`
+                                : ''}
+                            </span>
+                            <span className="text-[9px] font-semibold opacity-80">
+                              Verify before restoring · {u.legacySnapshot.capturedAt}
+                            </span>
+                          </div>
+                          {onAdminRestoreLegacyBalance && (
+                            <button
+                              type="button"
+                              onClick={() => onAdminRestoreLegacyBalance(u.id)}
+                              className="px-2.5 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] text-white text-[10px] font-extrabold shrink-0 transition"
+                            >
+                              Restore RM {Number(u.legacySnapshot.walletBalance || 0).toFixed(2)}
+                            </button>
+                          )}
+                        </div>
+                      )}
 
                       {isBanned && u.banReason && (
                         <p className="text-[10.5px] text-[#991b1b] font-semibold bg-white/80 rounded-lg px-2 py-1 border border-[#fecaca]">

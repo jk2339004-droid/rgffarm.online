@@ -4,7 +4,9 @@ import {
   ArrowUpCircle,
   CheckCircle2,
   Clock,
+  Copy,
   Phone,
+  Search,
   X,
   XCircle,
   ZoomIn
@@ -16,15 +18,21 @@ interface AdminApprovalQueueCardProps {
   managedUsers: ManagedUser[];
   onApproveRequest: (id: string) => void;
   onRejectRequest: (id: string) => void;
+  serverUnlocked?: boolean;
+  onCopyText?: (text: string, label: string) => void;
 }
 
 export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
   requests,
   managedUsers,
   onApproveRequest,
-  onRejectRequest
+  onRejectRequest,
+  serverUnlocked = true,
+  onCopyText
 }) => {
   const [filter, setFilter] = useState<'pending' | 'approved' | 'rejected' | 'all'>('pending');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'deposit' | 'withdraw'>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
   const [zoomReceipt, setZoomReceipt] = useState<string | null>(null);
 
   const userById = useMemo(() => {
@@ -48,9 +56,23 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
   }, [requests]);
 
   const filteredRequests = useMemo(() => {
-    if (filter === 'all') return requests;
-    return requests.filter((r) => r.status === filter);
-  }, [filter, requests]);
+    const q = searchQuery.trim().toLowerCase();
+    return requests.filter((r) => {
+      if (filter !== 'all' && r.status !== filter) return false;
+      if (typeFilter !== 'all' && r.type !== typeFilter) return false;
+      if (!q) return true;
+      const member = userById.get(r.userId);
+      return (
+        r.userId.toLowerCase().includes(q) ||
+        r.id.toLowerCase().includes(q) ||
+        (r.orderId || '').toLowerCase().includes(q) ||
+        (r.reference || '').toLowerCase().includes(q) ||
+        (r.method || '').toLowerCase().includes(q) ||
+        (member?.fullName || '').toLowerCase().includes(q) ||
+        (member?.phone || '').toLowerCase().includes(q)
+      );
+    });
+  }, [filter, typeFilter, searchQuery, requests, userById]);
 
   const pendingTotalAmount = useMemo(
     () =>
@@ -111,6 +133,48 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
           ))}
         </div>
       </div>
+
+      {/* Type Filter & Search Row */}
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+        <div className="flex items-center gap-1.5 text-[11px] font-extrabold shrink-0">
+          {(
+            [
+              { id: 'all', label: 'All Types' },
+              { id: 'deposit', label: 'Deposits' },
+              { id: 'withdraw', label: 'Withdraws' }
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTypeFilter(t.id)}
+              className={`px-2.5 py-1.5 rounded-lg border transition whitespace-nowrap ${
+                typeFilter === t.id
+                  ? 'bg-[#132a1c] text-white border-[#132a1c]'
+                  : 'bg-white text-[#3f5949] border-[#cde0d1] hover:bg-[#f1f5f2]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <div className="relative flex-1 min-w-0">
+          <Search className="w-3.5 h-3.5 text-[#5c7264] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search name, ID, phone, reference..."
+            className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-[#cde0d1] bg-[#f7f9f5] text-xs font-medium text-[#132a1c] placeholder:text-[#7c9082] focus:outline-none focus:border-[#16a34a]"
+          />
+        </div>
+      </div>
+
+      {!serverUnlocked && counts.pending > 0 && (
+        <div className="bg-[#fef2f2] border border-[#fca5a5] rounded-xl px-3 py-2 text-[11px] font-bold text-[#991b1b]">
+          Unlock Server Admin above first so approvals and rejections save permanently to the server and update user phones.
+        </div>
+      )}
 
       {/* Request Cards */}
       {filteredRequests.length === 0 ? (
@@ -222,6 +286,34 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
                     <p className="text-[11px] text-[#4b6355]">
                       <strong>{req.method}</strong> · {req.date || 'Just now'}
                     </p>
+
+                    {!isDeposit && (() => {
+                      const boundList = Array.isArray(member?.boundAccounts) ? member!.boundAccounts! : [];
+                      const matchedAcc =
+                        boundList.find((b) =>
+                          (req.method || '').toLowerCase().includes((b.gatewayName || '').toLowerCase())
+                        ) || boundList[0];
+                      if (!matchedAcc) return null;
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 bg-white/90 border border-[#fcd34d] rounded-lg px-2 py-1 text-[10.5px] text-[#92400e]">
+                          <span className="font-bold truncate">
+                            Pay To: <span className="text-[#132a1c]">{matchedAcc.accountName}</span> ·{' '}
+                            <span className="font-mono font-extrabold text-[#132a1c]">{matchedAcc.accountNumber}</span>
+                            {matchedAcc.bankName ? ` (${matchedAcc.bankName})` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(matchedAcc.accountNumber).catch(() => {});
+                              onCopyText?.(matchedAcc.accountNumber, 'Account number copied!');
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-[#fef3c7] hover:bg-[#fde68a] text-[#92400e] font-extrabold inline-flex items-center gap-1 shrink-0"
+                          >
+                            <Copy className="w-3 h-3" /> Copy
+                          </button>
+                        </div>
+                      );
+                    })()}
 
                     {(req.reference || req.orderId) && (
                       <p className="text-[10.5px] font-mono text-[#14532d] bg-white/80 border border-[#dce6de] rounded-lg px-2 py-1 truncate">

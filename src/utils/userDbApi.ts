@@ -136,6 +136,246 @@ export async function saveRequestToServer(reqItem: DepositWithdrawRequest): Prom
   }
 }
 
+export async function migrateLegacyPhoneDataToServer(
+  users: ManagedUser[],
+  requests: DepositWithdrawRequest[]
+): Promise<{ ok: boolean; importedUsers?: number; importedRequests?: number; userIds?: string[] }> {
+  try {
+    const res = await fetch('/api/users/migrate-legacy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rgf-user' },
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify({ users, requests })
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      importedUsers: data?.importedUsers,
+      importedRequests: data?.importedRequests,
+      userIds: Array.isArray(data?.userIds) ? data.userIds : []
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export interface PublicSiteControlsPayload {
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  showEntryNotices: boolean;
+  requirePlanForTasks: boolean;
+  requireDepositApproval: boolean;
+  allowWithdrawals: boolean;
+  allowRegistrations: boolean;
+  allowDeposits: boolean;
+  liveChatEnabled: boolean;
+  cashCodesEnabled: boolean;
+  allowCheckIn: boolean;
+  allowBankBinding: boolean;
+  dailySpinEnabled: boolean;
+  moderatorApplicationsEnabled: boolean;
+  planCloseAutoReturnEnabled: boolean;
+  minDeposit: number;
+  minWithdraw: number;
+  closedDaysEnabled: boolean;
+  closedDaysOfWeek: number[];
+  closedDaysBlockIncome: boolean;
+  closedDaysBlockWithdraw: boolean;
+  closedDaysForceNow: boolean;
+  closedDaysMessage: string;
+  updatedAtMs?: number;
+}
+
+export async function fetchMyServerAccount(): Promise<{
+  ok: boolean;
+  user?: ManagedUser;
+  requests?: DepositWithdrawRequest[];
+  status?: number;
+}> {
+  if (!getStoredUserSessionToken()) return { ok: false };
+  try {
+    const res = await fetch('/api/users/me', {
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, status: res.status };
+    }
+    return {
+      ok: true,
+      user: data.user,
+      requests: Array.isArray(data.requests) ? data.requests : []
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function fetchPublicSiteControls(): Promise<{
+  ok: boolean;
+  controls?: PublicSiteControlsPayload | null;
+}> {
+  try {
+    const res = await fetch('/api/site/controls', {
+      cache: 'no-store'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) return { ok: false };
+    return { ok: true, controls: data.controls || null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function saveAdminSiteControls(
+  adminToken: string | null,
+  controls: Partial<PublicSiteControlsPayload>
+): Promise<{ ok: boolean; controls?: PublicSiteControlsPayload; error?: string }> {
+  if (!adminToken) return { ok: false, error: 'Unlock Server Admin first to sync across all phones.' };
+  try {
+    const res = await fetch('/api/admin/site/controls', {
+      method: 'PUT',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify(controls)
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      controls: data?.controls,
+      error: data?.error
+    };
+  } catch {
+    return { ok: false, error: 'Server unreachable.' };
+  }
+}
+
+export interface ServerAppContentPayload {
+  gateways?: Record<string, unknown>[];
+  tiers?: Record<string, unknown>[];
+  ranchTasks?: Record<string, unknown>[];
+  cashCodes?: Record<string, unknown>[];
+  moderatorApplications?: Record<string, unknown>[];
+  managementRanks?: Record<string, unknown>[];
+  planUpgradeReturns?: Record<string, unknown>[];
+  publicCms?: Record<string, unknown>;
+  updatedAtMs?: number;
+}
+
+export async function fetchPublicAppContent(): Promise<{
+  ok: boolean;
+  content?: ServerAppContentPayload | null;
+}> {
+  try {
+    const res = await fetch('/api/app/content', { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) return { ok: false };
+    return { ok: true, content: data.content || null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function fetchAdminAppContent(adminToken: string | null): Promise<{
+  ok: boolean;
+  content?: ServerAppContentPayload | null;
+}> {
+  if (!adminToken) return { ok: false };
+  try {
+    const res = await fetch('/api/admin/app/content', {
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) return { ok: false };
+    return { ok: true, content: data.content || null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function saveAdminAppContent(
+  adminToken: string | null,
+  payload: ServerAppContentPayload
+): Promise<{ ok: boolean; updatedAtMs?: number; error?: string }> {
+  if (!adminToken) return { ok: false, error: 'Unlock Server Admin first.' };
+  try {
+    const res = await fetch('/api/admin/app/content', {
+      method: 'PUT',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data?.ok), updatedAtMs: data?.updatedAtMs, error: data?.error };
+  } catch {
+    return { ok: false, error: 'Server unreachable.' };
+  }
+}
+
+export async function redeemCashCodeOnServer(code: string): Promise<{
+  ok: boolean;
+  code?: string;
+  bonus?: number;
+  walletBalance?: number;
+  totalEarnings?: number;
+  error?: string;
+  status?: number;
+}> {
+  if (!getStoredUserSessionToken()) return { ok: false, status: 401 };
+  try {
+    const res = await fetch('/api/cash-codes/redeem', {
+      method: 'POST',
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify({ code })
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      code: data?.code,
+      bonus: data?.bonus,
+      walletBalance: data?.walletBalance,
+      totalEarnings: data?.totalEarnings,
+      error: data?.error,
+      status: res.status
+    };
+  } catch {
+    return { ok: false, error: 'Network error redeeming Cash Code.' };
+  }
+}
+
+export async function submitModeratorAppOnServer(payload: {
+  id: string;
+  contactHandle: string;
+  targetRankId: string;
+  targetRankTitle: string;
+  experienceNote: string;
+  appliedAt: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!getStoredUserSessionToken()) return { ok: false };
+  try {
+    const res = await fetch('/api/moderator/apply', {
+      method: 'POST',
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data?.ok), error: data?.error };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export async function fetchAdminUsersFromServer(adminToken: string | null): Promise<{
   ok: boolean;
   users?: ManagedUser[];
@@ -191,7 +431,7 @@ export async function importAdminUsersToServer(
 export async function patchAdminUserOnServer(
   adminToken: string | null,
   userId: string,
-  patch: Partial<ManagedUser> & { newPassword?: string }
+  patch: Partial<ManagedUser> & { newPassword?: string; clearLegacySnapshot?: boolean }
 ): Promise<{ ok: boolean; user?: ManagedUser; error?: string }> {
   try {
     const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {

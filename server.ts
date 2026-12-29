@@ -54,6 +54,8 @@ const USERS_BACKUP_FILE = path.resolve(DATA_DIR, 'users-backup.json');
 const USER_SESSIONS_FILE = path.resolve(DATA_DIR, 'user-sessions.json');
 const REQUESTS_FILE = path.resolve(DATA_DIR, 'requests.json');
 const SUPPORT_MESSAGES_FILE = path.resolve(DATA_DIR, 'support-messages.json');
+const SITE_CONTROLS_FILE = path.resolve(DATA_DIR, 'site-settings.json');
+const APP_CONTENT_FILE = path.resolve(DATA_DIR, 'app-content.json');
 const ADMIN_SESSION_COOKIE = 'rgf_admin_sess';
 const USER_SESSION_COOKIE = 'rgf_user_sess';
 
@@ -547,6 +549,15 @@ interface StoredUser {
   freeTaskUsed?: boolean;
   realName?: string;
   realNameVerified?: boolean;
+  validReferralsCount?: number;
+  teamSizeCount?: number;
+  managementRole?: string | null;
+  legacySnapshot?: {
+    walletBalance: number;
+    totalEarnings: number;
+    activePlanId: string | null;
+    capturedAt: string;
+  };
 }
 
 interface StoredRequestItem {
@@ -808,12 +819,270 @@ function verifyUserPassword(u: StoredUser, candidate: string): boolean {
   }
 }
 
+interface PublicSiteControls {
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  showEntryNotices: boolean;
+  requirePlanForTasks: boolean;
+  requireDepositApproval: boolean;
+  allowWithdrawals: boolean;
+  allowRegistrations: boolean;
+  allowDeposits: boolean;
+  liveChatEnabled: boolean;
+  cashCodesEnabled: boolean;
+  allowCheckIn: boolean;
+  allowBankBinding: boolean;
+  dailySpinEnabled: boolean;
+  moderatorApplicationsEnabled: boolean;
+  planCloseAutoReturnEnabled: boolean;
+  minDeposit: number;
+  minWithdraw: number;
+  closedDaysEnabled: boolean;
+  closedDaysOfWeek: number[];
+  closedDaysBlockIncome: boolean;
+  closedDaysBlockWithdraw: boolean;
+  closedDaysForceNow: boolean;
+  closedDaysMessage: string;
+  updatedAtMs: number;
+}
+
+let siteControls: PublicSiteControls | null = null;
+
+function sanitizeSiteControls(input: Record<string, unknown>, prev?: PublicSiteControls | null): PublicSiteControls {
+  const bool = (key: keyof PublicSiteControls, fallback: boolean): boolean =>
+    typeof input[key] === 'boolean'
+      ? (input[key] as boolean)
+      : prev && typeof prev[key] === 'boolean'
+      ? (prev[key] as boolean)
+      : fallback;
+  const num = (key: keyof PublicSiteControls, fallback: number, min: number, max: number): number => {
+    const raw = input[key];
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(min, Math.min(max, Number(raw.toFixed(2))));
+    }
+    return prev && typeof prev[key] === 'number' ? (prev[key] as number) : fallback;
+  };
+  const days = Array.isArray(input.closedDaysOfWeek)
+    ? Array.from(
+        new Set(
+          input.closedDaysOfWeek
+            .map((d) => Number(d))
+            .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+        )
+      )
+    : prev?.closedDaysOfWeek || [0, 6];
+
+  return {
+    maintenanceMode: bool('maintenanceMode', false),
+    maintenanceMessage:
+      typeof input.maintenanceMessage === 'string'
+        ? sanitizeText(input.maintenanceMessage, 280) ||
+          'RGF system maintenance is in progress. Please check back shortly.'
+        : prev?.maintenanceMessage ||
+          'RGF system maintenance is in progress. Please check back shortly.',
+    showEntryNotices: bool('showEntryNotices', true),
+    requirePlanForTasks: bool('requirePlanForTasks', true),
+    requireDepositApproval: bool('requireDepositApproval', true),
+    allowWithdrawals: bool('allowWithdrawals', true),
+    allowRegistrations: bool('allowRegistrations', true),
+    allowDeposits: bool('allowDeposits', true),
+    liveChatEnabled: bool('liveChatEnabled', true),
+    cashCodesEnabled: bool('cashCodesEnabled', true),
+    allowCheckIn: bool('allowCheckIn', true),
+    allowBankBinding: bool('allowBankBinding', true),
+    dailySpinEnabled: bool('dailySpinEnabled', true),
+    moderatorApplicationsEnabled: bool('moderatorApplicationsEnabled', true),
+    planCloseAutoReturnEnabled: bool('planCloseAutoReturnEnabled', true),
+    minDeposit: num('minDeposit', 100, 1, 100_000),
+    minWithdraw: num('minWithdraw', 10, 1, 100_000),
+    closedDaysEnabled: bool('closedDaysEnabled', true),
+    closedDaysOfWeek: days,
+    closedDaysBlockIncome: bool('closedDaysBlockIncome', true),
+    closedDaysBlockWithdraw: bool('closedDaysBlockWithdraw', true),
+    closedDaysForceNow: bool('closedDaysForceNow', false),
+    closedDaysMessage:
+      typeof input.closedDaysMessage === 'string'
+        ? sanitizeText(input.closedDaysMessage, 280)
+        : prev?.closedDaysMessage || '',
+    updatedAtMs: Date.now(),
+  };
+}
+
+function loadSiteControls(): void {
+  try {
+    if (!fs.existsSync(SITE_CONTROLS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(SITE_CONTROLS_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      siteControls = sanitizeSiteControls(raw as Record<string, unknown>, null);
+    }
+  } catch {
+    siteControls = null;
+  }
+}
+
+function saveSiteControls(): void {
+  if (!siteControls) return;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = `${SITE_CONTROLS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(siteControls, null, 2), 'utf8');
+    fs.renameSync(tmp, SITE_CONTROLS_FILE);
+  } catch (err) {
+    console.error('[SiteControls] Failed to save site-settings.json:', err);
+  }
+}
+
+interface StoredCashCode {
+  id: string;
+  code: string;
+  bonusAmount: number;
+  maxUses: number;
+  usedCount: number;
+  redeemedByUserIds: string[];
+  enabled: boolean;
+  note?: string;
+  createdAt: string;
+}
+
+interface StoredModeratorApplication {
+  id: string;
+  userId: string;
+  fullName: string;
+  phone: string;
+  email: string;
+  contactHandle: string;
+  targetRankId: string;
+  targetRankTitle: string;
+  validReferralsCount: number;
+  teamSizeCount: number;
+  experienceNote: string;
+  status: 'pending' | 'approved' | 'rejected' | 'revoked';
+  adminRemark?: string;
+  assignedSalary?: number;
+  appliedAt: string;
+  reviewedAt?: string;
+}
+
+interface StoredAppContent {
+  gateways: Record<string, unknown>[];
+  tiers: Record<string, unknown>[];
+  ranchTasks: Record<string, unknown>[];
+  cashCodes: StoredCashCode[];
+  moderatorApplications: StoredModeratorApplication[];
+  managementRanks: Record<string, unknown>[];
+  planUpgradeReturns: Record<string, unknown>[];
+  publicCms: Record<string, unknown>;
+  updatedAtMs: number;
+}
+
+const PUBLIC_CMS_KEYS = new Set<string>([
+  'brandName',
+  'tagline',
+  'tickerTitle',
+  'tickerSubtitle',
+  'heroTitle',
+  'heroSubtitle',
+  'heroButtonText',
+  'heroStatusText',
+  'projectedYieldLabel',
+  'noticeTitle1',
+  'noticeTitle2',
+  'dailyCheckInBonus',
+  'supportHotline',
+  'supportChannel',
+  'referralCode',
+  'paymentCountdownSeconds',
+  'paymentNoticeText',
+  'withdrawalInstructions',
+  'moderatorMinReferrals',
+  'moderatorMinInviteBalance',
+  'planCloseReturnPercent',
+  'dailySpinVipOnly',
+  'dailySpinMode',
+  'dailySpinAllowDailyMode',
+  'spinsPerPlanPurchase',
+  'dailySpinCooldownHours',
+  'dailySpinMinWin',
+  'dailySpinMaxWin',
+  'dailySpinRealPrizes',
+  'dailySpinDisplayPrizes',
+  'communityBannerEnabled',
+  'communityBannerTitle',
+  'communityBannerSubtitle',
+  'whatsappGroupEnabled',
+  'whatsappGroupUrl',
+  'telegramGroupEnabled',
+  'telegramGroupUrl',
+  'dynamicBannerEnabled',
+  'dynamicBannerText',
+  'dynamicBannerStyle',
+  'siteHeadingColor',
+  'siteAccentColor',
+  'siteBodyTextColor',
+  'siteMutedTextColor',
+  'dailyTaskTitle',
+  'dailyTaskSubtitle',
+  'jobBoardTitle',
+  'jobBoardSubtitle',
+]);
+
+let appContent: StoredAppContent | null = null;
+
+function sanitizePublicCms(input: unknown, prev?: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...(prev || {}) };
+  if (!input || typeof input !== 'object') return out;
+  for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+    if (!PUBLIC_CMS_KEYS.has(k)) continue; // strictly exclude adminEmail / adminPasscode / unknown keys
+    if (typeof v === 'string') out[k] = v.slice(0, 2000);
+    else if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+    else if (typeof v === 'boolean') out[k] = v;
+    else if (Array.isArray(v)) out[k] = v.slice(0, 30).filter((item) => typeof item === 'number' && Number.isFinite(item));
+  }
+  return out;
+}
+
+function loadAppContent(): void {
+  try {
+    if (!fs.existsSync(APP_CONTENT_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(APP_CONTENT_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      appContent = {
+        gateways: Array.isArray(raw.gateways) ? raw.gateways : [],
+        tiers: Array.isArray(raw.tiers) ? raw.tiers : [],
+        ranchTasks: Array.isArray(raw.ranchTasks) ? raw.ranchTasks : [],
+        cashCodes: Array.isArray(raw.cashCodes) ? raw.cashCodes : [],
+        moderatorApplications: Array.isArray(raw.moderatorApplications) ? raw.moderatorApplications : [],
+        managementRanks: Array.isArray(raw.managementRanks) ? raw.managementRanks : [],
+        planUpgradeReturns: Array.isArray(raw.planUpgradeReturns) ? raw.planUpgradeReturns : [],
+        publicCms: sanitizePublicCms(raw.publicCms),
+        updatedAtMs: Number(raw.updatedAtMs) || Date.now(),
+      };
+    }
+  } catch {
+    appContent = null;
+  }
+}
+
+function saveAppContent(): void {
+  if (!appContent) return;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = `${APP_CONTENT_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(appContent, null, 2), 'utf8');
+    fs.renameSync(tmp, APP_CONTENT_FILE);
+  } catch (err) {
+    console.error('[AppContent] Failed to save app-content.json:', err);
+  }
+}
+
 loadOrders();
 loadAdminSessions();
 loadUsers();
 loadUserSessions();
 loadRequests();
 loadSupportMessages();
+loadSiteControls();
+loadAppContent();
 sweepExpiredOrders();
 const expiryInterval = setInterval(sweepExpiredOrders, 10_000);
 expiryInterval.unref?.();
@@ -823,15 +1092,21 @@ async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
 
-  // Capture raw JSON body for HMAC webhook signature verification
-  app.use(
-    express.json({
-      limit: '1.5mb',
-      verify: (req, _res, buf) => {
-        (req as RawBodyRequest).rawBody = buf.toString('utf8');
-      },
-    })
-  );
+  // Capture raw JSON body for HMAC webhook signature verification (keep 1.5mb cap on public routes;
+  // allow up to 8mb exclusively for authenticated admin app-content uploads containing QR/plan images)
+  const standardJsonParser = express.json({
+    limit: '1.5mb',
+    verify: (req, _res, buf) => {
+      (req as RawBodyRequest).rawBody = buf.toString('utf8');
+    },
+  });
+  const adminContentJsonParser = express.json({ limit: '8mb' });
+  app.use((req, res, next) => {
+    if (req.method === 'PUT' && req.path === '/api/admin/app/content') {
+      return adminContentJsonParser(req, res, next);
+    }
+    return standardJsonParser(req, res, next);
+  });
 
   // Security headers for API responses (no X-Frame-Options so iframe preview works)
   app.use('/api', (_req, res, next) => {
@@ -1479,6 +1754,152 @@ async function startServer(): Promise<void> {
     res.status(201).json({ ok: true, user: publicUser(stored), token });
   });
 
+  // Add-only, cookie-free automatic migration for returning users who have legacy accounts
+  // saved only in their phone's localStorage. Never overwrites existing users or trusts balances.
+  app.post('/api/users/migrate-legacy', (req, res) => {
+    if (!checkRateLimit('legacy_migrate', getClientIp(req), 20, 10 * 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many migration requests. Please try later.' });
+      return;
+    }
+    const rawUsers = Array.isArray(req.body?.users) ? req.body.users : [];
+    const rawRequests = Array.isArray(req.body?.requests) ? req.body.requests : [];
+
+    let importedUsers = 0;
+    let importedRequests = 0;
+    const savedIds: string[] = [];
+    const now = Date.now();
+    const capturedAt = new Date(now).toLocaleString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    const existingEmails = new Set<string>();
+    for (const existing of usersMap.values()) {
+      if (existing.email) existingEmails.add(existing.email.toLowerCase());
+    }
+
+    for (const item of rawUsers.slice(0, 20)) {
+      const id = sanitizeText(item?.id, 40);
+      if (!USER_ID_REGEX.test(id)) continue;
+
+      const fullName = sanitizeText(item?.fullName, 120) || 'Member';
+      const email = sanitizeText(item?.email, 160);
+      const phone = sanitizeText(item?.phone, 40) || '+60';
+      const emailLower = email.toLowerCase();
+
+      // Skip untouched default placeholder record
+      if (id === 'RGF-5647' && fullName === 'Royal Member' && !email && phone === '+60') {
+        continue;
+      }
+      if (usersMap.has(id)) {
+        savedIds.push(id);
+        continue;
+      }
+      if (emailLower && existingEmails.has(emailLower)) continue;
+
+      const rawPass =
+        typeof item?.loginPassword === 'string' &&
+        item.loginPassword.length >= 4 &&
+        item.loginPassword.length <= 128
+          ? item.loginPassword
+          : '123456';
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPasswordScrypt(rawPass, salt);
+
+      const claimedBalance = Math.max(0, Math.min(1_000_000, Number(item?.walletBalance) || 0));
+      const claimedEarnings = Math.max(0, Math.min(1_000_000, Number(item?.totalEarnings) || 0));
+      const claimedPlanId = sanitizeText(item?.activePlanId, 64) || null;
+      const hasLegacyValues = claimedBalance > 0 || claimedEarnings > 0 || Boolean(claimedPlanId);
+
+      const boundAccounts: StoredBoundAccount[] = Array.isArray(item?.boundAccounts)
+        ? item.boundAccounts.slice(0, 10).map((b: Partial<StoredBoundAccount>) => ({
+            id: sanitizeText(b?.id, 64),
+            gatewayId: sanitizeText(b?.gatewayId, 64),
+            gatewayName: sanitizeText(b?.gatewayName, 100),
+            provider: ALLOWED_PROVIDERS.has((b?.provider || 'duitnow') as GatewayProvider)
+              ? (b!.provider as GatewayProvider)
+              : 'duitnow',
+            bankName: sanitizeText(b?.bankName, 80),
+            accountName: sanitizeText(b?.accountName, 100),
+            accountNumber: sanitizeText(b?.accountNumber, 64),
+            boundAt: sanitizeText(b?.boundAt, 64),
+          }))
+        : [];
+
+      const stored: StoredUser = {
+        id,
+        fullName,
+        email,
+        phone,
+        // Never trust client-supplied balances on unauthenticated endpoints; Admin verifies snapshot
+        walletBalance: 0,
+        totalEarnings: 0,
+        activePlanId: null,
+        status: 'active',
+        createdAt: sanitizeText(item?.createdAt, 64) || 'Phone Auto-Saved',
+        registeredAtMs: now,
+        updatedAtMs: now,
+        passwordSalt: salt,
+        passwordHash: hash,
+        fundPassword: sanitizeText(item?.fundPassword, 64),
+        avatarLogo: sanitizeText(item?.avatarLogo, 512),
+        referralCode: sanitizeText(item?.referralCode, 64),
+        boundAccounts,
+        spinCredits: 0,
+        totalSpinsUsed: 0,
+        paidSpinPlanIdsClaimed: [],
+        freeTaskUsed: Boolean(item?.freeTaskUsed),
+        realName: sanitizeText(item?.realName, 120) || undefined,
+        realNameVerified: Boolean(item?.realNameVerified),
+        legacySnapshot: hasLegacyValues
+          ? {
+              walletBalance: Number(claimedBalance.toFixed(2)),
+              totalEarnings: Number(claimedEarnings.toFixed(2)),
+              activePlanId: claimedPlanId,
+              capturedAt,
+            }
+          : undefined,
+      };
+
+      usersMap.set(id, stored);
+      if (emailLower) existingEmails.add(emailLower);
+      importedUsers += 1;
+      savedIds.push(id);
+    }
+
+    for (const r of rawRequests.slice(0, 30)) {
+      const id = sanitizeText(r?.id, 80);
+      const userId = sanitizeText(r?.userId, 40);
+      const amount = Number(r?.amount);
+      if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || requestsMap.has(id)) continue;
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) continue;
+      if (r?.status && r.status !== 'pending') continue;
+      requestsMap.set(id, {
+        id,
+        orderId: sanitizeText(r?.orderId, 80) || undefined,
+        userId,
+        type: r?.type === 'withdraw' ? 'withdraw' : 'deposit',
+        amount: Number(amount.toFixed(2)),
+        method: sanitizeText(r?.method, 100) || 'DuitNow QR',
+        status: 'pending',
+        date: sanitizeText(r?.date, 64),
+        dateKey: sanitizeText(r?.dateKey, 20) || undefined,
+        reference: sanitizeText(r?.reference, 200) || undefined,
+        receiptImage: isValidReceiptImage(r?.receiptImage) ? r.receiptImage : undefined,
+        createdAtMs: now,
+      });
+      importedRequests += 1;
+    }
+
+    if (importedUsers > 0) saveUsers();
+    if (importedRequests > 0) saveRequests();
+
+    res.json({ ok: true, importedUsers, importedRequests, userIds: savedIds });
+  });
+
   app.post('/api/users/login', (req, res) => {
     const ip = getClientIp(req);
     if (!checkRateLimit('user_login', ip, 25, 10 * 60_000)) {
@@ -1522,6 +1943,37 @@ async function startServer(): Promise<void> {
     clearRateLimit('user_login', ip);
     const token = createUserSession(res, found.id);
     res.json({ ok: true, user: publicUser(found), token });
+  });
+
+  // Public read-only feature controls & rules (never exposes adminEmail/adminPasscode)
+  app.get('/api/site/controls', (_req, res) => {
+    res.json({ ok: true, controls: siteControls });
+  });
+
+  app.put('/api/admin/site/controls', requireAdminAuth, (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    siteControls = sanitizeSiteControls(body, siteControls);
+    saveSiteControls();
+    res.json({ ok: true, controls: siteControls });
+  });
+
+  // Authoritative live profile + requests sync for signed-in member phones
+  app.get('/api/users/me', (req, res) => {
+    const sessionUserId = extractUserSessionUserId(req);
+    if (!sessionUserId) {
+      res.status(401).json({ ok: false, error: 'User session required.' });
+      return;
+    }
+    const u = usersMap.get(sessionUserId);
+    if (!u) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const myRequests = Array.from(requestsMap.values())
+      .filter((r) => r.userId === sessionUserId)
+      .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+      .slice(0, 50);
+    res.json({ ok: true, user: publicUser(u), requests: myRequests, serverNow: Date.now() });
   });
 
   app.post('/api/users/sync', (req, res) => {
@@ -1741,6 +2193,18 @@ async function startServer(): Promise<void> {
       u.totalSpinsUsed = Math.max(0, Math.floor(req.body.totalSpinsUsed));
     }
     if (typeof req.body?.freeTaskUsed === 'boolean') u.freeTaskUsed = req.body.freeTaskUsed;
+    if (typeof req.body?.validReferralsCount === 'number' && Number.isFinite(req.body.validReferralsCount)) {
+      u.validReferralsCount = Math.max(0, Math.floor(req.body.validReferralsCount));
+    }
+    if (typeof req.body?.teamSizeCount === 'number' && Number.isFinite(req.body.teamSizeCount)) {
+      u.teamSizeCount = Math.max(0, Math.floor(req.body.teamSizeCount));
+    }
+    if (req.body?.managementRole === null || typeof req.body?.managementRole === 'string') {
+      u.managementRole = req.body.managementRole ? sanitizeText(req.body.managementRole, 120) : null;
+    }
+    if (req.body?.clearLegacySnapshot === true) {
+      delete u.legacySnapshot;
+    }
     if (typeof req.body?.fundPassword === 'string') u.fundPassword = sanitizeText(req.body.fundPassword, 64);
     if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length >= 4) {
       const salt = crypto.randomBytes(16).toString('hex');
@@ -1916,6 +2380,186 @@ async function startServer(): Promise<void> {
     supportMessagesList = supportMessagesList.filter((m) => m.userId !== userId);
     saveSupportMessages();
     res.json({ ok: true });
+  });
+
+  // ---------------- Persistent A-to-Z App Content (Plans, Gateways/QR, Tasks, CMS, Cash Codes, Moderator Jobs) ----------------
+  app.get('/api/app/content', (_req, res) => {
+    if (!appContent) {
+      res.json({ ok: true, content: null });
+      return;
+    }
+    // Public read-only view (never leaks secret cashCodes list or other users' moderator applications)
+    res.json({
+      ok: true,
+      content: {
+        gateways: appContent.gateways,
+        tiers: appContent.tiers,
+        ranchTasks: appContent.ranchTasks,
+        managementRanks: appContent.managementRanks,
+        publicCms: appContent.publicCms,
+        updatedAtMs: appContent.updatedAtMs,
+      },
+    });
+  });
+
+  app.get('/api/admin/app/content', requireAdminAuth, (_req, res) => {
+    res.json({ ok: true, content: appContent });
+  });
+
+  app.put('/api/admin/app/content', requireAdminAuth, (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const prev: StoredAppContent = appContent || {
+      gateways: [],
+      tiers: [],
+      ranchTasks: [],
+      cashCodes: [],
+      moderatorApplications: [],
+      managementRanks: [],
+      planUpgradeReturns: [],
+      publicCms: {},
+      updatedAtMs: Date.now(),
+    };
+    appContent = {
+      gateways: Array.isArray(body.gateways) ? body.gateways.slice(0, 50) : prev.gateways,
+      tiers: Array.isArray(body.tiers) ? body.tiers.slice(0, 50) : prev.tiers,
+      ranchTasks: Array.isArray(body.ranchTasks) ? body.ranchTasks.slice(0, 100) : prev.ranchTasks,
+      cashCodes: Array.isArray(body.cashCodes) ? (body.cashCodes as StoredCashCode[]).slice(0, 500) : prev.cashCodes,
+      moderatorApplications: Array.isArray(body.moderatorApplications)
+        ? (body.moderatorApplications as StoredModeratorApplication[]).slice(0, 500)
+        : prev.moderatorApplications,
+      managementRanks: Array.isArray(body.managementRanks) ? body.managementRanks.slice(0, 30) : prev.managementRanks,
+      planUpgradeReturns: Array.isArray(body.planUpgradeReturns)
+        ? body.planUpgradeReturns.slice(0, 500)
+        : prev.planUpgradeReturns,
+      publicCms: body.publicCms ? sanitizePublicCms(body.publicCms, prev.publicCms) : prev.publicCms,
+      updatedAtMs: Date.now(),
+    };
+    saveAppContent();
+    res.json({ ok: true, updatedAtMs: appContent.updatedAtMs });
+  });
+
+  // Authoritative single-use Cash Code redemption (updates both users.json & app-content.json)
+  app.post('/api/cash-codes/redeem', (req, res) => {
+    if (!checkRateLimit('cash_code_redeem', getClientIp(req), 20, 5 * 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many attempts. Please wait a moment.' });
+      return;
+    }
+    const sessionUserId = extractUserSessionUserId(req);
+    if (!sessionUserId) {
+      res.status(401).json({ ok: false, error: 'Please sign in to redeem a Cash Code.' });
+      return;
+    }
+    if (siteControls && !siteControls.cashCodesEnabled) {
+      res.status(403).json({ ok: false, error: 'Cash Code redemption is temporarily paused by Admin.' });
+      return;
+    }
+    const u = usersMap.get(sessionUserId);
+    if (!u) {
+      res.status(404).json({ ok: false, error: 'User account not found.' });
+      return;
+    }
+    const normalized = sanitizeText(req.body?.code, 64).toUpperCase();
+    if (!normalized) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid Cash Code.' });
+      return;
+    }
+    if (!appContent || !Array.isArray(appContent.cashCodes)) {
+      res.status(404).json({ ok: false, error: `Cash Code "${normalized}" not found.` });
+      return;
+    }
+    const target = appContent.cashCodes.find((c) => String(c.code || '').trim().toUpperCase() === normalized);
+    if (!target) {
+      res.status(404).json({ ok: false, error: `Cash Code "${normalized}" not found.` });
+      return;
+    }
+    if (!target.enabled) {
+      res.status(403).json({ ok: false, error: `Cash Code "${target.code}" is paused by Admin.` });
+      return;
+    }
+    const redeemedList = Array.isArray(target.redeemedByUserIds) ? target.redeemedByUserIds : [];
+    if ((Number(target.usedCount) || 0) >= (Number(target.maxUses) || 1)) {
+      res.status(409).json({ ok: false, error: `Cash Code "${target.code}" has reached its claim limit.` });
+      return;
+    }
+    if (redeemedList.includes(sessionUserId)) {
+      res.status(409).json({ ok: false, error: `You already redeemed "${target.code}".` });
+      return;
+    }
+    const bonus = Math.max(0, Math.min(100_000, Number(Number(target.bonusAmount || 0).toFixed(2))));
+    target.usedCount = (Number(target.usedCount) || 0) + 1;
+    target.redeemedByUserIds = [...redeemedList, sessionUserId];
+    appContent.updatedAtMs = Date.now();
+    u.walletBalance = Number((u.walletBalance + bonus).toFixed(2));
+    u.totalEarnings = Number((u.totalEarnings + bonus).toFixed(2));
+    u.updatedAtMs = Date.now();
+    saveAppContent();
+    saveUsers();
+    res.json({ ok: true, code: target.code, bonus, walletBalance: u.walletBalance, totalEarnings: u.totalEarnings });
+  });
+
+  // Authoritative Moderator Job application submission saved straight to server
+  app.post('/api/moderator/apply', (req, res) => {
+    if (!checkRateLimit('mod_apply', getClientIp(req), 10, 10 * 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many applications submitted.' });
+      return;
+    }
+    const sessionUserId = extractUserSessionUserId(req);
+    if (!sessionUserId) {
+      res.status(401).json({ ok: false, error: 'Please sign in first.' });
+      return;
+    }
+    if (siteControls && !siteControls.moderatorApplicationsEnabled) {
+      res.status(403).json({ ok: false, error: 'Moderator applications are paused by Admin.' });
+      return;
+    }
+    const u = usersMap.get(sessionUserId);
+    if (!u) {
+      res.status(404).json({ ok: false, error: 'User account not found.' });
+      return;
+    }
+    const contactHandle = sanitizeText(req.body?.contactHandle, 120);
+    if (contactHandle.length < 4) {
+      res.status(400).json({ ok: false, error: 'Enter a valid WhatsApp or Telegram contact.' });
+      return;
+    }
+    const newApp: StoredModeratorApplication = {
+      id: sanitizeText(req.body?.id, 64) || `MOD-${Date.now()}`,
+      userId: sessionUserId,
+      fullName: u.fullName,
+      phone: u.phone,
+      email: u.email,
+      contactHandle,
+      targetRankId: sanitizeText(req.body?.targetRankId, 64),
+      targetRankTitle: sanitizeText(req.body?.targetRankTitle, 120),
+      validReferralsCount: Number(u.validReferralsCount) || 0,
+      teamSizeCount: Number(u.teamSizeCount) || 0,
+      experienceNote: sanitizeText(req.body?.experienceNote, 500),
+      status: 'pending',
+      appliedAt:
+        sanitizeText(req.body?.appliedAt, 64) ||
+        new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+    };
+    if (!appContent) {
+      appContent = {
+        gateways: [],
+        tiers: [],
+        ranchTasks: [],
+        cashCodes: [],
+        moderatorApplications: [newApp],
+        managementRanks: [],
+        planUpgradeReturns: [],
+        publicCms: {},
+        updatedAtMs: Date.now(),
+      };
+    } else {
+      appContent.moderatorApplications = [
+        newApp,
+        ...appContent.moderatorApplications.filter((a) => a.id !== newApp.id),
+      ].slice(0, 500);
+      appContent.updatedAtMs = Date.now();
+    }
+    saveAppContent();
+    res.status(201).json({ ok: true, application: newApp });
   });
 
   // ---------------- Frontend Middleware / Static Serving ----------------

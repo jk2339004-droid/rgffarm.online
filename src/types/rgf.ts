@@ -192,6 +192,12 @@ export interface SiteConfig {
   closedDaysBlockWithdraw?: boolean;
   closedDaysForceNow?: boolean;
   closedDaysMessage?: string;
+  allowRegistrations?: boolean;
+  allowDeposits?: boolean;
+  liveChatEnabled?: boolean;
+  cashCodesEnabled?: boolean;
+  allowCheckIn?: boolean;
+  allowBankBinding?: boolean;
 }
 
 export interface InvestmentTier {
@@ -368,6 +374,12 @@ export interface ManagedUser {
   freeTaskUsed?: boolean;
   realName?: string;
   realNameVerified?: boolean;
+  legacySnapshot?: {
+    walletBalance: number;
+    totalEarnings: number;
+    activePlanId: string | null;
+    capturedAt: string;
+  };
 }
 
 export interface BoundPaymentAccount {
@@ -522,6 +534,12 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   requirePlanForTasks: true,
   requireDepositApproval: true,
   allowWithdrawals: true,
+  allowRegistrations: true,
+  allowDeposits: true,
+  liveChatEnabled: true,
+  cashCodesEnabled: true,
+  allowCheckIn: true,
+  allowBankBinding: true,
   minDeposit: 100,
   minWithdraw: 10,
   dailyCheckInBonus: 0,

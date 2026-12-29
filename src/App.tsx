@@ -80,22 +80,32 @@ import { logoutMerchantAdmin } from './utils/merchantApi';
 import {
   clearAdminSupportChatOnServer,
   deleteAdminUserOnServer,
+  fetchAdminAppContent,
   fetchAdminSupportMessagesFromServer,
   fetchAdminUsersFromServer,
+  fetchMyServerAccount,
+  fetchPublicAppContent,
+  fetchPublicSiteControls,
   fetchUserSupportMessagesFromServer,
   getStoredUserSessionToken,
   importAdminUsersToServer,
   loginUserOnServer,
   markAdminSupportReadOnServer,
   markUserSupportReadOnServer,
+  migrateLegacyPhoneDataToServer,
   patchAdminUserOnServer,
+  redeemCashCodeOnServer,
   registerUserOnServer,
   resolveAdminRequestOnServer,
+  saveAdminAppContent,
+  saveAdminSiteControls,
   saveRequestToServer,
   sendAdminSupportMessageToServer,
   sendUserSupportMessageToServer,
   setStoredUserSessionToken,
-  syncUserProfileToServer
+  submitModeratorAppOnServer,
+  syncUserProfileToServer,
+  type PublicSiteControlsPayload
 } from './utils/userDbApi';
 import {
   ThemeModeId,
@@ -254,6 +264,110 @@ interface PersistedAppState {
   tierArtVersion?: number;
 }
 
+function recoverExtraUsersFromBrowserStorage(
+  baseUsers: ManagedUser[],
+  activeProfile?: Partial<UserProfile> | null,
+  activeUserDeleted?: boolean,
+  isAuthenticated?: boolean
+): ManagedUser[] {
+  const merged = new Map<string, ManagedUser>();
+  for (const u of baseUsers) {
+    if (u && typeof u.id === 'string' && u.id.trim()) {
+      merged.set(u.id.trim(), u);
+    }
+  }
+
+  // Ensure an already-logged-in legacy member is always represented in managedUsers
+  if (
+    isAuthenticated &&
+    !activeUserDeleted &&
+    activeProfile &&
+    typeof activeProfile.memberId === 'string' &&
+    activeProfile.memberId.trim() &&
+    !merged.has(activeProfile.memberId.trim())
+  ) {
+    const id = activeProfile.memberId.trim();
+    merged.set(id, {
+      id,
+      fullName: activeProfile.fullName || 'Royal Member',
+      email: activeProfile.email || '',
+      phone: activeProfile.phone || '+60',
+      walletBalance: 0,
+      totalEarnings: 0,
+      activePlanId: null,
+      status: 'active',
+      createdAt: 'Recovered',
+      loginPassword: activeProfile.loginPassword || '123456',
+      fundPassword: activeProfile.fundPassword || '',
+      avatarLogo: activeProfile.avatarLogo,
+      boundAccounts: Array.isArray(activeProfile.boundAccounts) ? activeProfile.boundAccounts : [],
+      realName: activeProfile.realName,
+      realNameVerified: activeProfile.realNameVerified
+    });
+  }
+
+  // Scan all rgf_* keys in localStorage so older/renamed backup keys are automatically surfaced
+  const skipKeys = new Set<string>([
+    STORAGE_KEY,
+    ADMIN_UI_OPEN_KEY,
+    'rgf_theme_mode',
+    'rgf_last_custom_theme',
+    'rgf_user_session_token_v1'
+  ]);
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith('rgf_') || skipKeys.has(key)) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw || raw[0] !== '{') continue;
+      let parsedKey: Partial<PersistedAppState> | null = null;
+      try {
+        parsedKey = JSON.parse(raw) as Partial<PersistedAppState>;
+      } catch {
+        continue;
+      }
+      if (!parsedKey || typeof parsedKey !== 'object') continue;
+      if (Array.isArray(parsedKey.managedUsers)) {
+        for (const u of parsedKey.managedUsers) {
+          if (u && typeof u.id === 'string' && u.id.trim() && !merged.has(u.id.trim())) {
+            merged.set(u.id.trim(), u);
+          }
+        }
+      }
+      const kp = parsedKey.userProfile;
+      if (
+        kp &&
+        typeof kp.memberId === 'string' &&
+        kp.memberId.trim() &&
+        !merged.has(kp.memberId.trim())
+      ) {
+        const id = kp.memberId.trim();
+        merged.set(id, {
+          id,
+          fullName: kp.fullName || 'Member',
+          email: kp.email || '',
+          phone: kp.phone || '+60',
+          walletBalance: Math.max(0, Number(parsedKey.walletBalance) || 0),
+          totalEarnings: Math.max(0, Number(parsedKey.totalEarnings) || 0),
+          activePlanId: parsedKey.activePlanId || null,
+          status: 'active',
+          createdAt: 'Recovered',
+          loginPassword: kp.loginPassword || '123456',
+          fundPassword: kp.fundPassword || '',
+          avatarLogo: kp.avatarLogo,
+          boundAccounts: Array.isArray(kp.boundAccounts) ? kp.boundAccounts : [],
+          realName: kp.realName,
+          realNameVerified: kp.realNameVerified
+        });
+      }
+    }
+  } catch {
+    // ignore storage iteration errors
+  }
+
+  return Array.from(merged.values());
+}
+
 function loadInitialState(): PersistedAppState {
   const todayKey = getTodayDateKey();
   const defaults: PersistedAppState = {
@@ -295,7 +409,12 @@ function loadInitialState(): PersistedAppState {
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return defaults;
+    if (!raw) {
+      return {
+        ...defaults,
+        managedUsers: recoverExtraUsersFromBrowserStorage(defaults.managedUsers)
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<PersistedAppState>;
     const rawTiers =
       Array.isArray(parsed.tiers) && parsed.tiers.length > 0 ? parsed.tiers : DEFAULT_TIERS;
@@ -511,11 +630,15 @@ function loadInitialState(): PersistedAppState {
           ? parsed.userProfile.boundAccounts
           : []
       },
-      managedUsers: (Array.isArray(parsed.managedUsers) && parsed.managedUsers.length > 0
-        ? parsed.managedUsers
-        : parsed.activeUserDeleted
-        ? []
-        : DEFAULT_MANAGED_USERS
+      managedUsers: recoverExtraUsersFromBrowserStorage(
+        Array.isArray(parsed.managedUsers) && parsed.managedUsers.length > 0
+          ? parsed.managedUsers
+          : parsed.activeUserDeleted
+          ? []
+          : DEFAULT_MANAGED_USERS,
+        parsed.userProfile,
+        Boolean(parsed.activeUserDeleted),
+        Boolean(parsed.isAuthenticated)
       ).map((u) =>
         u.activePlanId && removedTierIds.has(u.activePlanId)
           ? { ...u, activePlanId: null }
@@ -714,6 +837,8 @@ export default function App() {
   const [serverSyncing, setServerSyncing] = useState<boolean>(false);
   const [lastServerSyncAt, setLastServerSyncAt] = useState<string | null>(null);
   const [serverSyncError, setServerSyncError] = useState<string>('');
+  const [siteControlsSaving, setSiteControlsSaving] = useState<boolean>(false);
+  const [siteControlsSyncedAt, setSiteControlsSyncedAt] = useState<string | null>(null);
 
   // Income / Ranch screen state
   const [incomeTab, setIncomeTab] = useState<'dairy' | 'breeding'>('dairy');
@@ -1038,6 +1163,405 @@ export default function App() {
     freeTaskUsed
   ]);
 
+  // Helper to extract only safe public controls (never sends adminEmail/adminPasscode to server)
+  const buildPublicControlsPayload = React.useCallback(
+    (cfg: SiteConfig): Partial<PublicSiteControlsPayload> => ({
+      maintenanceMode: Boolean(cfg.maintenanceMode),
+      maintenanceMessage: cfg.maintenanceMessage || '',
+      showEntryNotices: Boolean(cfg.showEntryNotices),
+      requirePlanForTasks: Boolean(cfg.requirePlanForTasks),
+      requireDepositApproval: Boolean(cfg.requireDepositApproval),
+      allowWithdrawals: Boolean(cfg.allowWithdrawals),
+      allowRegistrations: cfg.allowRegistrations !== false,
+      allowDeposits: cfg.allowDeposits !== false,
+      liveChatEnabled: cfg.liveChatEnabled !== false,
+      cashCodesEnabled: cfg.cashCodesEnabled !== false,
+      allowCheckIn: cfg.allowCheckIn !== false,
+      allowBankBinding: cfg.allowBankBinding !== false,
+      dailySpinEnabled: cfg.dailySpinEnabled !== false,
+      moderatorApplicationsEnabled: cfg.moderatorApplicationsEnabled !== false,
+      planCloseAutoReturnEnabled: cfg.planCloseAutoReturnEnabled !== false,
+      minDeposit: Number(cfg.minDeposit) || 100,
+      minWithdraw: Number(cfg.minWithdraw) || 10,
+      closedDaysEnabled: cfg.closedDaysEnabled !== false,
+      closedDaysOfWeek: Array.isArray(cfg.closedDaysOfWeek) ? cfg.closedDaysOfWeek : [0, 6],
+      closedDaysBlockIncome: cfg.closedDaysBlockIncome !== false,
+      closedDaysBlockWithdraw: cfg.closedDaysBlockWithdraw !== false,
+      closedDaysForceNow: Boolean(cfg.closedDaysForceNow),
+      closedDaysMessage: cfg.closedDaysMessage || ''
+    }),
+    []
+  );
+
+  const handleSaveSiteControls = React.useCallback(
+    async (nextCfg?: SiteConfig, silent = false) => {
+      if (!merchantAdminToken) {
+        if (!silent) {
+          showToast('Saved locally. Unlock Server Admin inside Users & Finance to push to all phones.');
+        }
+        return;
+      }
+      setSiteControlsSaving(true);
+      try {
+        const res = await saveAdminSiteControls(
+          merchantAdminToken,
+          buildPublicControlsPayload(nextCfg || siteConfig)
+        );
+        if (res.ok) {
+          setSiteControlsSyncedAt(
+            new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+          );
+          if (!silent) showToast('Feature controls saved & synced live to all user phones!');
+        } else if (!silent) {
+          showToast(res.error || 'Could not sync feature controls right now.');
+        }
+      } finally {
+        setSiteControlsSaving(false);
+      }
+    },
+    [buildPublicControlsPayload, merchantAdminToken, siteConfig]
+  );
+
+  // Pull live public Feature Controls from server so every phone immediately reflects Admin switches
+  useEffect(() => {
+    if (adminOpen) return;
+    let cancelled = false;
+    const pullControls = async () => {
+      const res = await fetchPublicSiteControls();
+      if (cancelled || !res.ok || !res.controls) return;
+      const c = res.controls;
+      setSiteConfig((prev) => ({
+        ...prev,
+        maintenanceMode: c.maintenanceMode,
+        maintenanceMessage: c.maintenanceMessage || prev.maintenanceMessage,
+        showEntryNotices: c.showEntryNotices,
+        requirePlanForTasks: c.requirePlanForTasks,
+        requireDepositApproval: c.requireDepositApproval,
+        allowWithdrawals: c.allowWithdrawals,
+        allowRegistrations: c.allowRegistrations,
+        allowDeposits: c.allowDeposits,
+        liveChatEnabled: c.liveChatEnabled,
+        cashCodesEnabled: c.cashCodesEnabled,
+        allowCheckIn: c.allowCheckIn,
+        allowBankBinding: c.allowBankBinding,
+        dailySpinEnabled: c.dailySpinEnabled,
+        moderatorApplicationsEnabled: c.moderatorApplicationsEnabled,
+        planCloseAutoReturnEnabled: c.planCloseAutoReturnEnabled,
+        minDeposit: c.minDeposit,
+        minWithdraw: c.minWithdraw,
+        closedDaysEnabled: c.closedDaysEnabled,
+        closedDaysOfWeek: c.closedDaysOfWeek,
+        closedDaysBlockIncome: c.closedDaysBlockIncome,
+        closedDaysBlockWithdraw: c.closedDaysBlockWithdraw,
+        closedDaysForceNow: c.closedDaysForceNow,
+        closedDaysMessage: c.closedDaysMessage || prev.closedDaysMessage
+      }));
+    };
+    void pullControls();
+    const id = window.setInterval(() => void pullControls(), 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [adminOpen]);
+
+  // Extract safe public CMS branding/settings (never includes adminEmail or adminPasscode)
+  const buildPublicCmsPayload = React.useCallback((cfg: SiteConfig): Record<string, unknown> => {
+    const { adminEmail: _ae, adminPasscode: _ap, ...rest } = cfg;
+    return rest as Record<string, unknown>;
+  }, []);
+
+  // Pull live public content (plans, gateways/QR, tasks, ranks, CMS text/colors) on all user phones
+  useEffect(() => {
+    if (adminOpen) return;
+    let cancelled = false;
+    const pullContent = async () => {
+      const res = await fetchPublicAppContent();
+      if (cancelled || !res.ok || !res.content) return;
+      const c = res.content;
+      if (Array.isArray(c.gateways) && c.gateways.length > 0) {
+        setGateways(c.gateways as unknown as PaymentGateway[]);
+      }
+      if (Array.isArray(c.tiers) && c.tiers.length > 0) {
+        setTiers(c.tiers as unknown as InvestmentTier[]);
+      }
+      if (Array.isArray(c.ranchTasks) && c.ranchTasks.length > 0) {
+        setRanchTasks(c.ranchTasks as unknown as RanchTaskItem[]);
+      }
+      if (Array.isArray(c.managementRanks) && c.managementRanks.length > 0) {
+        setManagementRanks(c.managementRanks as unknown as ManagementRankRule[]);
+      }
+      if (c.publicCms && typeof c.publicCms === 'object') {
+        setSiteConfig((prev) => ({
+          ...prev,
+          ...(c.publicCms as Partial<SiteConfig>),
+          // Always preserve local admin credentials if present
+          adminEmail: prev.adminEmail,
+          adminPasscode: prev.adminPasscode
+        }));
+      }
+    };
+    void pullContent();
+    const id = window.setInterval(() => void pullContent(), 45_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [adminOpen]);
+
+  // Admin: hydrate full A-to-Z app content from server on unlock, then auto-save any edit
+  const adminContentHydratedRef = React.useRef<boolean>(false);
+  useEffect(() => {
+    if (!merchantAdminToken) {
+      adminContentHydratedRef.current = false;
+      return;
+    }
+    if (!adminOpen) return;
+    let cancelled = false;
+    const hydrateContent = async () => {
+      const res = await fetchAdminAppContent(merchantAdminToken);
+      if (cancelled) return;
+      if (res.ok && res.content) {
+        const c = res.content;
+        if (Array.isArray(c.gateways) && c.gateways.length > 0) {
+          setGateways(c.gateways as unknown as PaymentGateway[]);
+        }
+        if (Array.isArray(c.tiers) && c.tiers.length > 0) {
+          setTiers(c.tiers as unknown as InvestmentTier[]);
+        }
+        if (Array.isArray(c.ranchTasks) && c.ranchTasks.length > 0) {
+          setRanchTasks(c.ranchTasks as unknown as RanchTaskItem[]);
+        }
+        if (Array.isArray(c.cashCodes)) {
+          setCashCodes(c.cashCodes as unknown as CashCodeItem[]);
+        }
+        if (Array.isArray(c.moderatorApplications)) {
+          setModeratorApplications(c.moderatorApplications as unknown as ModeratorApplication[]);
+        }
+        if (Array.isArray(c.managementRanks) && c.managementRanks.length > 0) {
+          setManagementRanks(c.managementRanks as unknown as ManagementRankRule[]);
+        }
+        if (Array.isArray(c.planUpgradeReturns)) {
+          setPlanUpgradeReturns(c.planUpgradeReturns as unknown as PlanUpgradeReturnRecord[]);
+        }
+        if (c.publicCms && typeof c.publicCms === 'object') {
+          setSiteConfig((prev) => ({
+            ...prev,
+            ...(c.publicCms as Partial<SiteConfig>),
+            adminEmail: prev.adminEmail,
+            adminPasscode: prev.adminPasscode
+          }));
+        }
+        adminContentHydratedRef.current = true;
+      } else if (res.ok && res.content === null) {
+        // First time ever: seed server app-content.json with current Admin state
+        await saveAdminAppContent(merchantAdminToken, {
+          gateways: gateways as unknown as Record<string, unknown>[],
+          tiers: tiers as unknown as Record<string, unknown>[],
+          ranchTasks: ranchTasks as unknown as Record<string, unknown>[],
+          cashCodes: cashCodes as unknown as Record<string, unknown>[],
+          moderatorApplications: moderatorApplications as unknown as Record<string, unknown>[],
+          managementRanks: managementRanks as unknown as Record<string, unknown>[],
+          planUpgradeReturns: planUpgradeReturns as unknown as Record<string, unknown>[],
+          publicCms: buildPublicCmsPayload(siteConfig)
+        });
+        adminContentHydratedRef.current = true;
+      }
+    };
+    void hydrateContent();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adminOpen, merchantAdminToken]);
+
+  useEffect(() => {
+    if (!adminOpen || !merchantAdminToken || !adminContentHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void saveAdminAppContent(merchantAdminToken, {
+        gateways: gateways as unknown as Record<string, unknown>[],
+        tiers: tiers as unknown as Record<string, unknown>[],
+        ranchTasks: ranchTasks as unknown as Record<string, unknown>[],
+        cashCodes: cashCodes as unknown as Record<string, unknown>[],
+        moderatorApplications: moderatorApplications as unknown as Record<string, unknown>[],
+        managementRanks: managementRanks as unknown as Record<string, unknown>[],
+        planUpgradeReturns: planUpgradeReturns as unknown as Record<string, unknown>[],
+        publicCms: buildPublicCmsPayload(siteConfig)
+      });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [
+    adminOpen,
+    merchantAdminToken,
+    gateways,
+    tiers,
+    ranchTasks,
+    cashCodes,
+    moderatorApplications,
+    managementRanks,
+    planUpgradeReturns,
+    siteConfig,
+    buildPublicCmsPayload
+  ]);
+
+  // Silently migrate ANY legacy phone-stored accounts & pending requests the moment a user
+  // opens the site — even if they are currently on the login screen (cookie-free, add-only).
+  const legacyPhoneBatchMigratedRef = React.useRef<boolean>(false);
+  const legacyMigrationPromiseRef = React.useRef<Promise<unknown> | null>(null);
+  useEffect(() => {
+    if (adminOpen || legacyPhoneBatchMigratedRef.current) return;
+    const realLocalUsers = managedUsers
+      .filter(
+        (u) =>
+          u &&
+          typeof u.id === 'string' &&
+          u.id.trim() &&
+          !(
+            u.id === 'RGF-5647' &&
+            u.fullName === 'Royal Member' &&
+            !u.email &&
+            (!u.phone || u.phone === '+60') &&
+            (!u.boundAccounts || u.boundAccounts.length === 0)
+          )
+      )
+      .map((u) => {
+        // Ensure currently active member carries their latest local balance/plan in the read-only snapshot
+        if (isAuthenticated && !activeUserDeleted && u.id === userProfile.memberId) {
+          return {
+            ...u,
+            fullName: userProfile.fullName || u.fullName,
+            email: userProfile.email || u.email,
+            phone: userProfile.phone || u.phone,
+            walletBalance: Math.max(u.walletBalance || 0, walletBalance || 0),
+            totalEarnings: Math.max(u.totalEarnings || 0, totalEarnings || 0),
+            activePlanId: activePlanId || u.activePlanId || null,
+            boundAccounts:
+              userProfile.boundAccounts && userProfile.boundAccounts.length > 0
+                ? userProfile.boundAccounts
+                : u.boundAccounts
+          };
+        }
+        return u;
+      });
+    const pendingLocalRequests = requests.filter((r) => r && r.status === 'pending');
+
+    if (realLocalUsers.length === 0 && pendingLocalRequests.length === 0) return;
+    legacyPhoneBatchMigratedRef.current = true;
+
+    legacyMigrationPromiseRef.current = migrateLegacyPhoneDataToServer(
+      realLocalUsers,
+      pendingLocalRequests
+    ).then((res) => {
+      if (res.ok && Array.isArray(res.userIds) && res.userIds.length > 0) {
+        setServerUserIds((prev) => Array.from(new Set([...res.userIds!, ...prev])));
+      }
+    });
+  }, [
+    adminOpen,
+    managedUsers,
+    requests,
+    isAuthenticated,
+    activeUserDeleted,
+    userProfile.memberId,
+    userProfile.fullName,
+    userProfile.email,
+    userProfile.phone,
+    userProfile.boundAccounts,
+    walletBalance,
+    totalEarnings,
+    activePlanId
+  ]);
+
+  // Silently obtain a server session for already-logged-in legacy browser users (who lack a token)
+  // so their profile edits & pending requests immediately sync to the live Admin DB.
+  const legacySelfSyncedRef = React.useRef<string>('');
+  useEffect(() => {
+    if (!isAuthenticated || activeUserDeleted || adminOpen || !userProfile.memberId) return;
+    if (getStoredUserSessionToken()) return;
+    if (legacySelfSyncedRef.current === userProfile.memberId) return;
+    legacySelfSyncedRef.current = userProfile.memberId;
+
+    const existingLocal = managedUsers.find((u) => u.id === userProfile.memberId);
+    const password =
+      userProfile.loginPassword && userProfile.loginPassword.length >= 4
+        ? userProfile.loginPassword
+        : existingLocal?.loginPassword && existingLocal.loginPassword.length >= 4
+        ? existingLocal.loginPassword
+        : '123456';
+
+    const syncSafeFieldsAndRequests = () => {
+      void syncUserProfileToServer({
+        fullName: userProfile.fullName,
+        email: userProfile.email,
+        phone: userProfile.phone,
+        fundPassword: userProfile.fundPassword,
+        avatarLogo: userProfile.avatarLogo,
+        boundAccounts: userProfile.boundAccounts,
+        realName: userProfile.realName,
+        realNameVerified: userProfile.realNameVerified,
+        freeTaskUsed
+      });
+      const ownPending = requests.filter(
+        (r) => r && r.userId === userProfile.memberId && r.status === 'pending'
+      );
+      for (const reqItem of ownPending.slice(0, 15)) {
+        void saveRequestToServer(reqItem);
+      }
+    };
+
+    const runUpgrade = async () => {
+      if (legacyMigrationPromiseRef.current) {
+        await legacyMigrationPromiseRef.current.catch(() => undefined);
+      }
+      const res = await registerUserOnServer({
+        id: userProfile.memberId,
+        fullName: userProfile.fullName || existingLocal?.fullName || 'Member',
+        phone: userProfile.phone || existingLocal?.phone || '+60',
+        email: userProfile.email || existingLocal?.email || '',
+        password,
+        fundPassword: userProfile.fundPassword || existingLocal?.fundPassword || '',
+        referralCode: existingLocal?.referralCode || '',
+        avatarLogo: userProfile.avatarLogo || existingLocal?.avatarLogo || LOGOS.darkGreenGold,
+        createdAt:
+          existingLocal?.createdAt ||
+          new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+      });
+      if (res.ok) {
+        setServerUserIds((prev) =>
+          prev.includes(userProfile.memberId) ? prev : [userProfile.memberId, ...prev]
+        );
+        syncSafeFieldsAndRequests();
+      } else if (res.status === 409) {
+        const loginRes = await loginUserOnServer(userProfile.memberId, password);
+        if (loginRes.ok) {
+          setServerUserIds((prev) =>
+            prev.includes(userProfile.memberId) ? prev : [userProfile.memberId, ...prev]
+          );
+          syncSafeFieldsAndRequests();
+        }
+      }
+    };
+
+    void runUpgrade();
+  }, [
+    isAuthenticated,
+    activeUserDeleted,
+    adminOpen,
+    userProfile.memberId,
+    userProfile.fullName,
+    userProfile.phone,
+    userProfile.email,
+    userProfile.loginPassword,
+    userProfile.fundPassword,
+    userProfile.avatarLogo,
+    userProfile.boundAccounts,
+    userProfile.realName,
+    userProfile.realNameVerified,
+    freeTaskUsed,
+    managedUsers,
+    requests
+  ]);
+
   const mergeServerAndLocalUsers = React.useCallback(
     (serverUsers: ManagedUser[], localUsers: ManagedUser[]): ManagedUser[] => {
       const merged = new Map<string, ManagedUser>();
@@ -1085,6 +1609,101 @@ export default function App() {
     },
     []
   );
+
+  // Live authoritative sync of signed-in member's balance, plan, status & approved/rejected requests
+  const knownReqStatusRef = React.useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!isAuthenticated || activeUserDeleted || adminOpen) return;
+    let cancelled = false;
+
+    const pullMyAccount = async () => {
+      if (!getStoredUserSessionToken()) return;
+      const res = await fetchMyServerAccount();
+      if (cancelled || res.status === 401 || !res.ok || !res.user) return;
+      const srv = res.user;
+
+      if (srv.status === 'banned') {
+        setManagedUsers((prev) => mergeServerAndLocalUsers([srv], prev));
+        setIsAuthenticated(false);
+        setStoredUserSessionToken(null);
+        showToast(srv.banReason || 'Your account has been restricted by Admin.');
+        return;
+      }
+
+      setManagedUsers((prev) => mergeServerAndLocalUsers([srv], prev));
+
+      if (typeof srv.walletBalance === 'number' && Number.isFinite(srv.walletBalance)) {
+        setWalletBalance((prev) => {
+          if (Math.abs(srv.walletBalance - prev) > 0.005) {
+            if (srv.walletBalance > prev) setHasDeposited(true);
+            return srv.walletBalance;
+          }
+          return prev;
+        });
+      }
+      if (typeof srv.totalEarnings === 'number' && Number.isFinite(srv.totalEarnings)) {
+        setTotalEarnings((prev) => (srv.totalEarnings > prev ? srv.totalEarnings : prev));
+      }
+      if (srv.activePlanId !== undefined && srv.activePlanId !== null) {
+        setActivePlanId((prev) => (prev !== srv.activePlanId ? srv.activePlanId : prev));
+        setHasDeposited(true);
+      }
+      if (typeof srv.spinCredits === 'number' && Number.isFinite(srv.spinCredits)) {
+        setSpinCredits((prev) => (prev !== srv.spinCredits ? srv.spinCredits! : prev));
+      }
+      if (Array.isArray(srv.paidSpinPlanIdsClaimed) && srv.paidSpinPlanIdsClaimed.length > 0) {
+        setPaidSpinPlanIdsClaimed(srv.paidSpinPlanIdsClaimed);
+      }
+
+      const srvReqs = res.requests || [];
+      if (srvReqs.length > 0) {
+        setRequests((prev) => mergeServerAndLocalRequests(srvReqs, prev));
+        const statusMap = new Map<string, string>();
+        let toastedApproval = false;
+        for (const sr of srvReqs) {
+          statusMap.set(sr.id, sr.status);
+          const prevStatus = knownReqStatusRef.current.get(sr.id);
+          if (prevStatus === 'pending' && sr.status === 'approved' && !toastedApproval) {
+            toastedApproval = true;
+            showToast(
+              sr.type === 'deposit'
+                ? `Deposit RM ${Number(sr.amount).toFixed(2)} approved & added to wallet!`
+                : `Withdrawal RM ${Number(sr.amount).toFixed(2)} approved!`
+            );
+          } else if (prevStatus === 'pending' && sr.status === 'rejected' && !toastedApproval) {
+            toastedApproval = true;
+            showToast(
+              sr.type === 'withdraw'
+                ? `Withdrawal RM ${Number(sr.amount).toFixed(2)} rejected & refunded.`
+                : `Deposit RM ${Number(sr.amount).toFixed(2)} was rejected.`
+            );
+          }
+        }
+        knownReqStatusRef.current = statusMap;
+        setTransactions((prev) =>
+          prev.map((tx) => {
+            const st = statusMap.get(tx.id);
+            if (!st) return tx;
+            const nextStatus: 'Approved' | 'Rejected' | 'Pending' =
+              st === 'approved' ? 'Approved' : st === 'rejected' ? 'Rejected' : 'Pending';
+            return tx.status === nextStatus ? tx : { ...tx, status: nextStatus };
+          })
+        );
+      }
+    };
+
+    void pullMyAccount();
+    const id = window.setInterval(() => void pullMyAccount(), 12_000);
+    const onFocus = () => void pullMyAccount();
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [isAuthenticated, activeUserDeleted, adminOpen, mergeServerAndLocalRequests, mergeServerAndLocalUsers]);
 
   const handleRefreshServerUsers = React.useCallback(
     async (silent = false) => {
@@ -1158,10 +1777,38 @@ export default function App() {
     [handleRefreshServerUsers, merchantAdminToken, mergeServerAndLocalRequests, mergeServerAndLocalUsers]
   );
 
-  // Auto-sync live server users & deposit/withdraw requests every 10s whenever Admin Panel is open
+  // Keep refs to latest browser users/requests so Admin unlock auto-imports once without re-triggering
+  const autoRescuedAdminRef = React.useRef<boolean>(false);
+  const managedUsersLatestRef = React.useRef<ManagedUser[]>(managedUsers);
+  const requestsLatestRef = React.useRef<DepositWithdrawRequest[]>(requests);
   useEffect(() => {
-    if (!adminOpen || !merchantAdminToken) return;
-    void handleRefreshServerUsers(true);
+    managedUsersLatestRef.current = managedUsers;
+  }, [managedUsers]);
+  useEffect(() => {
+    requestsLatestRef.current = requests;
+  }, [requests]);
+
+  // Auto-rescue local browser users on Server Admin unlock & auto-sync live server DB every 10s
+  useEffect(() => {
+    if (!merchantAdminToken) {
+      autoRescuedAdminRef.current = false;
+      return;
+    }
+    if (!adminOpen) return;
+
+    const runInitialSync = async () => {
+      if (!autoRescuedAdminRef.current) {
+        autoRescuedAdminRef.current = true;
+        const localUsers = managedUsersLatestRef.current;
+        const localReqs = requestsLatestRef.current;
+        if (localUsers.length > 0 || localReqs.length > 0) {
+          await importAdminUsersToServer(merchantAdminToken, localUsers, localReqs);
+        }
+      }
+      await handleRefreshServerUsers(true);
+    };
+
+    void runInitialSync();
     const id = window.setInterval(() => {
       void handleRefreshServerUsers(true);
     }, 10000);
@@ -1341,6 +1988,10 @@ export default function App() {
   }, [adminOpen, merchantAdminToken, mergeSupportMessages]);
 
   const handleUserSendSupportMessage = (text: string) => {
+    if (siteConfig.liveChatEnabled === false) {
+      showToast('Live Support Chat is temporarily paused by Admin.');
+      return;
+    }
     const trimmed = text.trim();
     if (!trimmed) return;
     const nowTime = new Date().toLocaleTimeString('en-GB', {
@@ -1988,6 +2639,10 @@ export default function App() {
   };
 
   const handleDailyCheckIn = (prizeAmount?: number) => {
+    if (siteConfig.allowCheckIn === false) {
+      showToast('Daily Check-In & Bonus is currently paused by Admin.');
+      return;
+    }
     if (closedDayStatus.incomeBlocked) {
       showToast(
         `Closed Day (${closedDayStatus.dayName}): Income is paused today. Your spin ticket stays saved until ${closedDayStatus.nextOpenDayName}.`
@@ -2373,6 +3028,10 @@ export default function App() {
 
   const handleBindPaymentAccount = (e: React.FormEvent) => {
     e.preventDefault();
+    if (siteConfig.allowBankBinding === false) {
+      showToast('Bank & E-Wallet binding changes are temporarily paused by Admin.');
+      return;
+    }
     if (!userProfile.realNameVerified) {
       showToast(
         tr(
@@ -2460,6 +3119,10 @@ export default function App() {
     }
 
     if (activeMode === 'recharge') {
+      if (siteConfig.allowDeposits === false) {
+        showToast('Deposits are temporarily paused by Admin. Please check back soon.');
+        return;
+      }
       if (val < siteConfig.minDeposit) {
         showToast(`Minimum deposit is RM ${siteConfig.minDeposit.toFixed(2)}.`);
         return;
@@ -2839,7 +3502,15 @@ export default function App() {
       void approveAdminServerOrder(merchantAdminToken, req.orderId);
     }
     if (merchantAdminToken) {
-      void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'approved');
+      void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'approved').then((res) => {
+        if (res.ok) {
+          void handleRefreshServerUsers(true);
+        } else {
+          showToast(res.error || 'Warning: Server sync failed. Refresh & retry approval.');
+        }
+      });
+    } else {
+      showToast('Unlock Server Admin passcode first inside Users & Finance so approvals sync to user phones!');
     }
 
     const nextReqs = requests.map((r) =>
@@ -2898,7 +3569,15 @@ export default function App() {
       void rejectAdminServerOrder(merchantAdminToken, req.orderId);
     }
     if (merchantAdminToken) {
-      void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'rejected');
+      void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'rejected').then((res) => {
+        if (res.ok) {
+          void handleRefreshServerUsers(true);
+        } else {
+          showToast(res.error || 'Warning: Server sync failed. Refresh & retry rejection.');
+        }
+      });
+    } else {
+      showToast('Unlock Server Admin passcode first inside Users & Finance so rejections sync to user phones!');
     }
 
     const nextReqs = requests.map((r) =>
@@ -3323,7 +4002,14 @@ export default function App() {
     showToast('Reset daily tasks for active paid plan member (free trial & spins unaffected).');
   };
 
-  const handleRedeemCashCode = (rawCode: string) => {
+  const handleRedeemCashCode = async (rawCode: string) => {
+    if (siteConfig.cashCodesEnabled === false) {
+      setCashCodeFeedback({
+        ok: false,
+        message: 'Cash Code redemption is temporarily paused by Admin.'
+      });
+      return;
+    }
     const normalized = rawCode.trim().toUpperCase();
     if (!normalized) {
       setCashCodeFeedback({
@@ -3332,6 +4018,58 @@ export default function App() {
       });
       return;
     }
+
+    // Prefer authoritative server redemption when user has an active session token
+    if (getStoredUserSessionToken()) {
+      const srvRes = await redeemCashCodeOnServer(normalized);
+      if (srvRes.ok && typeof srvRes.bonus === 'number') {
+        const bonus = srvRes.bonus;
+        const codeLabel = srvRes.code || normalized;
+        if (typeof srvRes.walletBalance === 'number') setWalletBalance(srvRes.walletBalance);
+        if (typeof srvRes.totalEarnings === 'number') setTotalEarnings(srvRes.totalEarnings);
+        setCashCodes((prev) =>
+          prev.map((item) =>
+            item.code.trim().toUpperCase() === codeLabel.toUpperCase()
+              ? {
+                  ...item,
+                  usedCount: item.usedCount + 1,
+                  redeemedByUserIds: item.redeemedByUserIds.includes(userProfile.memberId)
+                    ? item.redeemedByUserIds
+                    : [...item.redeemedByUserIds, userProfile.memberId]
+                }
+              : item
+          )
+        );
+        setTransactions((prev) => [
+          {
+            id: `CASH-${Date.now()}`,
+            type: 'Cash Code Bonus',
+            amount: bonus,
+            method: `Cash Code (${codeLabel})`,
+            date: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+            status: 'Approved',
+            reference: codeLabel
+          },
+          ...prev
+        ]);
+        setCashCodeInput('');
+        setCashCodeFeedback({
+          ok: true,
+          message: `RM ${bonus.toFixed(2)} Cash Code bonus credited directly to your Wallet!`,
+          bonus
+        });
+        showToast(`Redeemed ${codeLabel}! +RM ${bonus.toFixed(2)} added to Wallet.`);
+        return;
+      }
+      if (srvRes.status === 400 || srvRes.status === 403 || srvRes.status === 404 || srvRes.status === 409 || srvRes.status === 429) {
+        setCashCodeFeedback({
+          ok: false,
+          message: srvRes.error || `Cash Code "${normalized}" could not be redeemed.`
+        });
+        return;
+      }
+    }
+
     const target = cashCodes.find((c) => c.code.trim().toUpperCase() === normalized);
     if (!target) {
       setCashCodeFeedback({
@@ -3503,6 +4241,14 @@ export default function App() {
     };
 
     setModeratorApplications((prev) => [newApp, ...prev]);
+    void submitModeratorAppOnServer({
+      id: newApp.id,
+      contactHandle: newApp.contactHandle,
+      targetRankId: newApp.targetRankId,
+      targetRankTitle: newApp.targetRankTitle,
+      experienceNote: newApp.experienceNote,
+      appliedAt: newApp.appliedAt
+    });
     showToast(`Online Moderator application (${input.targetRankTitle}) submitted to RGF Admin!`);
     return true;
   };
@@ -3526,6 +4272,13 @@ export default function App() {
         };
       })
     );
+    if (merchantAdminToken) {
+      void patchAdminUserOnServer(merchantAdminToken, userId, {
+        validReferralsCount: cleanRef,
+        teamSizeCount: cleanTeam,
+        ...(managementRole !== undefined ? { managementRole } : {})
+      });
+    }
     showToast(`Updated ${userId}: ${cleanRef} valid referrals · Team ${cleanTeam}.`);
   };
 
@@ -3536,17 +4289,29 @@ export default function App() {
       return;
     }
     const cleanRole = roleLabel.trim() || 'Online Moderator';
+    let nextWallet = 0;
+    let nextEarn = 0;
     setManagedUsers((prev) =>
-      prev.map((u) =>
-        u.id === userId
-          ? {
-              ...u,
-              walletBalance: Number((u.walletBalance + cleanAmount).toFixed(2)),
-              totalEarnings: Number((u.totalEarnings + cleanAmount).toFixed(2))
-            }
-          : u
-      )
+      prev.map((u) => {
+        if (u.id !== userId) return u;
+        nextWallet = Number((u.walletBalance + cleanAmount).toFixed(2));
+        nextEarn = Number((u.totalEarnings + cleanAmount).toFixed(2));
+        return {
+          ...u,
+          walletBalance: nextWallet,
+          totalEarnings: nextEarn
+        };
+      })
     );
+    if (merchantAdminToken) {
+      const targetUser = managedUsers.find((u) => u.id === userId);
+      if (targetUser) {
+        void patchAdminUserOnServer(merchantAdminToken, userId, {
+          walletBalance: Number((targetUser.walletBalance + cleanAmount).toFixed(2)),
+          totalEarnings: Number((targetUser.totalEarnings + cleanAmount).toFixed(2))
+        });
+      }
+    }
     if (userId === userProfile.memberId && !activeUserDeleted) {
       setWalletBalance((prev) => Number((prev + cleanAmount).toFixed(2)));
       setTotalEarnings((prev) => Number((prev + cleanAmount).toFixed(2)));
@@ -3965,6 +4730,9 @@ export default function App() {
     referralCode: string;
     avatarLogo: string;
   }): Promise<string | null> => {
+    if (siteConfig.allowRegistrations === false) {
+      return 'New member registrations are temporarily paused by Admin. Please check back shortly.';
+    }
     const cleanName = payload.fullName.trim();
     const cleanPhone = payload.phone.trim();
     const cleanEmail = payload.email.trim();
@@ -4232,6 +5000,52 @@ export default function App() {
           onRestoreCloudData={(members, cloudReqs) =>
             void handleRestoreCloudData(members, cloudReqs)
           }
+          onSaveSiteControls={(nextCfg, silent) => void handleSaveSiteControls(nextCfg, silent)}
+          siteControlsSaving={siteControlsSaving}
+          siteControlsSyncedAt={siteControlsSyncedAt}
+          onAdminRestoreLegacyBalance={(userId) => {
+            const target = managedUsers.find((u) => u.id === userId);
+            if (!target?.legacySnapshot) return;
+            if (!merchantAdminToken) {
+              showToast('Unlock Server Admin passcode first to restore balances permanently.');
+              return;
+            }
+            const snap = target.legacySnapshot;
+            const nextBalance = Number(Math.max(target.walletBalance || 0, snap.walletBalance || 0).toFixed(2));
+            const nextEarnings = Number(Math.max(target.totalEarnings || 0, snap.totalEarnings || 0).toFixed(2));
+            const nextPlan = target.activePlanId || snap.activePlanId || null;
+            void patchAdminUserOnServer(merchantAdminToken, userId, {
+              walletBalance: nextBalance,
+              totalEarnings: nextEarnings,
+              activePlanId: nextPlan,
+              clearLegacySnapshot: true
+            }).then((res) => {
+              if (res.ok) {
+                setManagedUsers((prev) =>
+                  prev.map((u) =>
+                    u.id === userId
+                      ? {
+                          ...u,
+                          walletBalance: nextBalance,
+                          totalEarnings: nextEarnings,
+                          activePlanId: nextPlan,
+                          legacySnapshot: undefined
+                        }
+                      : u
+                  )
+                );
+                if (userId === userProfile.memberId && !activeUserDeleted) {
+                  setWalletBalance(nextBalance);
+                  setTotalEarnings(nextEarnings);
+                  if (nextPlan) setActivePlanId(nextPlan);
+                }
+                void handleRefreshServerUsers(true);
+                showToast(`Restored ${target.fullName} (${userId}): RM ${nextBalance.toFixed(2)}!`);
+              } else {
+                showToast(res.error || 'Could not restore old balance right now.');
+              }
+            });
+          }}
           onClose={() => {
             safeStorageRemove(ADMIN_UI_OPEN_KEY);
             void logoutMerchantAdmin(merchantAdminToken);
