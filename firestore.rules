@@ -1,0 +1,182 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'jk2339004@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprints (No existing()/diff() inside helpers)
+    function isValidAdminRecord(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && data.uid is string && data.uid == adminUid && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCloudMember(data, docId) {
+      return data.keys().hasAll([
+          'memberId', 'fullName', 'email', 'phone',
+          'walletBalance', 'totalEarnings', 'status',
+          'freeTaskUsed', 'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'memberId', 'fullName', 'email', 'phone',
+          'walletBalance', 'totalEarnings', 'activePlanId',
+          'status', 'referralCode', 'registeredDate',
+          'spinCredits', 'totalSpinsUsed', 'freeTaskUsed',
+          'realName', 'realNameVerified',
+          'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && data.memberId is string && data.memberId == docId && data.memberId.size() <= 64
+        && data.fullName is string && data.fullName.size() <= 120
+        && data.email is string && data.email.size() <= 160
+        && data.phone is string && data.phone.size() <= 40
+        && data.walletBalance is number && data.walletBalance >= 0
+        && data.totalEarnings is number && data.totalEarnings >= 0
+        && (!('activePlanId' in data) || (data.activePlanId is string && data.activePlanId.size() <= 64))
+        && data.status is string && data.status in ['active', 'banned']
+        && (!('referralCode' in data) || (data.referralCode is string && data.referralCode.size() <= 64))
+        && (!('registeredDate' in data) || (data.registeredDate is string && data.registeredDate.size() <= 64))
+        && (!('spinCredits' in data) || (data.spinCredits is number && data.spinCredits >= 0))
+        && (!('totalSpinsUsed' in data) || (data.totalSpinsUsed is number && data.totalSpinsUsed >= 0))
+        && data.freeTaskUsed is bool
+        && (!('realName' in data) || (data.realName is string && data.realName.size() <= 120))
+        && (!('realNameVerified' in data) || data.realNameVerified is bool)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudRequest(data, docId) {
+      return data.keys().hasAll([
+          'requestId', 'userId', 'type', 'amount',
+          'method', 'status', 'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'requestId', 'orderId', 'userId', 'type', 'amount',
+          'method', 'status', 'dateLabel', 'reference',
+          'ownerUid', 'createdAt', 'updatedAt'
+        ])
+        && data.requestId is string && data.requestId == docId && data.requestId.size() <= 80
+        && (!('orderId' in data) || (data.orderId is string && data.orderId.size() <= 80))
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 64 && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.type is string && data.type in ['deposit', 'withdraw']
+        && data.amount is number && data.amount > 0 && data.amount <= 1000000
+        && data.method is string && data.method.size() <= 100
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && (!('dateLabel' in data) || (data.dateLabel is string && data.dateLabel.size() <= 64))
+        && (!('reference' in data) || (data.reference is string && data.reference.size() <= 200))
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudBackup(data, docId) {
+      return data.keys().hasAll(['backupId', 'memberCount', 'requestCount', 'ownerUid', 'createdAt'])
+        && data.keys().hasOnly(['backupId', 'memberCount', 'requestCount', 'ownerUid', 'createdAt'])
+        && data.backupId is string && data.backupId == docId && data.backupId.size() <= 80
+        && data.memberCount is number && data.memberCount >= 0
+        && data.requestCount is number && data.requestCount >= 0
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    // Admins collection (only verified bootstrapped admin can manage roles)
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isBootstrappedAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isBootstrappedAdmin() && isValidId(adminUid)
+        && isValidAdminRecord(incoming(), adminUid)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(adminUid);
+    }
+
+    // Cloud Member Vault (Admin-only PII isolation)
+    match /cloudMembers/{memberId} {
+      allow get: if isAdmin() && isValidId(memberId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(memberId)
+        && isValidCloudMember(incoming(), memberId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(memberId)
+        && isValidCloudMember(incoming(), memberId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'email', 'phone', 'walletBalance', 'totalEarnings',
+          'activePlanId', 'status', 'referralCode', 'registeredDate',
+          'spinCredits', 'totalSpinsUsed', 'freeTaskUsed',
+          'realName', 'realNameVerified', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(memberId);
+    }
+
+    // Cloud Deposit/Withdraw Requests Vault (Admin-only)
+    match /cloudRequests/{requestId} {
+      allow get: if isAdmin() && isValidId(requestId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(requestId)
+        && isValidCloudRequest(incoming(), requestId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(requestId)
+        && isValidCloudRequest(incoming(), requestId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'orderId', 'userId', 'type', 'amount', 'method',
+          'status', 'dateLabel', 'reference', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+
+    // Cloud Backup Audit History (Admin-only, immutable entries)
+    match /cloudBackups/{backupId} {
+      allow get: if isAdmin() && isValidId(backupId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(backupId)
+        && isValidCloudBackup(incoming(), backupId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(backupId);
+    }
+  }
+}

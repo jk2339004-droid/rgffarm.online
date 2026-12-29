@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
   Lock,
   RefreshCw,
   Server,
   ShieldCheck,
-  Webhook,
   XCircle
 } from 'lucide-react';
 import {
   approveAdminServerOrder,
+  changeMerchantAdminPassword,
   claimMerchantAdminPassword,
   fetchAdminServerOrders,
   fetchMerchantAdminStatus,
@@ -45,10 +48,16 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
   const [status, setStatus] = useState<MerchantAdminStatus | null>(null);
   const [orders, setOrders] = useState<ServerMerchantOrder[]>([]);
   const [passcodeInput, setPasscodeInput] = useState('');
+  const [showPasscode, setShowPasscode] = useState(false);
   const [authError, setAuthError] = useState('');
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [actingOrderId, setActingOrderId] = useState<string | null>(null);
+  const [showChangePass, setShowChangePass] = useState(false);
+  const [currPass, setCurrPass] = useState('');
+  const [nextPass, setNextPass] = useState('');
+  const [confirmNextPass, setConfirmNextPass] = useState('');
+  const [changePassMsg, setChangePassMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const isAuthed = Boolean(merchantAdminToken || status?.authenticated);
 
@@ -112,6 +121,35 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
     }
   };
 
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setChangePassMsg(null);
+    if (nextPass.trim().length < 4) {
+      setChangePassMsg({ ok: false, text: 'New password must be at least 4 characters.' });
+      return;
+    }
+    if (nextPass !== confirmNextPass) {
+      setChangePassMsg({ ok: false, text: 'New passwords do not match.' });
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await changeMerchantAdminPassword(merchantAdminToken, currPass, nextPass.trim());
+      if (res.ok) {
+        if (res.token) setMerchantAdminToken(res.token);
+        setCurrPass('');
+        setNextPass('');
+        setConfirmNextPass('');
+        setChangePassMsg({ ok: true, text: 'Server password updated!' });
+        showToast('Server Admin password changed successfully!');
+      } else {
+        setChangePassMsg({ ok: false, text: res.error || 'Could not change password.' });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleApprove = async (orderId: string) => {
     if (!isAuthed) return;
     setActingOrderId(orderId);
@@ -151,6 +189,7 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
   };
 
   const isClaimMode = Boolean(status && !status.claimed && !status.envConfigured);
+  const isBackendMissing = status === null && !refreshing;
 
   return (
     <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3">
@@ -161,10 +200,10 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
           </div>
           <div className="min-w-0">
             <h3 className="text-xs sm:text-sm font-extrabold text-[#132a1c] truncate">
-              Live Merchant Payment Server (Backend)
+              Live Payment &amp; User Server (Backend)
             </h3>
             <p className="text-[11px] text-[#5c7264] truncate">
-              Authoritative order status, auto-expiry, SSE live tracking &amp; HMAC webhook endpoint
+              Authoritative user DB, deposit/withdraw approvals &amp; password security
             </p>
           </div>
         </div>
@@ -172,31 +211,35 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap">
           <span
             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold ${
-              status?.ok ? 'bg-[#dcfce7] text-[#15803d]' : 'bg-[#fef2f2] text-[#b91c1c]'
+              status?.ok ? 'bg-[#dcfce7] text-[#15803d]' : 'bg-[#fef3c7] text-[#92400e]'
             }`}
           >
             <ShieldCheck className="w-3 h-3" />
-            <span>{status?.ok ? 'Server Online' : 'Offline'}</span>
+            <span>{refreshing ? 'Checking...' : status?.ok ? 'Server Online' : 'Backend Unavailable'}</span>
           </span>
-          <span
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold ${
-              status?.webhookConfigured
-                ? 'bg-[#e0f2fe] text-[#0369a1]'
-                : 'bg-[#fef3c7] text-[#92400e]'
-            }`}
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold bg-[#e0f2fe] text-[#0369a1]">
+            <span>{status?.webhookConfigured ? 'Webhook Ready' : 'Self-Hosted QR Mode'}</span>
+          </span>
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void loadStatusAndOrders(merchantAdminToken)}
+            className="min-h-[30px] px-2.5 rounded-lg bg-[#f7f9f5] hover:bg-[#edf4ee] border border-[#cde0d1] text-[10px] font-extrabold text-[#14532d] inline-flex items-center gap-1"
           >
-            <Webhook className="w-3 h-3" />
-            <span>{status?.webhookConfigured ? 'Webhook Ready' : 'Webhook Key Unset'}</span>
-          </span>
-          {isAuthed && (
+            <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>{isBackendMissing ? 'Retry' : 'Sync'}</span>
+          </button>
+          {isAuthed && !status?.envConfigured && (
             <button
               type="button"
-              disabled={refreshing}
-              onClick={() => void loadStatusAndOrders(merchantAdminToken)}
-              className="min-h-[30px] px-2 rounded-lg bg-[#f7f9f5] border border-[#cde0d1] text-[10px] font-extrabold text-[#14532d] inline-flex items-center gap-1"
+              onClick={() => {
+                setShowChangePass((prev) => !prev);
+                setChangePassMsg(null);
+              }}
+              className="min-h-[30px] px-2.5 rounded-lg bg-[#edf6ef] hover:bg-[#dcfce7] border border-[#b8dfc0] text-[10px] font-extrabold text-[#14532d] inline-flex items-center gap-1"
             >
-              <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
-              <span>Sync</span>
+              <KeyRound className="w-3 h-3" />
+              <span>Change Password</span>
             </button>
           )}
         </div>
@@ -205,37 +248,60 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
       {/* Inline Setup / Unlock Form when Admin session isn't active */}
       {!isAuthed ? (
         <form onSubmit={handleAuthSubmit} className="bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-3 space-y-2.5">
+          {isBackendMissing && (
+            <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3 py-2 text-[11px] text-[#92400e] space-y-1">
+              <p className="font-extrabold">
+                Live backend server reachable noy (jodi static preview link e thaken).
+              </p>
+              <p>
+                Tap <strong>Retry</strong> or open the live full-stack app link. Meanwhile, your{' '}
+                <strong>Firebase Cloud Firestore Backup / Restore</strong> &amp;{' '}
+                <strong>Export / Import JSON</strong> above still work 100% directly!
+              </p>
+            </div>
+          )}
+
           <div className="flex items-start gap-2 text-xs text-[#3f5949]">
             <Lock className="w-4 h-4 text-[#15803d] shrink-0 mt-0.5" />
             <div>
               <p className="font-extrabold text-[#132a1c]">
                 {isClaimMode
-                  ? 'First-Run Setup: Set Merchant Server Admin Password'
-                  : 'Unlock Merchant Server Orders'}
+                  ? 'First-Run Setup: Create Your Server Admin Password'
+                  : 'Unlock Server Database & Payment Orders'}
               </p>
               <p className="text-[11px] text-[#5c7264] mt-0.5">
                 {isClaimMode
-                  ? 'Choose your server-side admin password once (stored securely as a salted hash) to approve or reject live payment orders.'
-                  : 'Enter your server admin passcode (or ADMIN_PASSCODE secret) to manage live orders.'}
+                  ? 'First time only: choose your own password (4+ chars) and tap Set & Unlock. You can change it anytime later.'
+                  : 'Enter your Server Admin passcode to sync all registered users and approve/reject live orders.'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-2">
-            <input
-              type="password"
-              value={passcodeInput}
-              onChange={(e) => {
-                setPasscodeInput(e.target.value);
-                setAuthError('');
-              }}
-              placeholder={isClaimMode ? 'Create server password (4+ chars)' : 'Enter server passcode'}
-              className="flex-1 min-h-[40px] px-3 py-2 rounded-xl border border-[#cde0d1] bg-white text-xs font-bold text-[#132a1c] outline-none focus:border-[#16a34a]"
-            />
+            <div className="relative flex-1 flex items-center">
+              <input
+                type={showPasscode ? 'text' : 'password'}
+                value={passcodeInput}
+                onChange={(e) => {
+                  setPasscodeInput(e.target.value);
+                  setAuthError('');
+                }}
+                placeholder={isClaimMode ? 'Create server password (4+ chars)' : 'Enter server passcode'}
+                className="w-full min-h-[40px] pl-3 pr-10 py-2 rounded-xl border border-[#cde0d1] bg-white text-xs font-bold text-[#132a1c] outline-none focus:border-[#16a34a]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPasscode((prev) => !prev)}
+                aria-label={showPasscode ? 'Hide password' : 'Show password'}
+                className="absolute right-2.5 text-[#5c7264] hover:text-[#14532d]"
+              >
+                {showPasscode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
             <button
               type="submit"
               disabled={busy}
-              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-xs font-extrabold whitespace-nowrap shrink-0"
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] disabled:opacity-60 text-white text-xs font-extrabold whitespace-nowrap shrink-0"
             >
               {busy ? 'Checking...' : isClaimMode ? 'Set & Unlock' : 'Unlock Server'}
             </button>
@@ -244,12 +310,81 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
         </form>
       ) : (
         <div className="space-y-2.5">
+          {showChangePass && (
+            <form
+              onSubmit={(e) => void handleChangePassword(e)}
+              className="bg-[#f0fdf4] border border-[#86efac] rounded-xl p-3 space-y-2.5 text-xs"
+            >
+              <div className="flex items-center justify-between">
+                <p className="font-extrabold text-[#14532d] flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Change Server Admin Password</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowChangePass(false)}
+                  className="text-[11px] font-bold text-[#4b6355] hover:text-[#132a1c]"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="password"
+                  value={currPass}
+                  onChange={(e) => setCurrPass(e.target.value)}
+                  placeholder="Current password"
+                  required
+                  className="px-3 py-2 rounded-lg border border-[#cde0d1] bg-white font-bold"
+                />
+                <input
+                  type="password"
+                  value={nextPass}
+                  onChange={(e) => setNextPass(e.target.value)}
+                  placeholder="New password (4+ chars)"
+                  required
+                  className="px-3 py-2 rounded-lg border border-[#cde0d1] bg-white font-bold"
+                />
+                <input
+                  type="password"
+                  value={confirmNextPass}
+                  onChange={(e) => setConfirmNextPass(e.target.value)}
+                  placeholder="Confirm new password"
+                  required
+                  className="px-3 py-2 rounded-lg border border-[#cde0d1] bg-white font-bold"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {changePassMsg ? (
+                  <p className={`text-[11px] font-bold ${changePassMsg.ok ? 'text-[#15803d]' : 'text-[#b91c1c]'}`}>
+                    {changePassMsg.text}
+                  </p>
+                ) : (
+                  <span className="text-[11px] text-[#5c7264]">
+                    Stored securely as a salted scrypt hash on server.
+                  </span>
+                )}
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold"
+                >
+                  {busy ? 'Saving...' : 'Save Password'}
+                </button>
+              </div>
+            </form>
+          )}
+
           <div className="rounded-xl bg-[#f0fdf4] border border-[#bbf7d0] px-3 py-2 text-[11px] text-[#14532d] flex flex-wrap items-center justify-between gap-2">
             <span>
-              Webhook URL: <strong className="font-mono">POST /api/payments/webhook</strong>
+              Live Orders:{' '}
+              <strong>
+                {orders.filter((o) => o.status === 'pending').length} pending ·{' '}
+                {orders.filter((o) => o.status === 'paid').length} paid
+              </strong>
             </span>
-            <span className="font-bold text-[#15803d]">
-              {orders.filter((o) => o.status === 'pending').length} pending · {orders.filter((o) => o.status === 'paid').length} paid
+            <span className="font-semibold text-[#15803d]">
+              {status?.webhookConfigured ? 'Auto Webhook Active' : 'Manual Approval (Self-Hosted QR)'}
             </span>
           </div>
 

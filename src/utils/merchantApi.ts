@@ -120,6 +120,22 @@ export async function ackServerOrderCredit(
   }
 }
 
+async function safeApiJson(res: Response): Promise<{ ok: boolean; [k: string]: unknown }> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    return {
+      ok: false,
+      error:
+        'Backend API unavailable on this link (received HTML instead of JSON). Open the live Development/Full-Stack URL or use Firebase Cloud Backup.'
+    };
+  }
+  try {
+    return (await res.json()) as { ok: boolean; [k: string]: unknown };
+  } catch {
+    return { ok: false, error: 'Invalid server response. Please retry.' };
+  }
+}
+
 export async function fetchMerchantAdminStatus(
   token?: string | null
 ): Promise<MerchantAdminStatus | null> {
@@ -129,9 +145,13 @@ export async function fetchMerchantAdminStatus(
     const res = await fetch('/api/payments/admin/status', {
       headers,
       credentials: 'same-origin',
+      cache: 'no-store',
     });
     if (!res.ok) return null;
-    return await res.json();
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return null;
+    const data = await res.json();
+    return data?.ok ? (data as MerchantAdminStatus) : null;
   } catch {
     return null;
   }
@@ -144,15 +164,16 @@ export async function claimMerchantAdminPassword(
     const res = await fetch('/api/payments/admin/claim', {
       method: 'POST',
       credentials: 'same-origin',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'RGF-Admin',
       },
       body: JSON.stringify({ passcode }),
     });
-    return await res.json();
+    return (await safeApiJson(res)) as { ok: boolean; token?: string; error?: string };
   } catch {
-    return { ok: false, error: 'Server unreachable.' };
+    return { ok: false, error: 'Server unreachable. Tap Retry or check your internet.' };
   }
 }
 
@@ -163,15 +184,40 @@ export async function loginMerchantAdmin(
     const res = await fetch('/api/payments/admin/session', {
       method: 'POST',
       credentials: 'same-origin',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'RGF-Admin',
       },
       body: JSON.stringify({ passcode }),
     });
-    return await res.json();
+    return (await safeApiJson(res)) as { ok: boolean; token?: string; error?: string };
   } catch {
-    return { ok: false, error: 'Server unreachable.' };
+    return { ok: false, error: 'Server unreachable. Tap Retry or check your internet.' };
+  }
+}
+
+export async function changeMerchantAdminPassword(
+  token: string | null | undefined,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ ok: boolean; token?: string; error?: string }> {
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'RGF-Admin',
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('/api/payments/admin/change-password', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers,
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    return (await safeApiJson(res)) as { ok: boolean; token?: string; error?: string };
+  } catch {
+    return { ok: false, error: 'Server unreachable. Tap Retry or check your internet.' };
   }
 }
 

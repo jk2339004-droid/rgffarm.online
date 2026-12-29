@@ -24,7 +24,7 @@ import babyGoatsHillsideImg from '../assets/images/baby_goats_herd_hillside_1797
 interface AuthScreenProps {
   siteConfig: SiteConfig;
   managedUsers: ManagedUser[];
-  onLogin: (identifier: string, password: string) => string | null;
+  onLogin: (identifier: string, password: string) => Promise<string | null> | string | null;
   onQuickUserLogin: (userId: string) => string | null;
   onRegister: (payload: {
     memberId: string;
@@ -35,7 +35,7 @@ interface AuthScreenProps {
     fundPassword: string;
     referralCode: string;
     avatarLogo: string;
-  }) => string | null;
+  }) => Promise<string | null> | string | null;
   onOpenDownloadApp?: () => void;
   isPwaInstalled?: boolean;
   lang?: AppLang;
@@ -98,36 +98,49 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [showRegPass, setShowRegPass] = useState<boolean>(false);
 
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [submitting, setSubmitting] = useState<boolean>(false);
 
   const handleRefreshMemberId = () => {
     setGeneratedMemberId(generateUniqueMemberId(existingIdSet));
   };
 
-  const handleSubmitLogin = (e: React.FormEvent) => {
+  const handleSubmitLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg('');
-    const err = onLogin(identifier, loginPassword);
-    if (err) setErrorMsg(err);
+    setSubmitting(true);
+    try {
+      const err = await onLogin(identifier, loginPassword);
+      if (err) setErrorMsg(err);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleSubmitRegister = (e: React.FormEvent) => {
+  const handleSubmitRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg('');
     if (regPassword !== regConfirmPassword) {
       setErrorMsg('Password and Confirm Password do not match.');
       return;
     }
-    const err = onRegister({
-      memberId: generatedMemberId,
-      fullName: regName,
-      phone: regPhone,
-      email: regEmail,
-      password: regPassword,
-      fundPassword: '',
-      referralCode: regReferral,
-      avatarLogo: selectedCrest
-    });
-    if (err) setErrorMsg(err);
+    setSubmitting(true);
+    try {
+      const err = await onRegister({
+        memberId: generatedMemberId,
+        fullName: regName,
+        phone: regPhone,
+        email: regEmail,
+        password: regPassword,
+        fundPassword: '',
+        referralCode: regReferral,
+        avatarLogo: selectedCrest
+      });
+      if (err) setErrorMsg(err);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const activeUsersForQuickAccess = managedUsers.filter((u) => u.status === 'active').slice(0, 3);
@@ -414,10 +427,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                 <button
                   type="submit"
-                  className="relative overflow-hidden w-full min-h-[48px] py-3 px-4 rounded-2xl bg-[#16a34a] hover:bg-[#15803d] border-b-[4px] border-[#052e16] active:border-b active:translate-y-[2px] text-white font-extrabold text-sm shadow-sm transition-all flex items-center justify-center gap-2"
+                  disabled={submitting}
+                  className="relative overflow-hidden w-full min-h-[48px] py-3 px-4 rounded-2xl bg-[#16a34a] hover:bg-[#15803d] disabled:opacity-70 border-b-[4px] border-[#052e16] active:border-b active:translate-y-[2px] text-white font-extrabold text-sm shadow-sm transition-all flex items-center justify-center gap-2"
                 >
                   <span className="absolute inset-y-0 w-12 bg-white/25 animate-shine-sweep pointer-events-none" />
-                  <span className="relative">Sign In to Farm</span>
+                  <span className="relative">{submitting ? 'Signing In...' : 'Sign In to Farm'}</span>
                   <ArrowRight className="w-4 h-4 relative" />
                 </button>
               </form>
@@ -616,10 +630,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                 <button
                   type="submit"
-                  className="relative overflow-hidden w-full min-h-[48px] py-3 px-4 rounded-2xl bg-[#16a34a] hover:bg-[#15803d] border-b-[4px] border-[#052e16] active:border-b active:translate-y-[2px] text-white font-extrabold text-sm shadow-sm transition-all flex items-center justify-center gap-2"
+                  disabled={submitting}
+                  className="relative overflow-hidden w-full min-h-[48px] py-3 px-4 rounded-2xl bg-[#16a34a] hover:bg-[#15803d] disabled:opacity-70 border-b-[4px] border-[#052e16] active:border-b active:translate-y-[2px] text-white font-extrabold text-sm shadow-sm transition-all flex items-center justify-center gap-2"
                 >
                   <span className="absolute inset-y-0 w-12 bg-white/25 animate-shine-sweep pointer-events-none" />
-                  <span className="relative">Create Account &amp; Enter Farm</span>
+                  <span className="relative">
+                    {submitting ? 'Saving Account...' : 'Create Account & Enter Farm'}
+                  </span>
                   <ArrowRight className="w-4 h-4 relative" />
                 </button>
               </form>

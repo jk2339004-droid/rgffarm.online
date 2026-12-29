@@ -49,7 +49,12 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const ORDERS_FILE = path.resolve(DATA_DIR, 'merchant-orders.json');
 const ADMIN_AUTH_FILE = path.resolve(DATA_DIR, 'admin-auth.json');
 const ADMIN_SESSIONS_FILE = path.resolve(DATA_DIR, 'admin-sessions.json');
+const USERS_FILE = path.resolve(DATA_DIR, 'users.json');
+const USERS_BACKUP_FILE = path.resolve(DATA_DIR, 'users-backup.json');
+const USER_SESSIONS_FILE = path.resolve(DATA_DIR, 'user-sessions.json');
+const REQUESTS_FILE = path.resolve(DATA_DIR, 'requests.json');
 const ADMIN_SESSION_COOKIE = 'rgf_admin_sess';
+const USER_SESSION_COOKIE = 'rgf_user_sess';
 
 const ALLOWED_PROVIDERS = new Set<GatewayProvider>([
   'duitnow',
@@ -504,8 +509,271 @@ function verifyWebhookSignature(rawBody: string, signatureHeader: string): boole
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// ==================== Persistent Registered Users & Requests Database ====================
+interface StoredBoundAccount {
+  id: string;
+  gatewayId: string;
+  gatewayName: string;
+  provider: GatewayProvider;
+  bankName?: string;
+  accountName: string;
+  accountNumber: string;
+  boundAt: string;
+}
+
+interface StoredUser {
+  id: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  walletBalance: number;
+  totalEarnings: number;
+  activePlanId: string | null;
+  status: 'active' | 'banned';
+  banReason?: string;
+  createdAt: string;
+  registeredAtMs: number;
+  updatedAtMs: number;
+  passwordSalt: string;
+  passwordHash: string;
+  fundPassword?: string;
+  avatarLogo?: string;
+  referralCode?: string;
+  boundAccounts?: StoredBoundAccount[];
+  spinCredits?: number;
+  totalSpinsUsed?: number;
+  paidSpinPlanIdsClaimed?: string[];
+  freeTaskUsed?: boolean;
+  realName?: string;
+  realNameVerified?: boolean;
+}
+
+interface StoredRequestItem {
+  id: string;
+  orderId?: string;
+  userId: string;
+  type: 'deposit' | 'withdraw';
+  amount: number;
+  method: string;
+  status: 'pending' | 'approved' | 'rejected';
+  date: string;
+  dateKey?: string;
+  reference?: string;
+  receiptImage?: string;
+  createdAtMs: number;
+}
+
+let usersMap = new Map<string, StoredUser>();
+let requestsMap = new Map<string, StoredRequestItem>();
+const userSessions = new Map<string, { userId: string; expiresAt: number }>();
+
+function publicUser(u: StoredUser) {
+  const { passwordSalt: _s, passwordHash: _h, ...safe } = u;
+  return safe;
+}
+
+function buildUsersSummary() {
+  let active = 0;
+  let banned = 0;
+  let paid = 0;
+  let free = 0;
+  let totalWalletBalance = 0;
+  let totalEarnings = 0;
+  for (const u of usersMap.values()) {
+    if (u.status === 'banned') banned += 1;
+    else active += 1;
+    if (u.activePlanId && u.activePlanId !== 'intern') paid += 1;
+    else free += 1;
+    totalWalletBalance += Number(u.walletBalance) || 0;
+    totalEarnings += Number(u.totalEarnings) || 0;
+  }
+  return {
+    total: usersMap.size,
+    active,
+    banned,
+    paid,
+    free,
+    totalWalletBalance: Number(totalWalletBalance.toFixed(2)),
+    totalEarnings: Number(totalEarnings.toFixed(2)),
+  };
+}
+
+function loadUsers(): void {
+  try {
+    const fileToRead = fs.existsSync(USERS_FILE)
+      ? USERS_FILE
+      : fs.existsSync(USERS_BACKUP_FILE)
+      ? USERS_BACKUP_FILE
+      : null;
+    if (!fileToRead) return;
+    const raw = fs.readFileSync(fileToRead, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const next = new Map<string, StoredUser>();
+      for (const item of parsed) {
+        if (item && typeof item.id === 'string' && USER_ID_REGEX.test(item.id)) {
+          next.set(item.id, item as StoredUser);
+        }
+      }
+      usersMap = next;
+    }
+  } catch {
+    // fallback to backup file if main file was ever damaged
+    try {
+      if (fs.existsSync(USERS_BACKUP_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(USERS_BACKUP_FILE, 'utf8'));
+        if (Array.isArray(parsed)) {
+          const next = new Map<string, StoredUser>();
+          for (const item of parsed) {
+            if (item && typeof item.id === 'string' && USER_ID_REGEX.test(item.id)) {
+              next.set(item.id, item as StoredUser);
+            }
+          }
+          usersMap = next;
+        }
+      }
+    } catch {
+      // keep existing memory map
+    }
+  }
+}
+
+function saveUsers(): void {
+  try {
+    const list = Array.from(usersMap.values()).sort(
+      (a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0)
+    );
+    writeJsonAtomic(USERS_FILE, list);
+    // Keep a rolling redundant backup copy so registered users are never lost
+    writeJsonAtomic(USERS_BACKUP_FILE, list);
+  } catch {
+    // ignore transient disk errors
+  }
+}
+
+function loadRequests(): void {
+  try {
+    if (!fs.existsSync(REQUESTS_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(REQUESTS_FILE, 'utf8'));
+    if (Array.isArray(parsed)) {
+      const next = new Map<string, StoredRequestItem>();
+      for (const item of parsed) {
+        if (item && typeof item.id === 'string' && ORDER_ID_REGEX.test(item.id)) {
+          next.set(item.id, item as StoredRequestItem);
+        }
+      }
+      requestsMap = next;
+    }
+  } catch {
+    // ignore corrupted file safely
+  }
+}
+
+function saveRequests(): void {
+  try {
+    const list = Array.from(requestsMap.values())
+      .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+      .slice(0, 1000);
+    writeJsonAtomic(REQUESTS_FILE, list);
+  } catch {
+    // ignore transient disk errors
+  }
+}
+
+function loadUserSessions(): void {
+  try {
+    if (!fs.existsSync(USER_SESSIONS_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(USER_SESSIONS_FILE, 'utf8')) as Record<string, { userId: string; expiresAt: number }>;
+    const now = Date.now();
+    for (const [hash, entry] of Object.entries(parsed || {})) {
+      if (entry && typeof entry.userId === 'string' && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+        userSessions.set(hash, entry);
+      }
+    }
+  } catch {
+    // ignore corrupted session file
+  }
+}
+
+function saveUserSessions(): void {
+  try {
+    const now = Date.now();
+    const out: Record<string, { userId: string; expiresAt: number }> = {};
+    for (const [hash, entry] of userSessions.entries()) {
+      if (entry.expiresAt > now) {
+        out[hash] = entry;
+      } else {
+        userSessions.delete(hash);
+      }
+    }
+    writeJsonAtomic(USER_SESSIONS_FILE, out);
+  } catch {
+    // ignore transient disk errors
+  }
+}
+
+function createUserSession(res: Response, userId: string): string {
+  const now = Date.now();
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashSessionToken(rawToken);
+  userSessions.set(tokenHash, { userId, expiresAt: now + SESSION_TTL_MS });
+  saveUserSessions();
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  res.setHeader(
+    'Set-Cookie',
+    `${USER_SESSION_COOKIE}=${encodeURIComponent(rawToken)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+  return rawToken;
+}
+
+function extractUserSessionUserId(req: Request): string | null {
+  const header = req.headers.authorization || '';
+  let rawToken: string | null = null;
+  if (header.startsWith('Bearer ')) {
+    const t = header.slice(7).trim();
+    if (t.length >= 32) rawToken = t;
+  }
+  if (!rawToken) {
+    const cookieHeader = req.headers.cookie || '';
+    for (const part of cookieHeader.split(';')) {
+      const [k, ...rest] = part.trim().split('=');
+      if (k === USER_SESSION_COOKIE && rest.length > 0) {
+        try {
+          const val = decodeURIComponent(rest.join('=')).trim();
+          if (val.length >= 32) {
+            rawToken = val;
+            break;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  if (!rawToken) return null;
+  const entry = userSessions.get(hashSessionToken(rawToken));
+  if (!entry || entry.expiresAt <= Date.now()) return null;
+  return entry.userId;
+}
+
+function verifyUserPassword(u: StoredUser, candidate: string): boolean {
+  if (!candidate || !u.passwordSalt || !u.passwordHash) return false;
+  try {
+    const computedHex = hashPasswordScrypt(candidate, u.passwordSalt);
+    const computedBuf = Buffer.from(computedHex, 'hex');
+    const storedBuf = Buffer.from(u.passwordHash, 'hex');
+    if (computedBuf.length !== storedBuf.length) return false;
+    return crypto.timingSafeEqual(computedBuf, storedBuf);
+  } catch {
+    return false;
+  }
+}
+
 loadOrders();
 loadAdminSessions();
+loadUsers();
+loadUserSessions();
+loadRequests();
 sweepExpiredOrders();
 const expiryInterval = setInterval(sweepExpiredOrders, 10_000);
 expiryInterval.unref?.();
@@ -551,6 +819,16 @@ async function startServer(): Promise<void> {
       webhookConfigured: Boolean((process.env.MERCHANT_WEBHOOK_SECRET || '').trim()),
       apiKeyConfigured: Boolean((process.env.MERCHANT_API_KEY || '').trim()),
       hostedGatewayConfigured,
+      serverNow: Date.now(),
+    });
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'rgf-backend',
+      usersCount: usersMap.size,
+      requestsCount: requestsMap.size,
       serverNow: Date.now(),
     });
   });
@@ -640,6 +918,36 @@ async function startServer(): Promise<void> {
       return;
     }
     clearRateLimit('admin_login', ip);
+    const token = createAdminSession(res);
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/payments/admin/change-password', requireAdminAuth, (req, res) => {
+    if ((process.env.ADMIN_PASSCODE || '').trim()) {
+      res.status(409).json({
+        ok: false,
+        error: 'Server passcode is managed by environment secret (ADMIN_PASSCODE).',
+      });
+      return;
+    }
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = sanitizeText(req.body?.newPassword, 128);
+    if (!verifyAdminPassword(currentPassword)) {
+      res.status(401).json({ ok: false, error: 'Current server password is incorrect.' });
+      return;
+    }
+    if (newPassword.length < 4) {
+      res.status(400).json({ ok: false, error: 'New password must be at least 4 characters.' });
+      return;
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPasswordScrypt(newPassword, salt);
+    writeJsonAtomic(ADMIN_AUTH_FILE, {
+      salt,
+      hash,
+      claimedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
     const token = createAdminSession(res);
     res.json({ ok: true, token });
   });
@@ -1053,6 +1361,395 @@ async function startServer(): Promise<void> {
     }
 
     res.status(400).json({ ok: false, error: 'Unsupported webhook status.' });
+  });
+
+  // ---------------- Persistent User Registration / Login / Sync Routes ----------------
+  app.post('/api/users/register', (req, res) => {
+    if (!checkRateLimit('user_register', getClientIp(req), 30, 10 * 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many registrations. Please wait a moment.' });
+      return;
+    }
+    const id = sanitizeText(req.body?.id, 40);
+    const fullName = sanitizeText(req.body?.fullName, 120);
+    const phone = sanitizeText(req.body?.phone, 40) || '+60';
+    const email = sanitizeText(req.body?.email, 160);
+    const password = String(req.body?.password || '');
+    const fundPassword = sanitizeText(req.body?.fundPassword, 64);
+    const referralCode = sanitizeText(req.body?.referralCode, 64);
+    const avatarLogo = sanitizeText(req.body?.avatarLogo, 512);
+    const createdAt =
+      sanitizeText(req.body?.createdAt, 64) ||
+      new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+
+    if (!USER_ID_REGEX.test(id)) {
+      res.status(400).json({ ok: false, error: 'Invalid Member ID format.' });
+      return;
+    }
+    if (fullName.length < 2) {
+      res.status(400).json({ ok: false, error: 'Please enter your full name.' });
+      return;
+    }
+    if (password.length < 4 || password.length > 128) {
+      res.status(400).json({ ok: false, error: 'Password must be at least 4 characters.' });
+      return;
+    }
+
+    const emailLower = email.toLowerCase();
+    for (const u of usersMap.values()) {
+      if (u.id.toLowerCase() === id.toLowerCase()) {
+        res.status(409).json({ ok: false, error: 'Member ID is already registered. Tap New ID or Sign In.' });
+        return;
+      }
+      if (emailLower && u.email && u.email.toLowerCase() === emailLower) {
+        res.status(409).json({ ok: false, error: 'This email is already registered. Please Sign In.' });
+        return;
+      }
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPasswordScrypt(password, salt);
+    const now = Date.now();
+    const stored: StoredUser = {
+      id,
+      fullName,
+      email,
+      phone,
+      walletBalance: 0,
+      totalEarnings: 0,
+      activePlanId: null,
+      status: 'active',
+      createdAt,
+      registeredAtMs: now,
+      updatedAtMs: now,
+      passwordSalt: salt,
+      passwordHash: hash,
+      fundPassword,
+      avatarLogo,
+      referralCode,
+      boundAccounts: [],
+      spinCredits: 0,
+      totalSpinsUsed: 0,
+      paidSpinPlanIdsClaimed: [],
+      freeTaskUsed: false,
+    };
+
+    usersMap.set(id, stored);
+    saveUsers();
+    const token = createUserSession(res, id);
+    res.status(201).json({ ok: true, user: publicUser(stored), token });
+  });
+
+  app.post('/api/users/login', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit('user_login', ip, 25, 10 * 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many login attempts. Please wait a minute.' });
+      return;
+    }
+    const identifier = sanitizeText(req.body?.identifier, 160).toLowerCase();
+    const identifierDigits = identifier.replace(/\s+/g, '');
+    const password = String(req.body?.password || '');
+
+    if (!identifier || !password) {
+      res.status(400).json({ ok: false, error: 'Member ID / Phone / Email and password required.' });
+      return;
+    }
+
+    let found: StoredUser | null = null;
+    for (const u of usersMap.values()) {
+      if (
+        u.id.toLowerCase() === identifier ||
+        (u.email && u.email.toLowerCase() === identifier) ||
+        (u.phone && u.phone.replace(/\s+/g, '').toLowerCase() === identifierDigits)
+      ) {
+        found = u;
+        break;
+      }
+    }
+
+    if (!found) {
+      res.status(404).json({ ok: false, error: 'Account not found on server.' });
+      return;
+    }
+    if (!verifyUserPassword(found, password)) {
+      res.status(401).json({ ok: false, error: 'Incorrect password. Please try again.' });
+      return;
+    }
+    if (found.status === 'banned') {
+      res.status(403).json({ ok: false, error: found.banReason || 'Account restricted. Please contact Live Support.' });
+      return;
+    }
+
+    clearRateLimit('user_login', ip);
+    const token = createUserSession(res, found.id);
+    res.json({ ok: true, user: publicUser(found), token });
+  });
+
+  app.post('/api/users/sync', (req, res) => {
+    const sessionUserId = extractUserSessionUserId(req);
+    if (!sessionUserId) {
+      res.status(401).json({ ok: false, error: 'User session required.' });
+      return;
+    }
+    const u = usersMap.get(sessionUserId);
+    if (!u) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+
+    // Only allow syncing safe member-owned fields (never status/ban/balance forgery)
+    if (typeof req.body?.fullName === 'string') {
+      const n = sanitizeText(req.body.fullName, 120);
+      if (n.length >= 2) u.fullName = n;
+    }
+    if (typeof req.body?.email === 'string') {
+      u.email = sanitizeText(req.body.email, 160);
+    }
+    if (typeof req.body?.phone === 'string') {
+      u.phone = sanitizeText(req.body.phone, 40);
+    }
+    if (typeof req.body?.fundPassword === 'string') {
+      u.fundPassword = sanitizeText(req.body.fundPassword, 64);
+    }
+    if (typeof req.body?.avatarLogo === 'string') {
+      u.avatarLogo = sanitizeText(req.body.avatarLogo, 512);
+    }
+    if (typeof req.body?.referralCode === 'string') {
+      u.referralCode = sanitizeText(req.body.referralCode, 64);
+    }
+    if (typeof req.body?.realName === 'string') {
+      u.realName = sanitizeText(req.body.realName, 120);
+    }
+    if (typeof req.body?.realNameVerified === 'boolean') {
+      u.realNameVerified = req.body.realNameVerified;
+    }
+    if (typeof req.body?.freeTaskUsed === 'boolean' && req.body.freeTaskUsed) {
+      u.freeTaskUsed = true;
+    }
+    if (Array.isArray(req.body?.boundAccounts)) {
+      u.boundAccounts = req.body.boundAccounts.slice(0, 10).map((b: Partial<StoredBoundAccount>) => ({
+        id: sanitizeText(b?.id, 64),
+        gatewayId: sanitizeText(b?.gatewayId, 64),
+        gatewayName: sanitizeText(b?.gatewayName, 100),
+        provider: ALLOWED_PROVIDERS.has((b?.provider || 'duitnow') as GatewayProvider)
+          ? (b!.provider as GatewayProvider)
+          : 'duitnow',
+        bankName: sanitizeText(b?.bankName, 80),
+        accountName: sanitizeText(b?.accountName, 100),
+        accountNumber: sanitizeText(b?.accountNumber, 64),
+        boundAt: sanitizeText(b?.boundAt, 64),
+      }));
+    }
+    u.updatedAtMs = Date.now();
+    saveUsers();
+    res.json({ ok: true, user: publicUser(u) });
+  });
+
+  app.post('/api/users/requests', (req, res) => {
+    if (!checkRateLimit('save_request', getClientIp(req), 40, 5 * 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many requests.' });
+      return;
+    }
+    const id = sanitizeText(req.body?.id, 80);
+    const userId = sanitizeText(req.body?.userId, 40);
+    const type = req.body?.type === 'withdraw' ? 'withdraw' : 'deposit';
+    const amount = Number(req.body?.amount);
+    if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || !Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+      res.status(400).json({ ok: false, error: 'Invalid request payload.' });
+      return;
+    }
+    const existing = requestsMap.get(id);
+    if (existing) {
+      res.json({ ok: true, request: existing });
+      return;
+    }
+    const item: StoredRequestItem = {
+      id,
+      orderId: sanitizeText(req.body?.orderId, 80) || undefined,
+      userId,
+      type,
+      amount: Number(amount.toFixed(2)),
+      method: sanitizeText(req.body?.method, 100) || 'DuitNow QR',
+      status: 'pending',
+      date: sanitizeText(req.body?.date, 64),
+      dateKey: sanitizeText(req.body?.dateKey, 20) || undefined,
+      reference: sanitizeText(req.body?.reference, 200) || undefined,
+      receiptImage: isValidReceiptImage(req.body?.receiptImage) ? req.body.receiptImage : undefined,
+      createdAtMs: Date.now(),
+    };
+    requestsMap.set(id, item);
+    saveRequests();
+    res.status(201).json({ ok: true, request: item });
+  });
+
+  // ---------------- Admin Live User & Request Database Routes ----------------
+  app.get('/api/admin/users', requireAdminAuth, (_req, res) => {
+    const users = Array.from(usersMap.values())
+      .sort((a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0))
+      .map(publicUser);
+    const requests = Array.from(requestsMap.values()).sort(
+      (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0)
+    );
+    res.json({
+      ok: true,
+      users,
+      summary: buildUsersSummary(),
+      requests,
+      serverNow: Date.now(),
+    });
+  });
+
+  app.post('/api/admin/users/import', requireAdminAuth, (req, res) => {
+    const rawUsers = Array.isArray(req.body?.users) ? req.body.users : [];
+    const rawRequests = Array.isArray(req.body?.requests) ? req.body.requests : [];
+    let imported = 0;
+
+    for (const item of rawUsers.slice(0, 1000)) {
+      const id = sanitizeText(item?.id, 40);
+      if (!USER_ID_REGEX.test(id)) continue;
+      if (usersMap.has(id)) continue; // never overwrite existing authoritative server record
+      const rawPass = typeof item?.loginPassword === 'string' && item.loginPassword.length >= 4
+        ? item.loginPassword
+        : '123456';
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPasswordScrypt(rawPass, salt);
+      const now = Date.now();
+      usersMap.set(id, {
+        id,
+        fullName: sanitizeText(item?.fullName, 120) || 'Member',
+        email: sanitizeText(item?.email, 160),
+        phone: sanitizeText(item?.phone, 40) || '+60',
+        walletBalance: Math.max(0, Number(item?.walletBalance) || 0),
+        totalEarnings: Math.max(0, Number(item?.totalEarnings) || 0),
+        activePlanId: sanitizeText(item?.activePlanId, 64) || null,
+        status: item?.status === 'banned' ? 'banned' : 'active',
+        banReason: sanitizeText(item?.banReason, 240) || undefined,
+        createdAt: sanitizeText(item?.createdAt, 64) || 'Imported',
+        registeredAtMs: now,
+        updatedAtMs: now,
+        passwordSalt: salt,
+        passwordHash: hash,
+        fundPassword: sanitizeText(item?.fundPassword, 64),
+        avatarLogo: sanitizeText(item?.avatarLogo, 512),
+        referralCode: sanitizeText(item?.referralCode, 64),
+        boundAccounts: Array.isArray(item?.boundAccounts) ? item.boundAccounts.slice(0, 10) : [],
+        spinCredits: Math.max(0, Number(item?.spinCredits) || 0),
+        totalSpinsUsed: Math.max(0, Number(item?.totalSpinsUsed) || 0),
+        paidSpinPlanIdsClaimed: Array.isArray(item?.paidSpinPlanIdsClaimed)
+          ? item.paidSpinPlanIdsClaimed.slice(0, 20)
+          : [],
+        freeTaskUsed: Boolean(item?.freeTaskUsed),
+        realName: sanitizeText(item?.realName, 120) || undefined,
+        realNameVerified: Boolean(item?.realNameVerified),
+      });
+      imported += 1;
+    }
+
+    for (const r of rawRequests.slice(0, 1000)) {
+      const id = sanitizeText(r?.id, 80);
+      const userId = sanitizeText(r?.userId, 40);
+      const amount = Number(r?.amount);
+      if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || requestsMap.has(id)) continue;
+      if (!Number.isFinite(amount) || amount <= 0) continue;
+      requestsMap.set(id, {
+        id,
+        orderId: sanitizeText(r?.orderId, 80) || undefined,
+        userId,
+        type: r?.type === 'withdraw' ? 'withdraw' : 'deposit',
+        amount: Number(amount.toFixed(2)),
+        method: sanitizeText(r?.method, 100) || 'DuitNow QR',
+        status: r?.status === 'approved' || r?.status === 'rejected' ? r.status : 'pending',
+        date: sanitizeText(r?.date, 64),
+        dateKey: sanitizeText(r?.dateKey, 20) || undefined,
+        reference: sanitizeText(r?.reference, 200) || undefined,
+        receiptImage: isValidReceiptImage(r?.receiptImage) ? r.receiptImage : undefined,
+        createdAtMs: Date.now(),
+      });
+    }
+
+    saveUsers();
+    saveRequests();
+    res.json({ ok: true, imported, totalUsers: usersMap.size, summary: buildUsersSummary() });
+  });
+
+  app.patch('/api/admin/users/:userId', requireAdminAuth, (req, res) => {
+    const userId = sanitizeText(req.params.userId, 40);
+    const u = usersMap.get(userId);
+    if (!u) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    if (typeof req.body?.fullName === 'string') u.fullName = sanitizeText(req.body.fullName, 120) || u.fullName;
+    if (typeof req.body?.email === 'string') u.email = sanitizeText(req.body.email, 160);
+    if (typeof req.body?.phone === 'string') u.phone = sanitizeText(req.body.phone, 40);
+    if (typeof req.body?.walletBalance === 'number' && Number.isFinite(req.body.walletBalance)) {
+      u.walletBalance = Math.max(0, Number(req.body.walletBalance.toFixed(2)));
+    }
+    if (typeof req.body?.totalEarnings === 'number' && Number.isFinite(req.body.totalEarnings)) {
+      u.totalEarnings = Math.max(0, Number(req.body.totalEarnings.toFixed(2)));
+    }
+    if (req.body?.activePlanId === null || typeof req.body?.activePlanId === 'string') {
+      u.activePlanId = req.body.activePlanId ? sanitizeText(req.body.activePlanId, 64) : null;
+    }
+    if (req.body?.status === 'active' || req.body?.status === 'banned') {
+      u.status = req.body.status;
+    }
+    if (typeof req.body?.banReason === 'string') u.banReason = sanitizeText(req.body.banReason, 240);
+    if (typeof req.body?.spinCredits === 'number' && Number.isFinite(req.body.spinCredits)) {
+      u.spinCredits = Math.max(0, Math.floor(req.body.spinCredits));
+    }
+    if (typeof req.body?.totalSpinsUsed === 'number' && Number.isFinite(req.body.totalSpinsUsed)) {
+      u.totalSpinsUsed = Math.max(0, Math.floor(req.body.totalSpinsUsed));
+    }
+    if (typeof req.body?.freeTaskUsed === 'boolean') u.freeTaskUsed = req.body.freeTaskUsed;
+    if (typeof req.body?.fundPassword === 'string') u.fundPassword = sanitizeText(req.body.fundPassword, 64);
+    if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length >= 4) {
+      const salt = crypto.randomBytes(16).toString('hex');
+      u.passwordSalt = salt;
+      u.passwordHash = hashPasswordScrypt(req.body.newPassword, salt);
+    }
+    u.updatedAtMs = Date.now();
+    saveUsers();
+    res.json({ ok: true, user: publicUser(u) });
+  });
+
+  app.delete('/api/admin/users/:userId', requireAdminAuth, (req, res) => {
+    const userId = sanitizeText(req.params.userId, 40);
+    if (!usersMap.has(userId)) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    usersMap.delete(userId);
+    saveUsers();
+    res.json({ ok: true, totalUsers: usersMap.size });
+  });
+
+  app.post('/api/admin/requests/:reqId/resolve', requireAdminAuth, (req, res) => {
+    const reqId = sanitizeText(req.params.reqId, 80);
+    const status = req.body?.status === 'rejected' ? 'rejected' : 'approved';
+    const item = requestsMap.get(reqId);
+    if (!item) {
+      res.status(404).json({ ok: false, error: 'Request not found.' });
+      return;
+    }
+    if (item.status !== 'pending') {
+      res.json({ ok: true, request: item });
+      return;
+    }
+    item.status = status;
+    saveRequests();
+    const u = usersMap.get(item.userId);
+    if (u) {
+      if (item.type === 'deposit' && status === 'approved') {
+        u.walletBalance = Number((u.walletBalance + item.amount).toFixed(2));
+        u.updatedAtMs = Date.now();
+        saveUsers();
+      } else if (item.type === 'withdraw' && status === 'rejected') {
+        u.walletBalance = Number((u.walletBalance + item.amount).toFixed(2));
+        u.updatedAtMs = Date.now();
+        saveUsers();
+      }
+    }
+    res.json({ ok: true, request: item });
   });
 
   // ---------------- Frontend Middleware / Static Serving ----------------

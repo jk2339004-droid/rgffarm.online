@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ShieldCheck,
@@ -36,9 +36,14 @@ import {
   BarChart3,
   LogIn,
   Palette,
-  Clock
+  Clock,
+  Bell,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { MerchantServerCard } from './MerchantServerCard';
+import { AdminCloudUsersBar } from './AdminCloudUsersBar';
+import { AdminApprovalQueueCard } from './AdminApprovalQueueCard';
 import { AdminAnalyticsDashboard } from './AdminAnalyticsDashboard';
 import { AdminUserEditModal, AdminUserFullPatch } from './AdminUserEditModal';
 import {
@@ -166,6 +171,14 @@ interface AdminPanelProps {
   merchantAdminToken: string | null;
   setMerchantAdminToken: React.Dispatch<React.SetStateAction<string | null>>;
   onServerOrderSynced: (order: ServerMerchantOrder) => void;
+  serverUserCount?: number | null;
+  localOnlyUserCount?: number;
+  serverSyncing?: boolean;
+  lastServerSyncAt?: string | null;
+  serverSyncError?: string;
+  onRefreshServerUsers?: () => void;
+  onRescueLocalUsers?: () => void;
+  onRestoreCloudData?: (members: ManagedUser[], cloudReqs: DepositWithdrawRequest[]) => void;
   onClose: () => void;
   showToast: (msg: string) => void;
 }
@@ -225,6 +238,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   merchantAdminToken,
   setMerchantAdminToken,
   onServerOrderSynced,
+  serverUserCount = null,
+  localOnlyUserCount = 0,
+  serverSyncing = false,
+  lastServerSyncAt = null,
+  serverSyncError = '',
+  onRefreshServerUsers,
+  onRescueLocalUsers,
+  onRestoreCloudData,
   onClose,
   showToast
 }) => {
@@ -246,6 +267,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const [showAdminPass, setShowAdminPass] = useState<boolean>(true);
   const [adminChatInput, setAdminChatInput] = useState<string>('');
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const prevPendingCountRef = useRef<number | null>(null);
 
   // Plan editor state
   const [editingPlan, setEditingPlan] = useState<InvestmentTier | null>(null);
@@ -323,6 +346,61 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   const pendingRequests = requests.filter((r) => r.status === 'pending');
+  const latestPendingReq = pendingRequests[0] || null;
+  const latestPendingUser = latestPendingReq
+    ? managedUsers.find((u) => u.id === latestPendingReq.userId) || null
+    : null;
+
+  const jumpToApprovalQueue = () => {
+    setActiveTab('finance');
+    window.setTimeout(() => {
+      document.getElementById('admin-approval-queue')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start'
+      });
+    }, 80);
+  };
+
+  useEffect(() => {
+    if (prevPendingCountRef.current === null) {
+      prevPendingCountRef.current = pendingRequests.length;
+      return;
+    }
+    if (pendingRequests.length > prevPendingCountRef.current) {
+      const newest = pendingRequests[0];
+      const memberName =
+        managedUsers.find((u) => u.id === newest?.userId)?.fullName || newest?.userId || 'Member';
+      showToast(
+        `New ${newest?.type === 'withdraw' ? 'Withdrawal' : 'Deposit'} Alert: RM ${Number(
+          newest?.amount || 0
+        ).toFixed(2)} from ${memberName}!`
+      );
+      if (soundEnabled && typeof window !== 'undefined') {
+        try {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+          if (AudioCtx) {
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(784, ctx.currentTime);
+            osc.frequency.setValueAtTime(1046.5, ctx.currentTime + 0.12);
+            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.36);
+          }
+        } catch {
+          // ignore autoplay audio blocks
+        }
+      }
+    }
+    prevPendingCountRef.current = pendingRequests.length;
+  }, [pendingRequests, managedUsers, soundEnabled, showToast]);
   const activePlan = tiers.find((t) => t.id === activePlanId) || null;
   const adminUrl = typeof window !== 'undefined' ? `${window.location.origin}/admin` : '/admin';
 
@@ -631,6 +709,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSoundEnabled((prev) => !prev)}
+              title={soundEnabled ? 'Mute deposit alert sound' : 'Unmute deposit alert sound'}
+              className="w-9 h-9 rounded-xl bg-[#0b381d] border border-[#1f6a3b] hover:bg-[#0f4726] text-emerald-100 flex items-center justify-center shrink-0 transition"
+            >
+              {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4 opacity-70" />}
+            </button>
+            <button
+              type="button"
+              onClick={jumpToApprovalQueue}
+              title="Open Deposit & Withdrawal Approvals"
+              className={`relative h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 transition ${
+                pendingRequests.length > 0
+                  ? 'bg-[#f59e0b] border-[#fbbf24] text-[#451a03] hover:bg-[#fbbf24]'
+                  : 'bg-[#0b381d] border-[#1f6a3b] text-emerald-100 hover:bg-[#0f4726]'
+              }`}
+            >
+              <Bell className={`w-4 h-4 ${pendingRequests.length > 0 ? 'animate-bounce' : ''}`} />
+              <span className="tabular-nums">{pendingRequests.length}</span>
+            </button>
             <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#0b381d] border border-[#1f6a3b] text-[11px] font-bold text-emerald-100">
               <span className="w-2 h-2 rounded-full bg-[#4ade80]" />
               Preview: {activeSessionUserId}
@@ -759,15 +858,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {activePlan ? activePlan.name : 'No Plan'}
               </span>
             </div>
-            <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5">
-              <span className="text-[11px] text-[#5c7264] font-semibold block">Pending Queue</span>
+            <button
+              type="button"
+              onClick={jumpToApprovalQueue}
+              className={`text-left border rounded-2xl p-3.5 transition ${
+                pendingRequests.length > 0
+                  ? 'bg-[#fffbeb] border-[#f59e0b] hover:bg-[#fef3c7]'
+                  : 'bg-white border-[#cde0d1] hover:bg-[#f7f9f5]'
+              }`}
+            >
+              <span className="text-[11px] text-[#5c7264] font-semibold block">
+                Pending Approvals
+              </span>
               <strong className="text-base sm:text-lg font-extrabold text-[#b45309] tabular-nums">
                 {pendingRequests.length}
               </strong>
-              <span className="text-[10.5px] text-[#4b6355] block mt-0.5">
-                Deposits / Withdrawals
+              <span className="text-[10.5px] text-[#92400e] font-bold block mt-0.5">
+                {pendingRequests.length > 0 ? 'Tap to Approve Now →' : 'Deposits / Withdrawals'}
               </span>
-            </div>
+            </button>
             <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5">
               <span className="text-[11px] text-[#5c7264] font-semibold block">
                 Session Earnings
@@ -780,6 +889,48 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Global Live Deposit / Withdraw Notification Banner (visible on ALL tabs!) */}
+          {latestPendingReq && (
+            <div className="bg-[#fffbeb] border-2 border-[#f59e0b] rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#f59e0b] text-white flex items-center justify-center shrink-0">
+                  <Bell className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-extrabold text-[#78350f] leading-snug">
+                    {pendingRequests.length} Pending{' '}
+                    {latestPendingReq.type === 'deposit' ? 'Deposit' : 'Withdrawal'} Alert · RM{' '}
+                    {latestPendingReq.amount.toFixed(2)}
+                  </p>
+                  <p className="text-[11px] text-[#92400e] truncate mt-0.5">
+                    <strong>{latestPendingUser?.fullName || 'Member'}</strong> (
+                    {latestPendingReq.userId}) · {latestPendingReq.method} ·{' '}
+                    {latestPendingReq.date || 'Just now'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onApproveRequest(latestPendingReq.id)}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    Approve RM {latestPendingReq.amount.toFixed(2)}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={jumpToApprovalQueue}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white hover:bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-xs font-extrabold"
+                >
+                  View Queue ({pendingRequests.length})
+                </button>
+              </div>
+            </div>
+          )}
 
         {/* ==================== TAB 1: ANALYTICS & LIVE DASHBOARD ==================== */}
         {activeTab === 'analytics' && (
@@ -953,6 +1104,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       Keep at least 4 characters to protect admin access.
                     </p>
                   )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#f7f9f5] border border-[#dce6de] rounded-xl px-3 py-2.5 text-xs">
+                <p className="text-[11px] text-[#4b6355]">
+                  Password changes auto-save for <strong className="font-mono">/admin</strong> login. To change Server DB password or run Firebase Cloud Backup, open <strong>Users &amp; Finance</strong>.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleanPass = String(siteConfig.adminPasscode || '').trim();
+                      if (cleanPass.length < 4) {
+                        showToast('Admin passcode must be at least 4 characters.');
+                        return;
+                      }
+                      showToast('Admin /admin email & password saved!');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#16a34a] hover:bg-[#15803d] text-white text-[11px] font-extrabold inline-flex items-center gap-1"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Save Admin Password</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleTabSelect('finance')}
+                    className="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-extrabold inline-flex items-center gap-1"
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    <span>Firebase &amp; Server Password</span>
+                  </button>
                 </div>
               </div>
 
@@ -2546,6 +2728,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {/* ==================== TAB 4: DEPOSITS, WITHDRAWALS & MULTI-USER CONTROL ==================== */}
         {activeTab === 'finance' && (
           <div className="space-y-4">
+            <AdminApprovalQueueCard
+              requests={requests}
+              managedUsers={managedUsers}
+              onApproveRequest={onApproveRequest}
+              onRejectRequest={onRejectRequest}
+            />
+            <AdminCloudUsersBar
+              managedUsers={managedUsers}
+              requests={requests}
+              tiers={tiers}
+              merchantAdminToken={merchantAdminToken}
+              serverUserCount={serverUserCount}
+              localOnlyUserCount={localOnlyUserCount}
+              serverSyncing={serverSyncing}
+              lastServerSyncAt={lastServerSyncAt}
+              serverSyncError={serverSyncError}
+              onRefreshServerUsers={() => onRefreshServerUsers?.()}
+              onRescueLocalUsers={() => onRescueLocalUsers?.()}
+              onRestoreCloudData={(members, cloudReqs) =>
+                onRestoreCloudData?.(members, cloudReqs)
+              }
+              showToast={showToast}
+            />
             <MerchantServerCard
               merchantAdminToken={merchantAdminToken}
               setMerchantAdminToken={setMerchantAdminToken}
@@ -2854,84 +3059,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {/* Deposit & Withdrawal Approval Queue */}
-              <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3">
-                <h2 className="text-sm font-extrabold text-[#132a1c] border-b border-[#e4ece6] pb-2.5">
-                  Deposit &amp; Withdrawal Queue ({requests.length})
-                </h2>
-
-                {requests.length === 0 ? (
-                  <p className="text-xs text-[#5c7264] py-4 text-center">
-                    No deposit or withdrawal requests yet.
-                  </p>
-                ) : (
-                  <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
-                    {requests.map((req) => (
-                      <div
-                        key={req.id}
-                        className="border border-[#dce6de] rounded-xl p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 text-xs"
-                      >
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          {req.receiptImage && (
-                            <img
-                              src={req.receiptImage}
-                              alt={`Receipt for ${req.id}`}
-                              className="w-14 h-14 rounded-xl object-cover border border-[#86efac] shrink-0 bg-white"
-                            />
-                          )}
-                          <div className="min-w-0">
-                            <p className="font-extrabold text-[#132a1c]">
-                              {req.type === 'deposit' ? 'Deposit' : 'Withdraw'} · RM{' '}
-                              {req.amount.toFixed(2)}
-                            </p>
-                            <p className="text-[10.5px] text-[#5c7264] truncate">
-                              {req.userId} · {req.method} · {req.date}
-                            </p>
-                            {(req.reference || req.orderId) && (
-                              <p className="text-[10px] font-mono text-[#14532d] truncate">
-                                {req.orderId ? `${req.orderId} · ` : ''}
-                                {req.reference ? `Ref: ${req.reference}` : ''}
-                              </p>
-                            )}
-                            <span
-                              className={`text-[10px] font-bold inline-block mt-1 ${
-                                req.status === 'approved'
-                                  ? 'text-[#15803d]'
-                                  : req.status === 'rejected'
-                                  ? 'text-[#b91c1c]'
-                                  : 'text-[#b45309]'
-                              }`}
-                            >
-                              Status: {req.status.toUpperCase()}
-                            </span>
-                          </div>
-                        </div>
-
-                        {req.status === 'pending' && (
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => onApproveRequest(req.id)}
-                              className="px-2.5 py-1.5 rounded-lg bg-[#16a34a] hover:bg-[#15803d] text-white font-bold text-[11px]"
-                            >
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onRejectRequest(req.id)}
-                              className="px-2.5 py-1.5 rounded-lg bg-[#fee2e2] hover:bg-[#fecaca] text-[#991b1b] font-bold text-[11px]"
-                            >
-                              Reject
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
+            <div className="grid grid-cols-1 gap-4">
               {/* Selected User Balance & Active Session Plan Control */}
               <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5">
                 <div className="flex items-center justify-between gap-2 border-b border-[#e4ece6] pb-2.5">

@@ -1,0 +1,227 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Verified administrator role record granting access to cloud backup vaults.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "CloudMember": {
+      "title": "CloudMember",
+      "description": "Cloud-backed mirror of a registered member account (excluding credentials).",
+      "type": "object",
+      "properties": {
+        "memberId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "walletBalance": {
+          "type": "number"
+        },
+        "totalEarnings": {
+          "type": "number"
+        },
+        "activePlanId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "banned"]
+        },
+        "referralCode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "registeredDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "spinCredits": {
+          "type": "number"
+        },
+        "totalSpinsUsed": {
+          "type": "number"
+        },
+        "freeTaskUsed": {
+          "type": "boolean"
+        },
+        "realName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "realNameVerified": {
+          "type": "boolean"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "memberId",
+        "fullName",
+        "email",
+        "phone",
+        "walletBalance",
+        "totalEarnings",
+        "status",
+        "freeTaskUsed",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudRequest": {
+      "title": "CloudRequest",
+      "description": "Cloud-backed mirror of a member deposit or withdrawal request.",
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["deposit", "withdraw"]
+        },
+        "amount": {
+          "type": "number"
+        },
+        "method": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "dateLabel": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "reference": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "requestId",
+        "userId",
+        "type",
+        "amount",
+        "method",
+        "status",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudBackupMeta": {
+      "title": "CloudBackupMeta",
+      "description": "Summary metadata written alongside each admin cloud backup.",
+      "type": "object",
+      "properties": {
+        "backupId": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberCount": {
+          "type": "number"
+        },
+        "requestCount": {
+          "type": "number"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["backupId", "memberCount", "requestCount", "ownerUid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin role documents restricting access to cloud member vaults."
+    },
+    "/cloudMembers/{memberId}": {
+      "schema": { "$ref": "#/entities/CloudMember" },
+      "description": "Cloud mirror of registered member accounts (PII isolated to admin only)."
+    },
+    "/cloudRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/CloudRequest" },
+      "description": "Cloud mirror of deposit and withdrawal requests (admin only)."
+    },
+    "/cloudBackups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackupMeta" },
+      "description": "Cloud backup audit metadata entries (admin only)."
+    }
+  }
+}

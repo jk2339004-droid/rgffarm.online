@@ -78,6 +78,19 @@ import {
 } from './utils/safeRuntime';
 import { logoutMerchantAdmin } from './utils/merchantApi';
 import {
+  deleteAdminUserOnServer,
+  fetchAdminUsersFromServer,
+  getStoredUserSessionToken,
+  importAdminUsersToServer,
+  loginUserOnServer,
+  patchAdminUserOnServer,
+  registerUserOnServer,
+  resolveAdminRequestOnServer,
+  saveRequestToServer,
+  setStoredUserSessionToken,
+  syncUserProfileToServer
+} from './utils/userDbApi';
+import {
   ThemeModeId,
   RGF_THEME_MODES,
   isValidThemeMode,
@@ -688,6 +701,11 @@ export default function App() {
   const [adminLoginError, setAdminLoginError] = useState<string>('');
   // Memory-only Bearer token for backend merchant payment admin actions (never stored in localStorage)
   const [merchantAdminToken, setMerchantAdminToken] = useState<string | null>(null);
+  const [serverUserIds, setServerUserIds] = useState<string[]>([]);
+  const [serverUserCount, setServerUserCount] = useState<number | null>(null);
+  const [serverSyncing, setServerSyncing] = useState<boolean>(false);
+  const [lastServerSyncAt, setLastServerSyncAt] = useState<string | null>(null);
+  const [serverSyncError, setServerSyncError] = useState<string>('');
 
   // Income / Ranch screen state
   const [incomeTab, setIncomeTab] = useState<'dairy' | 'breeding'>('dairy');
@@ -980,6 +998,167 @@ export default function App() {
     paidSpinPlanIdsClaimed,
     freeTaskUsed
   ]);
+
+  // Debounced sync of safe authenticated member fields to persistent server DB
+  useEffect(() => {
+    if (!isAuthenticated || activeUserDeleted || !getStoredUserSessionToken()) return;
+    const timer = window.setTimeout(() => {
+      void syncUserProfileToServer({
+        fullName: userProfile.fullName,
+        email: userProfile.email,
+        phone: userProfile.phone,
+        fundPassword: userProfile.fundPassword,
+        avatarLogo: userProfile.avatarLogo,
+        boundAccounts: userProfile.boundAccounts,
+        realName: userProfile.realName,
+        realNameVerified: userProfile.realNameVerified,
+        freeTaskUsed
+      });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [
+    isAuthenticated,
+    activeUserDeleted,
+    userProfile.fullName,
+    userProfile.email,
+    userProfile.phone,
+    userProfile.fundPassword,
+    userProfile.avatarLogo,
+    userProfile.boundAccounts,
+    userProfile.realName,
+    userProfile.realNameVerified,
+    freeTaskUsed
+  ]);
+
+  const mergeServerAndLocalUsers = React.useCallback(
+    (serverUsers: ManagedUser[], localUsers: ManagedUser[]): ManagedUser[] => {
+      const merged = new Map<string, ManagedUser>();
+      for (const local of localUsers) {
+        if (local?.id) merged.set(local.id, local);
+      }
+      for (const srv of serverUsers) {
+        const existingLocal = merged.get(srv.id);
+        merged.set(srv.id, {
+          ...existingLocal,
+          ...srv,
+          boundAccounts:
+            Array.isArray(srv.boundAccounts) && srv.boundAccounts.length > 0
+              ? srv.boundAccounts
+              : existingLocal?.boundAccounts || [],
+          paidSpinPlanIdsClaimed:
+            Array.isArray(srv.paidSpinPlanIdsClaimed) && srv.paidSpinPlanIdsClaimed.length > 0
+              ? srv.paidSpinPlanIdsClaimed
+              : existingLocal?.paidSpinPlanIdsClaimed || []
+        });
+      }
+      return Array.from(merged.values());
+    },
+    []
+  );
+
+  const mergeServerAndLocalRequests = React.useCallback(
+    (
+      serverReqs: DepositWithdrawRequest[],
+      localReqs: DepositWithdrawRequest[]
+    ): DepositWithdrawRequest[] => {
+      const merged = new Map<string, DepositWithdrawRequest>();
+      for (const r of localReqs) {
+        if (r?.id) merged.set(r.id, r);
+      }
+      for (const srv of serverReqs) {
+        const existing = merged.get(srv.id);
+        merged.set(srv.id, {
+          ...existing,
+          ...srv,
+          receiptImage: srv.receiptImage || existing?.receiptImage
+        });
+      }
+      return Array.from(merged.values());
+    },
+    []
+  );
+
+  const handleRefreshServerUsers = React.useCallback(
+    async (silent = false) => {
+      if (!merchantAdminToken) return;
+      setServerSyncing(true);
+      setServerSyncError('');
+      try {
+        const res = await fetchAdminUsersFromServer(merchantAdminToken);
+        if (!res.ok) {
+          setServerSyncError(res.error || 'Could not load server users.');
+          if (!silent) showToast(res.error || 'Unlock Server Admin first to load live users.');
+          return;
+        }
+        const srvUsers = res.users || [];
+        const srvReqs = res.requests || [];
+        setServerUserIds(srvUsers.map((u) => u.id));
+        setServerUserCount(res.summary?.total ?? srvUsers.length);
+        setManagedUsers((prev) => mergeServerAndLocalUsers(srvUsers, prev));
+        if (srvReqs.length > 0) {
+          setRequests((prev) => mergeServerAndLocalRequests(srvReqs, prev));
+        }
+        const stamp = new Date().toLocaleTimeString('en-GB', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        });
+        setLastServerSyncAt(stamp);
+        if (!silent) {
+          showToast(`Synced ${srvUsers.length} registered user(s) from live server DB!`);
+        }
+      } finally {
+        setServerSyncing(false);
+      }
+    },
+    [merchantAdminToken, mergeServerAndLocalRequests, mergeServerAndLocalUsers]
+  );
+
+  const handleRescueLocalUsers = React.useCallback(async () => {
+    if (!merchantAdminToken) {
+      showToast('Unlock Server Admin passcode first inside Users & Finance.');
+      return;
+    }
+    setServerSyncing(true);
+    try {
+      const res = await importAdminUsersToServer(merchantAdminToken, managedUsers, requests);
+      if (!res.ok) {
+        showToast(res.error || 'Failed to save browser users to server.');
+        return;
+      }
+      await handleRefreshServerUsers(true);
+      showToast(
+        `Saved ${res.imported ?? 0} browser user(s) permanently! Total on server: ${res.totalUsers ?? managedUsers.length}.`
+      );
+    } finally {
+      setServerSyncing(false);
+    }
+  }, [handleRefreshServerUsers, managedUsers, merchantAdminToken, requests]);
+
+  const handleRestoreCloudData = React.useCallback(
+    async (members: ManagedUser[], cloudReqs: DepositWithdrawRequest[]) => {
+      setManagedUsers((prev) => mergeServerAndLocalUsers(members, prev));
+      if (cloudReqs.length > 0) {
+        setRequests((prev) => mergeServerAndLocalRequests(cloudReqs, prev));
+      }
+      if (merchantAdminToken) {
+        await importAdminUsersToServer(merchantAdminToken, members, cloudReqs);
+        await handleRefreshServerUsers(true);
+      }
+      showToast(`Restored ${members.length} user(s) & ${cloudReqs.length} request(s) from Cloud!`);
+    },
+    [handleRefreshServerUsers, merchantAdminToken, mergeServerAndLocalRequests, mergeServerAndLocalUsers]
+  );
+
+  // Auto-sync live server users & deposit/withdraw requests every 10s whenever Admin Panel is open
+  useEffect(() => {
+    if (!adminOpen || !merchantAdminToken) return;
+    void handleRefreshServerUsers(true);
+    const id = window.setInterval(() => {
+      void handleRefreshServerUsers(true);
+    }, 10000);
+    return () => window.clearInterval(id);
+  }, [adminOpen, merchantAdminToken, handleRefreshServerUsers]);
 
   // Cross-tab real-time sync for Live Support Chat & Admin actions
   useEffect(() => {
@@ -2245,21 +2424,30 @@ export default function App() {
 
     const reqId = `REQ-${Date.now()}`;
     const payoutRef = `${activeBoundAcc?.bankName || methodLabel} · ${holderName} · ${accountNum}`;
+    const newWithdrawReq: DepositWithdrawRequest = {
+      id: reqId,
+      userId: userProfile.memberId,
+      type: 'withdraw',
+      amount: val,
+      method: methodLabel,
+      status: 'pending',
+      date: nowStamp,
+      dateKey: getMalaysiaDateKey(),
+      reference: payoutRef
+    };
     setWalletBalance((prev) => Math.max(0, Number((prev - val).toFixed(2))));
-    setRequests((prev) => [
-      {
-        id: reqId,
-        userId: userProfile.memberId,
-        type: 'withdraw',
-        amount: val,
-        method: methodLabel,
-        status: 'pending',
-        date: nowStamp,
-        dateKey: getMalaysiaDateKey(),
-        reference: payoutRef
-      },
-      ...prev
-    ]);
+    const nextWithdrawReqs = [newWithdrawReq, ...requests];
+    setRequests(nextWithdrawReqs);
+    void saveRequestToServer(newWithdrawReq);
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        ch.postMessage({ type: 'requests_sync', requests: nextWithdrawReqs });
+        ch.close();
+      }
+    } catch {
+      // ignore broadcast errors
+    }
     setTransactions((prev) => [
       {
         id: reqId,
@@ -2317,6 +2505,7 @@ export default function App() {
       };
       const nextReqs = [nextReq, ...requests];
       setRequests(nextReqs);
+      void saveRequestToServer(nextReq);
       setTransactions((prev) => [
         {
           id: reqId,
@@ -2358,6 +2547,7 @@ export default function App() {
     };
     const nextReqs = [approvedReq, ...requests];
     setRequests(nextReqs);
+    void saveRequestToServer(approvedReq);
     setTransactions((prev) => [
       {
         id: reqId,
@@ -2535,6 +2725,9 @@ export default function App() {
     if (req.type === 'deposit' && req.orderId) {
       void approveAdminServerOrder(merchantAdminToken, req.orderId);
     }
+    if (merchantAdminToken) {
+      void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'approved');
+    }
 
     const nextReqs = requests.map((r) =>
       r.id === reqId ? { ...r, status: 'approved' as const } : r
@@ -2590,6 +2783,9 @@ export default function App() {
 
     if (req.type === 'deposit' && req.orderId) {
       void rejectAdminServerOrder(merchantAdminToken, req.orderId);
+    }
+    if (merchantAdminToken) {
+      void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'rejected');
     }
 
     const nextReqs = requests.map((r) =>
@@ -2676,6 +2872,9 @@ export default function App() {
           mode === 'credit'
             ? Number((u.walletBalance + amount).toFixed(2))
             : Number(Math.max(0, u.walletBalance - amount).toFixed(2));
+        if (merchantAdminToken) {
+          void patchAdminUserOnServer(merchantAdminToken, uid, { walletBalance: nextBalance });
+        }
         return { ...u, walletBalance: nextBalance };
       })
     );
@@ -2692,13 +2891,20 @@ export default function App() {
       prev.map((u) => {
         if (u.id !== userId) return u;
         nextStatus = u.status === 'banned' ? 'active' : 'banned';
+        const nextBanReason =
+          nextStatus === 'banned'
+            ? reason?.trim() || 'Suspended by RGF Admin for policy review.'
+            : undefined;
+        if (merchantAdminToken) {
+          void patchAdminUserOnServer(merchantAdminToken, userId, {
+            status: nextStatus,
+            banReason: nextBanReason || ''
+          });
+        }
         return {
           ...u,
           status: nextStatus,
-          banReason:
-            nextStatus === 'banned'
-              ? reason?.trim() || 'Suspended by RGF Admin for policy review.'
-              : undefined
+          banReason: nextBanReason
         };
       })
     );
@@ -2711,6 +2917,10 @@ export default function App() {
 
   const handleAdminDeleteUser = (userId: string) => {
     setManagedUsers((prev) => prev.filter((u) => u.id !== userId));
+    if (merchantAdminToken) {
+      void deleteAdminUserOnServer(merchantAdminToken, userId);
+      setServerUserIds((prev) => prev.filter((id) => id !== userId));
+    }
     setSupportMessages((prev) => {
       const next = prev.filter((m) => (m.userId || userProfile.memberId) !== userId);
       broadcastSupportMessages(next);
@@ -2760,6 +2970,14 @@ export default function App() {
       })
     };
     setManagedUsers((prev) => [newUser, ...prev]);
+    if (merchantAdminToken) {
+      void importAdminUsersToServer(merchantAdminToken, [newUser], []).then((r) => {
+        if (r.ok) {
+          setServerUserIds((prev) => (prev.includes(newUser.id) ? prev : [newUser.id, ...prev]));
+          if (typeof r.totalUsers === 'number') setServerUserCount(r.totalUsers);
+        }
+      });
+    }
     const welcomeMsg: SupportChatMessage = {
       id: `msg-${Date.now()}`,
       userId: newId,
@@ -2803,6 +3021,23 @@ export default function App() {
         };
       })
     );
+
+    if (merchantAdminToken) {
+      void patchAdminUserOnServer(merchantAdminToken, userId, {
+        fullName: patch.fullName,
+        email: patch.email,
+        phone: patch.phone,
+        walletBalance: patch.walletBalance,
+        totalEarnings: patch.totalEarnings,
+        activePlanId: patch.activePlanId,
+        status: patch.status,
+        banReason: patch.status === 'banned' ? patch.banReason || '' : '',
+        fundPassword: patch.fundPassword,
+        newPassword: patch.loginPassword && patch.loginPassword.length >= 4 ? patch.loginPassword : undefined,
+        spinCredits: patch.spinCredits,
+        totalSpinsUsed: patch.totalSpinsUsed
+      });
+    }
 
     if (userId === userProfile.memberId) {
       setUserProfile((prev) => ({
@@ -2923,8 +3158,11 @@ export default function App() {
       prev.map((u) => {
         if (u.id !== userId) return u;
         const curr = u.spinCredits ?? 0;
-        const next = mode === 'reset' ? 0 : curr + (mode === 'add3' ? 3 : 1);
-        return { ...u, spinCredits: Math.max(0, next) };
+        const next = Math.max(0, mode === 'reset' ? 0 : curr + (mode === 'add3' ? 3 : 1));
+        if (merchantAdminToken) {
+          void patchAdminUserOnServer(merchantAdminToken, userId, { spinCredits: next });
+        }
+        return { ...u, spinCredits: next };
       })
     );
     showToast(
@@ -3540,8 +3778,22 @@ export default function App() {
     setScreen('home');
   };
 
-  const handleUserLogin = (identifier: string, password: string): string | null => {
+  const handleUserLogin = async (identifier: string, password: string): Promise<string | null> => {
     const cleanId = identifier.trim().toLowerCase();
+    // 1. Check authoritative persistent server DB first (works across all phones & browsers!)
+    const srvRes = await loginUserOnServer(identifier.trim(), password);
+    if (srvRes.ok && srvRes.user) {
+      setManagedUsers((prev) => mergeServerAndLocalUsers([srvRes.user!], prev));
+      setServerUserIds((prev) => (prev.includes(srvRes.user!.id) ? prev : [srvRes.user!.id, ...prev]));
+      applyAuthenticatedMember(srvRes.user);
+      showToast(`Welcome back, ${srvRes.user.fullName} (${srvRes.user.id})!`);
+      return null;
+    }
+    if (srvRes.status === 401 || srvRes.status === 403 || srvRes.status === 429) {
+      return srvRes.error || 'Incorrect password. Please try again.';
+    }
+
+    // 2. Fallback for legacy local-only browser accounts (and auto-migrate them to server DB!)
     const target = managedUsers.find(
       (u) =>
         u.id.toLowerCase() === cleanId ||
@@ -3549,7 +3801,7 @@ export default function App() {
         (u.email && u.email.toLowerCase() === cleanId)
     );
     if (!target) {
-      return 'Account not found. Try RGF-5647 or create a new account.';
+      return 'Account not found. Please check your ID / phone or create a new account.';
     }
     const expectedPass = target.loginPassword || '123456';
     if (password !== expectedPass) {
@@ -3558,6 +3810,22 @@ export default function App() {
     if (target.status === 'banned') {
       return target.banReason || 'Account restricted. Please contact Live Support.';
     }
+    // Auto-save legacy browser user to server DB so they never disappear again
+    void registerUserOnServer({
+      id: target.id,
+      fullName: target.fullName,
+      phone: target.phone || '+60',
+      email: target.email || '',
+      password: expectedPass,
+      fundPassword: target.fundPassword || '',
+      referralCode: target.referralCode || '',
+      avatarLogo: target.avatarLogo || LOGOS.darkGreenGold,
+      createdAt: target.createdAt
+    }).then((migRes) => {
+      if (migRes.ok) {
+        setServerUserIds((prev) => (prev.includes(target.id) ? prev : [target.id, ...prev]));
+      }
+    });
     applyAuthenticatedMember(target);
     showToast(`Welcome back, ${target.fullName} (${target.id})!`);
     return null;
@@ -3574,7 +3842,7 @@ export default function App() {
     return null;
   };
 
-  const handleUserRegister = (payload: {
+  const handleUserRegister = async (payload: {
     memberId: string;
     fullName: string;
     phone: string;
@@ -3583,7 +3851,7 @@ export default function App() {
     fundPassword: string;
     referralCode: string;
     avatarLogo: string;
-  }): string | null => {
+  }): Promise<string | null> => {
     const cleanName = payload.fullName.trim();
     const cleanPhone = payload.phone.trim();
     const cleanEmail = payload.email.trim();
@@ -3599,39 +3867,43 @@ export default function App() {
       return 'Password must be at least 4 characters.';
     }
 
-    const duplicate = managedUsers.some(
-      (u) =>
-        u.id.toLowerCase() === payload.memberId.toLowerCase() ||
-        (cleanEmail && u.email.toLowerCase() === cleanEmail.toLowerCase())
-    );
-    if (duplicate) {
-      return 'This Member ID or email is already registered. Tap New ID or Sign In.';
+    const createdAt = new Date().toLocaleDateString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric'
+    });
+
+    // Save immediately to persistent server DB so Admin on any device sees this user!
+    const srvRes = await registerUserOnServer({
+      id: payload.memberId,
+      fullName: cleanName,
+      phone: cleanPhone || '+60',
+      email: cleanEmail,
+      password: cleanPass,
+      fundPassword: payload.fundPassword.trim(),
+      referralCode: payload.referralCode.trim(),
+      avatarLogo: payload.avatarLogo || LOGOS.darkGreenGold,
+      createdAt
+    });
+
+    if (!srvRes.ok || !srvRes.user) {
+      return (
+        srvRes.error ||
+        'Could not save your account to the server right now. Please try again.'
+      );
     }
 
     const newUser: ManagedUser = {
-      id: payload.memberId,
-      fullName: cleanName,
-      email: cleanEmail,
-      phone: cleanPhone || '+60',
-      walletBalance: 0,
-      totalEarnings: 0,
-      activePlanId: null,
-      status: 'active',
-      createdAt: new Date().toLocaleDateString('en-GB', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric'
-      }),
+      ...srvRes.user,
       loginPassword: cleanPass,
-      fundPassword: payload.fundPassword.trim(),
-      avatarLogo: payload.avatarLogo || LOGOS.darkGreenGold,
-      referralCode: payload.referralCode.trim(),
       boundAccounts: [],
       paidSpinPlanIdsClaimed: [],
       freeTaskUsed: false
     };
 
-    setManagedUsers((prev) => [newUser, ...prev]);
+    setManagedUsers((prev) => [newUser, ...prev.filter((u) => u.id !== newUser.id)]);
+    setServerUserIds((prev) => (prev.includes(newUser.id) ? prev : [newUser.id, ...prev]));
+    setServerUserCount((prev) => (typeof prev === 'number' ? prev + 1 : 1));
     setFeedingRoundsDone(0);
     setTodayTaskIncome(0);
     setWorkRecords([]);
@@ -3659,11 +3931,12 @@ export default function App() {
     });
 
     applyAuthenticatedMember(newUser);
-    showToast(`Account created! Welcome ${cleanName} (${newUser.id}).`);
+    showToast(`Account saved! Welcome ${cleanName} (${newUser.id}).`);
     return null;
   };
 
   const handleUserLogout = () => {
+    setStoredUserSessionToken(null);
     setIsAuthenticated(false);
     setScreen('home');
     showToast('Signed out cleanly. Sign in anytime with your Member ID or Phone.');
@@ -3831,6 +4104,20 @@ export default function App() {
           merchantAdminToken={merchantAdminToken}
           setMerchantAdminToken={setMerchantAdminToken}
           onServerOrderSynced={handleServerOrderSynced}
+          serverUserCount={serverUserCount}
+          localOnlyUserCount={
+            merchantAdminToken
+              ? managedUsers.filter((u) => !serverUserIds.includes(u.id)).length
+              : 0
+          }
+          serverSyncing={serverSyncing}
+          lastServerSyncAt={lastServerSyncAt}
+          serverSyncError={serverSyncError}
+          onRefreshServerUsers={() => void handleRefreshServerUsers(false)}
+          onRescueLocalUsers={() => void handleRescueLocalUsers()}
+          onRestoreCloudData={(members, cloudReqs) =>
+            void handleRestoreCloudData(members, cloudReqs)
+          }
           onClose={() => {
             safeStorageRemove(ADMIN_UI_OPEN_KEY);
             void logoutMerchantAdmin(merchantAdminToken);
