@@ -78,15 +78,22 @@ import {
 } from './utils/safeRuntime';
 import { logoutMerchantAdmin } from './utils/merchantApi';
 import {
+  clearAdminSupportChatOnServer,
   deleteAdminUserOnServer,
+  fetchAdminSupportMessagesFromServer,
   fetchAdminUsersFromServer,
+  fetchUserSupportMessagesFromServer,
   getStoredUserSessionToken,
   importAdminUsersToServer,
   loginUserOnServer,
+  markAdminSupportReadOnServer,
+  markUserSupportReadOnServer,
   patchAdminUserOnServer,
   registerUserOnServer,
   resolveAdminRequestOnServer,
   saveRequestToServer,
+  sendAdminSupportMessageToServer,
+  sendUserSupportMessageToServer,
   setStoredUserSessionToken,
   syncUserProfileToServer
 } from './utils/userDbApi';
@@ -638,6 +645,7 @@ export default function App() {
   const [supportMessages, setSupportMessages] = useState<SupportChatMessage[]>(
     initialState.supportMessages
   );
+  const [dismissedChatNotifId, setDismissedChatNotifId] = useState<string | null>(null);
   const [cashCodes, setCashCodes] = useState<CashCodeItem[]>(initialState.cashCodes);
   const [moderatorApplications, setModeratorApplications] = useState<ModeratorApplication[]>(
     initialState.moderatorApplications
@@ -1274,6 +1282,64 @@ export default function App() {
     }
   };
 
+  const mergeSupportMessages = React.useCallback(
+    (local: SupportChatMessage[], incoming: SupportChatMessage[]): SupportChatMessage[] => {
+      const map = new Map<string, SupportChatMessage>();
+      for (const m of local) {
+        if (m?.id) map.set(m.id, m);
+      }
+      for (const inc of incoming) {
+        if (inc?.id) {
+          const prev = map.get(inc.id);
+          map.set(inc.id, {
+            ...prev,
+            ...inc,
+            readByAdmin: Boolean(prev?.readByAdmin || inc.readByAdmin),
+            readByUser: Boolean(prev?.readByUser || inc.readByUser)
+          });
+        }
+      }
+      return Array.from(map.values());
+    },
+    []
+  );
+
+  // Real-time cross-device polling for User Support Chat & Admin Chat Invites
+  useEffect(() => {
+    if (!isAuthenticated || adminOpen || !getStoredUserSessionToken()) return;
+    let active = true;
+    const poll = async () => {
+      const res = await fetchUserSupportMessagesFromServer();
+      if (active && res.ok && res.messages && res.messages.length > 0) {
+        setSupportMessages((prev) => mergeSupportMessages(prev, res.messages!));
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 8000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [isAuthenticated, adminOpen, mergeSupportMessages]);
+
+  // Real-time cross-device polling for Admin Support Inbox
+  useEffect(() => {
+    if (!adminOpen || !merchantAdminToken) return;
+    let active = true;
+    const poll = async () => {
+      const res = await fetchAdminSupportMessagesFromServer(merchantAdminToken);
+      if (active && res.ok && res.messages && res.messages.length > 0) {
+        setSupportMessages((prev) => mergeSupportMessages(prev, res.messages!));
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 8000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [adminOpen, merchantAdminToken, mergeSupportMessages]);
+
   const handleUserSendSupportMessage = (text: string) => {
     const trimmed = text.trim();
     if (!trimmed) return;
@@ -1296,6 +1362,7 @@ export default function App() {
       broadcastSupportMessages(next);
       return next;
     });
+    void sendUserSupportMessageToServer({ id: newMsg.id, text: trimmed, timestamp: nowTime });
   };
 
   const handleAdminSendSupportReply = (targetUserId: string, text: string) => {
@@ -1328,6 +1395,49 @@ export default function App() {
       broadcastSupportMessages(next);
       return next;
     });
+    void sendAdminSupportMessageToServer(merchantAdminToken, {
+      id: replyMsg.id,
+      userId: uid,
+      text: trimmed,
+      timestamp: nowTime,
+      isChatInvite: false
+    });
+  };
+
+  const handleAdminNotifyUserToChat = (targetUserId: string, customMessage?: string) => {
+    const uid = targetUserId || userProfile.memberId;
+    const targetName = managedUsers.find((u) => u.id === uid)?.fullName || uid;
+    const inviteText =
+      customMessage?.trim() ||
+      `Hello ${targetName}! Admin Support wants to chat with you right now. Please tap "Open Chat Now" to reply.`;
+    const nowTime = new Date().toLocaleTimeString('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+    const inviteMsg: SupportChatMessage = {
+      id: `invite-${Date.now()}`,
+      userId: uid,
+      sender: 'admin',
+      senderName: 'RGF Admin Chat Invite',
+      text: inviteText,
+      timestamp: nowTime,
+      readByAdmin: true,
+      readByUser: false,
+      isChatInvite: true
+    };
+    setSupportMessages((prev) => {
+      const next = [...prev, inviteMsg];
+      broadcastSupportMessages(next);
+      return next;
+    });
+    void sendAdminSupportMessageToServer(merchantAdminToken, {
+      id: inviteMsg.id,
+      userId: uid,
+      text: inviteText,
+      timestamp: nowTime,
+      isChatInvite: true
+    });
+    showToast(`Chat notification sent to ${targetName} (${uid})!`);
   };
 
   const handleMarkSupportReadByAdmin = (targetUserId?: string) => {
@@ -1348,6 +1458,7 @@ export default function App() {
       broadcastSupportMessages(next);
       return next;
     });
+    void markAdminSupportReadOnServer(merchantAdminToken, targetUserId);
   };
 
   const handleMarkSupportReadByUser = () => {
@@ -1368,6 +1479,7 @@ export default function App() {
       broadcastSupportMessages(next);
       return next;
     });
+    void markUserSupportReadOnServer();
   };
 
   const handleClearSupportChat = (targetUserId?: string) => {
@@ -1381,6 +1493,7 @@ export default function App() {
       broadcastSupportMessages(next);
       return next;
     });
+    void clearAdminSupportChatOnServer(merchantAdminToken, uid);
     showToast(`Cleared personal chat for ${uid}.`);
   };
 
@@ -4070,6 +4183,7 @@ export default function App() {
           transactions={transactions}
           supportMessages={supportMessages}
           onAdminSendSupportReply={handleAdminSendSupportReply}
+          onAdminNotifyUserToChat={handleAdminNotifyUserToChat}
           onMarkSupportReadByAdmin={handleMarkSupportReadByAdmin}
           onClearSupportChat={handleClearSupportChat}
           onAdminCreditDebit={handleAdminCreditDebit}
@@ -4133,12 +4247,19 @@ export default function App() {
   }
 
   const currentManagedUser = managedUsers.find((u) => u.id === userProfile.memberId) || null;
-  const userUnreadSupportCount = supportMessages.filter(
+  const unreadAdminMessages = supportMessages.filter(
     (m) =>
       m.sender === 'admin' &&
       !m.readByUser &&
       (m.userId || userProfile.memberId) === userProfile.memberId
-  ).length;
+  );
+  const userUnreadSupportCount = unreadAdminMessages.length;
+  const latestUnreadAdminMsg = unreadAdminMessages[unreadAdminMessages.length - 1] || null;
+  const showUserChatInvitePopup = Boolean(
+    latestUnreadAdminMsg &&
+      activeModal !== 'help' &&
+      dismissedChatNotifId !== latestUnreadAdminMsg.id
+  );
   const activeUserChatMessages = supportMessages.filter(
     (m) => (m.userId || userProfile.memberId) === userProfile.memberId
   );
@@ -4497,6 +4618,58 @@ export default function App() {
           <div className="fixed top-4 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-[450px] z-50 bg-[#14532d] text-white px-4 py-3 rounded-2xl shadow-xl flex items-center gap-2.5 border border-emerald-400/30">
             <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
             <p className="text-xs font-semibold leading-snug">{toast}</p>
+          </div>
+        )}
+
+        {/* Live Admin Chat Invitation / Unread Message Popup for User */}
+        {showUserChatInvitePopup && latestUnreadAdminMsg && (
+          <div className="fixed bottom-24 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] max-w-[450px] z-[58] bg-white border-2 border-[#f59e0b] rounded-2xl p-3.5 shadow-2xl space-y-2.5 animate-pop-in">
+            <div className="flex items-start justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#f59e0b] text-white flex items-center justify-center shrink-0">
+                  <MessageCircle className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-[#132a1c] leading-tight">
+                    {latestUnreadAdminMsg.isChatInvite
+                      ? 'Admin Support Wants to Chat!'
+                      : 'New Message from Admin Support'}
+                  </p>
+                  <p className="text-[11px] text-[#4b6355] mt-1 line-clamp-2 leading-snug">
+                    {latestUnreadAdminMsg.text}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedChatNotifId(latestUnreadAdminMsg.id)}
+                aria-label="Dismiss notification"
+                className="w-7 h-7 rounded-full hover:bg-[#edf4ee] flex items-center justify-center text-[#5c7264] shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setDismissedChatNotifId(latestUnreadAdminMsg.id);
+                  handleMarkSupportReadByUser();
+                  setActiveModal('help');
+                }}
+                className="flex-1 min-h-[38px] rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shadow-xs"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>Open Chat Now</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedChatNotifId(latestUnreadAdminMsg.id)}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#f1f5f2] hover:bg-[#e2ece4] text-[#3f5949] text-xs font-bold"
+              >
+                Later
+              </button>
+            </div>
           </div>
         )}
 

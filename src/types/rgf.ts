@@ -338,6 +338,7 @@ export interface SupportChatMessage {
   timestamp: string;
   readByAdmin: boolean;
   readByUser: boolean;
+  isChatInvite?: boolean;
 }
 
 export type UserAccountStatus = 'active' | 'banned';

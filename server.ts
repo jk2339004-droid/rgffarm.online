@@ -53,6 +53,7 @@ const USERS_FILE = path.resolve(DATA_DIR, 'users.json');
 const USERS_BACKUP_FILE = path.resolve(DATA_DIR, 'users-backup.json');
 const USER_SESSIONS_FILE = path.resolve(DATA_DIR, 'user-sessions.json');
 const REQUESTS_FILE = path.resolve(DATA_DIR, 'requests.json');
+const SUPPORT_MESSAGES_FILE = path.resolve(DATA_DIR, 'support-messages.json');
 const ADMIN_SESSION_COOKIE = 'rgf_admin_sess';
 const USER_SESSION_COOKIE = 'rgf_user_sess';
 
@@ -680,6 +681,44 @@ function saveRequests(): void {
   }
 }
 
+interface StoredSupportMessage {
+  id: string;
+  userId: string;
+  sender: 'user' | 'admin';
+  senderName: string;
+  text: string;
+  timestamp: string;
+  readByAdmin: boolean;
+  readByUser: boolean;
+  isChatInvite?: boolean;
+  createdAtMs: number;
+}
+
+let supportMessagesList: StoredSupportMessage[] = [];
+
+function loadSupportMessages(): void {
+  try {
+    if (!fs.existsSync(SUPPORT_MESSAGES_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(SUPPORT_MESSAGES_FILE, 'utf8'));
+    if (Array.isArray(parsed)) {
+      supportMessagesList = parsed
+        .filter((m) => m && typeof m.id === 'string' && typeof m.userId === 'string' && typeof m.text === 'string')
+        .slice(-1500);
+    }
+  } catch {
+    // ignore corrupted file safely
+  }
+}
+
+function saveSupportMessages(): void {
+  try {
+    supportMessagesList = supportMessagesList.slice(-1500);
+    writeJsonAtomic(SUPPORT_MESSAGES_FILE, supportMessagesList);
+  } catch {
+    // ignore transient disk errors
+  }
+}
+
 function loadUserSessions(): void {
   try {
     if (!fs.existsSync(USER_SESSIONS_FILE)) return;
@@ -774,6 +813,7 @@ loadAdminSessions();
 loadUsers();
 loadUserSessions();
 loadRequests();
+loadSupportMessages();
 sweepExpiredOrders();
 const expiryInterval = setInterval(sweepExpiredOrders, 10_000);
 expiryInterval.unref?.();
@@ -1750,6 +1790,132 @@ async function startServer(): Promise<void> {
       }
     }
     res.json({ ok: true, request: item });
+  });
+
+  // ---------------- Persistent Cross-Device Support Chat & Invite Notifications ----------------
+  app.get('/api/support/messages', (req, res) => {
+    const sessionUserId = extractUserSessionUserId(req);
+    if (!sessionUserId) {
+      res.status(401).json({ ok: false, error: 'User session required.' });
+      return;
+    }
+    const mine = supportMessagesList.filter((m) => m.userId === sessionUserId);
+    res.json({ ok: true, messages: mine });
+  });
+
+  app.post('/api/support/messages', (req, res) => {
+    const sessionUserId = extractUserSessionUserId(req);
+    if (!sessionUserId) {
+      res.status(401).json({ ok: false, error: 'User session required.' });
+      return;
+    }
+    const text = sanitizeText(req.body?.text, 1000);
+    if (!text) {
+      res.status(400).json({ ok: false, error: 'Message text required.' });
+      return;
+    }
+    const u = usersMap.get(sessionUserId);
+    const nowTime =
+      sanitizeText(req.body?.timestamp, 24) ||
+      new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const id = sanitizeText(req.body?.id, 80) || `msg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
+    const msg: StoredSupportMessage = {
+      id,
+      userId: sessionUserId,
+      sender: 'user',
+      senderName: `${u?.fullName || 'Member'} (${sessionUserId})`,
+      text,
+      timestamp: nowTime,
+      readByAdmin: false,
+      readByUser: true,
+      createdAtMs: Date.now(),
+    };
+    if (!supportMessagesList.some((m) => m.id === id)) {
+      supportMessagesList.push(msg);
+      saveSupportMessages();
+    }
+    res.status(201).json({ ok: true, message: msg });
+  });
+
+  app.post('/api/support/messages/read', (req, res) => {
+    const sessionUserId = extractUserSessionUserId(req);
+    if (!sessionUserId) {
+      res.status(401).json({ ok: false, error: 'User session required.' });
+      return;
+    }
+    let changed = false;
+    for (const m of supportMessagesList) {
+      if (m.userId === sessionUserId && m.sender === 'admin' && !m.readByUser) {
+        m.readByUser = true;
+        changed = true;
+      }
+    }
+    if (changed) saveSupportMessages();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/support/messages', requireAdminAuth, (_req, res) => {
+    res.json({ ok: true, messages: supportMessagesList });
+  });
+
+  app.post('/api/admin/support/messages', requireAdminAuth, (req, res) => {
+    const userId = sanitizeText(req.body?.userId, 40);
+    const text = sanitizeText(req.body?.text, 1000);
+    const isChatInvite = Boolean(req.body?.isChatInvite);
+    if (!USER_ID_REGEX.test(userId) || !text) {
+      res.status(400).json({ ok: false, error: 'Valid userId and message text required.' });
+      return;
+    }
+    const nowTime =
+      sanitizeText(req.body?.timestamp, 24) ||
+      new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const id = sanitizeText(req.body?.id, 80) || `msg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
+    for (const m of supportMessagesList) {
+      if (m.userId === userId && m.sender === 'user' && !m.readByAdmin) {
+        m.readByAdmin = true;
+      }
+    }
+    const msg: StoredSupportMessage = {
+      id,
+      userId,
+      sender: 'admin',
+      senderName: isChatInvite ? 'RGF Admin Chat Invite' : 'RGF Live Support Admin',
+      text,
+      timestamp: nowTime,
+      readByAdmin: true,
+      readByUser: false,
+      isChatInvite,
+      createdAtMs: Date.now(),
+    };
+    if (!supportMessagesList.some((m) => m.id === id)) {
+      supportMessagesList.push(msg);
+      saveSupportMessages();
+    }
+    res.status(201).json({ ok: true, message: msg });
+  });
+
+  app.post('/api/admin/support/messages/read', requireAdminAuth, (req, res) => {
+    const userId = sanitizeText(req.body?.userId, 40);
+    let changed = false;
+    for (const m of supportMessagesList) {
+      if ((!userId || m.userId === userId) && m.sender === 'user' && !m.readByAdmin) {
+        m.readByAdmin = true;
+        changed = true;
+      }
+    }
+    if (changed) saveSupportMessages();
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/support/messages/:userId', requireAdminAuth, (req, res) => {
+    const userId = sanitizeText(req.params.userId, 40);
+    if (!USER_ID_REGEX.test(userId)) {
+      res.status(400).json({ ok: false, error: 'Invalid userId.' });
+      return;
+    }
+    supportMessagesList = supportMessagesList.filter((m) => m.userId !== userId);
+    saveSupportMessages();
+    res.json({ ok: true });
   });
 
   // ---------------- Frontend Middleware / Static Serving ----------------

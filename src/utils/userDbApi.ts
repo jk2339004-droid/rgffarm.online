@@ -242,3 +242,151 @@ export async function resolveAdminRequestOnServer(
     return { ok: false, error: 'Server unreachable.' };
   }
 }
+
+export interface ServerSupportChatMessage {
+  id: string;
+  userId: string;
+  sender: 'user' | 'admin';
+  senderName: string;
+  text: string;
+  timestamp: string;
+  readByAdmin: boolean;
+  readByUser: boolean;
+  isChatInvite?: boolean;
+}
+
+export async function fetchUserSupportMessagesFromServer(): Promise<{
+  ok: boolean;
+  messages?: ServerSupportChatMessage[];
+}> {
+  if (!getStoredUserSessionToken()) return { ok: false };
+  try {
+    const res = await fetch('/api/support/messages', {
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      messages: Array.isArray(data?.messages) ? data.messages : []
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function sendUserSupportMessageToServer(payload: {
+  id: string;
+  text: string;
+  timestamp: string;
+}): Promise<boolean> {
+  if (!getStoredUserSessionToken()) return false;
+  try {
+    const res = await fetch('/api/support/messages', {
+      method: 'POST',
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify(payload)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function markUserSupportReadOnServer(): Promise<void> {
+  if (!getStoredUserSessionToken()) return;
+  try {
+    await fetch('/api/support/messages/read', {
+      method: 'POST',
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store'
+    });
+  } catch {
+    // ignore transient errors
+  }
+}
+
+export async function fetchAdminSupportMessagesFromServer(
+  adminToken: string | null
+): Promise<{ ok: boolean; messages?: ServerSupportChatMessage[] }> {
+  if (!adminToken) return { ok: false };
+  try {
+    const res = await fetch('/api/admin/support/messages', {
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      messages: Array.isArray(data?.messages) ? data.messages : []
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function sendAdminSupportMessageToServer(
+  adminToken: string | null,
+  payload: {
+    id: string;
+    userId: string;
+    text: string;
+    timestamp: string;
+    isChatInvite?: boolean;
+  }
+): Promise<boolean> {
+  if (!adminToken) return false;
+  try {
+    const res = await fetch('/api/admin/support/messages', {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify(payload)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function markAdminSupportReadOnServer(
+  adminToken: string | null,
+  userId?: string
+): Promise<void> {
+  if (!adminToken) return;
+  try {
+    await fetch('/api/admin/support/messages/read', {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify({ userId: userId || '' })
+    });
+  } catch {
+    // ignore transient errors
+  }
+}
+
+export async function clearAdminSupportChatOnServer(
+  adminToken: string | null,
+  userId: string
+): Promise<void> {
+  if (!adminToken) return;
+  try {
+    await fetch(`/api/admin/support/messages/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store'
+    });
+  } catch {
+    // ignore transient errors
+  }
+}
+
