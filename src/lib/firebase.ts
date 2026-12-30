@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
@@ -16,6 +16,7 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
+  initializeFirestore,
   limit,
   onSnapshot,
   orderBy,
@@ -24,13 +25,27 @@ import {
   setDoc,
   updateDoc,
   writeBatch,
+  type Firestore,
   type Unsubscribe
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { DepositWithdrawRequest, ManagedUser } from '../types/rgf';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+let dbInstance: Firestore;
+try {
+  dbInstance = initializeFirestore(
+    app,
+    {
+      experimentalForceLongPolling: true,
+      ignoreUndefinedProperties: true
+    },
+    firebaseConfig.firestoreDatabaseId
+  );
+} catch {
+  dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+export const db = dbInstance;
 export const auth = getAuth(app);
 
 export enum OperationType {
@@ -88,17 +103,17 @@ export function handleFirestoreError(
 let connectionChecked = false;
 export async function testConnection(): Promise<void> {
   if (connectionChecked) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   connectionChecked = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      connectionChecked = false;
+      console.warn('Cloud Firestore is currently unreachable; operating with local/SQL database.');
     }
   }
 }
-
-void testConnection();
 
 export function subscribeFirebaseAdminAuth(cb: (user: User | null) => void): () => void {
   return onAuthStateChanged(auth, cb);
