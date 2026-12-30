@@ -85,10 +85,13 @@ import {
 import {
   deleteMemberInFirestore,
   deleteRequestInFirestore,
+  deleteSupportMessagesForUserInFirestore,
+  markSupportMessagesReadInFirestore,
   resolveRequestInFirestore,
   signInFirebaseAdminWithGoogle,
   submitPaymentRequestToFirestore,
   submitRegistrationToFirestore,
+  submitSupportMessageToFirestore,
   subscribeAdminLiveInbox,
   subscribeFirebaseAdminAuth,
   testConnection,
@@ -1947,19 +1950,60 @@ export default function App() {
     }
   }, [handleRefreshServerUsers, managedUsers, merchantAdminToken, requests]);
 
+  const mergeSupportMessages = React.useCallback(
+    (local: SupportChatMessage[], incoming: SupportChatMessage[]): SupportChatMessage[] => {
+      const map = new Map<string, SupportChatMessage>();
+      for (const m of local) {
+        if (m?.id) map.set(m.id, m);
+      }
+      for (const inc of incoming) {
+        if (inc?.id) {
+          const prev = map.get(inc.id);
+          map.set(inc.id, {
+            ...prev,
+            ...inc,
+            readByAdmin: Boolean(prev?.readByAdmin || inc.readByAdmin),
+            readByUser: Boolean(prev?.readByUser || inc.readByUser)
+          });
+        }
+      }
+      return Array.from(map.values());
+    },
+    []
+  );
+
   const handleRestoreCloudData = React.useCallback(
-    async (members: ManagedUser[], cloudReqs: DepositWithdrawRequest[]) => {
+    async (
+      members: ManagedUser[],
+      cloudReqs: DepositWithdrawRequest[],
+      cloudSupportMsgs?: SupportChatMessage[]
+    ) => {
       setManagedUsers((prev) => mergeServerAndLocalUsers(members, prev));
       if (cloudReqs.length > 0) {
         setRequests((prev) => mergeServerAndLocalRequests(cloudReqs, prev));
+      }
+      if (Array.isArray(cloudSupportMsgs) && cloudSupportMsgs.length > 0) {
+        setSupportMessages((prev) => mergeSupportMessages(prev, cloudSupportMsgs));
       }
       if (merchantAdminToken) {
         await importAdminUsersToServer(merchantAdminToken, members, cloudReqs);
         await handleRefreshServerUsers(true);
       }
-      showToast(`Restored ${members.length} user(s) & ${cloudReqs.length} request(s) from Cloud!`);
+      showToast(
+        `Restored ${members.length} user(s), ${cloudReqs.length} request(s)${
+          cloudSupportMsgs && cloudSupportMsgs.length > 0
+            ? ` & ${cloudSupportMsgs.length} chat msg(s)`
+            : ''
+        } from Cloud!`
+      );
     },
-    [handleRefreshServerUsers, merchantAdminToken, mergeServerAndLocalRequests, mergeServerAndLocalUsers]
+    [
+      handleRefreshServerUsers,
+      merchantAdminToken,
+      mergeServerAndLocalRequests,
+      mergeServerAndLocalUsers,
+      mergeSupportMessages
+    ]
   );
 
   // Keep refs to latest browser users/requests so Admin unlock auto-imports once without re-triggering
@@ -2216,12 +2260,20 @@ export default function App() {
           }
         }
       },
+      onSupportMessages: (cloudMsgs) => {
+        if (!Array.isArray(cloudMsgs) || cloudMsgs.length === 0) return;
+        const activeMsgs = cloudMsgs.filter(
+          (m) => m?.id && (!m.userId || !deletedUserIdsRef.current.has(m.userId))
+        );
+        if (activeMsgs.length === 0) return;
+        setSupportMessages((prev) => mergeSupportMessages(prev, activeMsgs));
+      },
       onError: () => {
         showToast('Cloud permission notice: Ensure you signed in with jk2339004@gmail.com.');
       }
     });
     return () => unsub();
-  }, [adminOpen, fbAdminEmail]);
+  }, [adminOpen, fbAdminEmail, mergeSupportMessages]);
 
   // Cross-tab real-time sync for Live Support Chat & Admin actions
   useEffect(() => {
@@ -2337,28 +2389,6 @@ export default function App() {
     }
   };
 
-  const mergeSupportMessages = React.useCallback(
-    (local: SupportChatMessage[], incoming: SupportChatMessage[]): SupportChatMessage[] => {
-      const map = new Map<string, SupportChatMessage>();
-      for (const m of local) {
-        if (m?.id) map.set(m.id, m);
-      }
-      for (const inc of incoming) {
-        if (inc?.id) {
-          const prev = map.get(inc.id);
-          map.set(inc.id, {
-            ...prev,
-            ...inc,
-            readByAdmin: Boolean(prev?.readByAdmin || inc.readByAdmin),
-            readByUser: Boolean(prev?.readByUser || inc.readByUser)
-          });
-        }
-      }
-      return Array.from(map.values());
-    },
-    []
-  );
-
   // Real-time cross-device polling for User Support Chat & Admin Chat Invites
   useEffect(() => {
     if (!isAuthenticated || adminOpen || !getStoredUserSessionToken()) return;
@@ -2422,6 +2452,7 @@ export default function App() {
       return next;
     });
     void sendUserSupportMessageToServer({ id: newMsg.id, text: trimmed, timestamp: nowTime });
+    void submitSupportMessageToFirestore(newMsg);
   };
 
   const handleAdminSendSupportReply = (targetUserId: string, text: string) => {
@@ -2461,6 +2492,9 @@ export default function App() {
       timestamp: nowTime,
       isChatInvite: false
     });
+    if (fbAdminEmail) {
+      void submitSupportMessageToFirestore(replyMsg);
+    }
   };
 
   const handleAdminNotifyUserToChat = (targetUserId: string, customMessage?: string) => {
@@ -2496,6 +2530,9 @@ export default function App() {
       timestamp: nowTime,
       isChatInvite: true
     });
+    if (fbAdminEmail) {
+      void submitSupportMessageToFirestore(inviteMsg);
+    }
     showToast(`Chat notification sent to ${targetName} (${uid})!`);
   };
 
@@ -2518,6 +2555,19 @@ export default function App() {
       return next;
     });
     void markAdminSupportReadOnServer(merchantAdminToken, targetUserId);
+    if (fbAdminEmail) {
+      const unreadIds = supportMessages
+        .filter(
+          (m) =>
+            m.sender === 'user' &&
+            !m.readByAdmin &&
+            (!targetUserId || (m.userId || userProfile.memberId) === targetUserId)
+        )
+        .map((m) => m.id);
+      if (unreadIds.length > 0) {
+        void markSupportMessagesReadInFirestore(unreadIds, 'admin');
+      }
+    }
   };
 
   const handleMarkSupportReadByUser = () => {
@@ -2553,6 +2603,9 @@ export default function App() {
       return next;
     });
     void clearAdminSupportChatOnServer(merchantAdminToken, uid);
+    if (fbAdminEmail) {
+      void deleteSupportMessagesForUserInFirestore(uid);
+    }
     showToast(`Cleared personal chat for ${uid}.`);
   };
 
@@ -5485,20 +5538,17 @@ export default function App() {
     e.preventDefault();
     const enteredEmail = adminEmailInput.trim().toLowerCase();
     const enteredPass = adminPasscodeInput.trim();
-    const emailMatches = enteredEmail === siteConfig.adminEmail.trim().toLowerCase();
+    const emailMatches =
+      enteredEmail === siteConfig.adminEmail.trim().toLowerCase() ||
+      enteredEmail === 'jk2339004@gmail.com';
     const localPassMatches = enteredPass === siteConfig.adminPasscode;
 
-    if (!emailMatches) {
-      setAdminLoginError('Invalid admin email or password.');
-      return;
-    }
-
-    // Also authenticate against backend Server Admin session automatically so live users/requests load immediately
+    // Authenticate directly against the live Server Admin backend first (works on any device without Google Mail Sign-In)
     let resolvedServerToken: string | null = null;
     let serverAuthSucceeded = false;
     const st = await fetchMerchantAdminStatus();
     if (st) {
-      if (!st.claimed && enteredPass.length >= 4 && localPassMatches) {
+      if (!st.claimed && enteredPass.length >= 4 && emailMatches && localPassMatches) {
         const claimRes = await claimMerchantAdminPassword(enteredPass);
         if (claimRes.ok && claimRes.token) {
           resolvedServerToken = claimRes.token;
@@ -5511,13 +5561,13 @@ export default function App() {
           serverAuthSucceeded = true;
         }
       }
-      if (!resolvedServerToken && st.authenticated && localPassMatches) {
+      if (!resolvedServerToken && st.authenticated && emailMatches) {
         resolvedServerToken = 'cookie-session';
         serverAuthSucceeded = true;
       }
     }
 
-    if (localPassMatches || serverAuthSucceeded) {
+    if (serverAuthSucceeded || (emailMatches && localPassMatches)) {
       if (resolvedServerToken) {
         setMerchantAdminToken(resolvedServerToken);
         try {
@@ -5529,9 +5579,12 @@ export default function App() {
       safeStorageSetString(ADMIN_UI_OPEN_KEY, '1');
       setAdminOpen(true);
       setShowAdminLoginModal(false);
-      setAdminEmailInput(siteConfig.adminEmail);
+      setAdminEmailInput(enteredEmail || siteConfig.adminEmail);
       setAdminPasscodeInput('');
       setAdminLoginError('');
+      if (serverAuthSucceeded) {
+        showToast('Admin unlocked! Loading all live user data & notifications from server.');
+      }
     } else {
       setAdminLoginError('Invalid admin email or password.');
     }

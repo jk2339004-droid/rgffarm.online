@@ -58,7 +58,7 @@ service cloud.firestore {
           'walletBalance', 'totalEarnings', 'activePlanId',
           'status', 'referralCode', 'registeredDate',
           'spinCredits', 'totalSpinsUsed', 'freeTaskUsed',
-          'realName', 'realNameVerified',
+          'realName', 'realNameVerified', 'boundAccountsSummary',
           'ownerUid', 'createdAt', 'updatedAt'
         ])
         && data.memberId is string && data.memberId == docId && data.memberId.size() <= 64
@@ -76,6 +76,7 @@ service cloud.firestore {
         && data.freeTaskUsed is bool
         && (!('realName' in data) || (data.realName is string && data.realName.size() <= 120))
         && (!('realNameVerified' in data) || data.realNameVerified is bool)
+        && (!('boundAccountsSummary' in data) || (data.boundAccountsSummary is string && data.boundAccountsSummary.size() <= 1000))
         && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -176,6 +177,32 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
+    function isValidPublicSupportMessage(data, docId) {
+      return data.keys().hasAll([
+          'messageId', 'userId', 'sender', 'senderName', 'text',
+          'readByAdmin', 'readByUser', 'isChatInvite', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'messageId', 'userId', 'sender', 'senderName', 'text',
+          'timeLabel', 'readByAdmin', 'readByUser', 'isChatInvite',
+          'createdAt', 'updatedAt'
+        ])
+        && data.messageId is string && data.messageId == docId
+        && data.messageId.size() >= 4 && data.messageId.size() <= 80
+        && data.messageId.matches('^[A-Za-z0-9_\\-]+$')
+        && data.userId is string && data.userId.size() >= 2 && data.userId.size() <= 40
+        && data.userId.matches('^[A-Za-z0-9_\\-]+$')
+        && data.sender is string && data.sender in ['user', 'admin']
+        && data.senderName is string && data.senderName.size() <= 120
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
+        && (!('timeLabel' in data) || (data.timeLabel is string && data.timeLabel.size() <= 32))
+        && data.readByAdmin is bool
+        && data.readByUser is bool
+        && data.isChatInvite is bool
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
     // Admins collection (only verified bootstrapped admin can manage roles)
     match /admins/{adminUid} {
       allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isBootstrappedAdmin());
@@ -204,7 +231,7 @@ service cloud.firestore {
           'fullName', 'email', 'phone', 'walletBalance', 'totalEarnings',
           'activePlanId', 'status', 'referralCode', 'registeredDate',
           'spinCredits', 'totalSpinsUsed', 'freeTaskUsed',
-          'realName', 'realNameVerified', 'updatedAt'
+          'realName', 'realNameVerified', 'boundAccountsSummary', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(memberId);
     }
@@ -267,6 +294,31 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(requestId);
+    }
+
+    // Public Support Chat Drop-Box (Users can submit only sender=='user', Admin-only read/reply/manage)
+    match /publicSupportMessages/{messageId} {
+      allow get: if isAdmin() && isValidId(messageId);
+      allow list: if isAdmin();
+      allow create: if isValidId(messageId)
+        && !exists(/databases/$(database)/documents/publicSupportMessages/$(messageId))
+        && isValidPublicSupportMessage(incoming(), messageId)
+        && incoming().createdAt == request.time
+        && (
+          (incoming().sender == 'user'
+            && incoming().readByAdmin == false
+            && incoming().readByUser == true
+            && incoming().isChatInvite == false)
+          || (isAdmin() && incoming().sender == 'admin')
+        );
+      allow update: if isAdmin() && isValidId(messageId)
+        && isValidPublicSupportMessage(incoming(), messageId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().userId == existing().userId
+        && incoming().sender == existing().sender
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['readByAdmin', 'readByUser', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(messageId);
     }
   }
 }

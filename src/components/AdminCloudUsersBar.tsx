@@ -19,7 +19,8 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   DepositWithdrawRequest,
   InvestmentTier,
-  ManagedUser
+  ManagedUser,
+  SupportChatMessage
 } from '../types/rgf';
 import {
   backupAllUsersToFirestore,
@@ -42,7 +43,11 @@ interface AdminCloudUsersBarProps {
   serverSyncError: string;
   onRefreshServerUsers: () => void;
   onRescueLocalUsers: () => void;
-  onRestoreCloudData: (members: ManagedUser[], cloudReqs: DepositWithdrawRequest[]) => void;
+  onRestoreCloudData: (
+    members: ManagedUser[],
+    cloudReqs: DepositWithdrawRequest[],
+    cloudMessages?: SupportChatMessage[]
+  ) => void;
   showToast: (msg: string) => void;
 }
 
@@ -264,7 +269,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     setCloudBusy('restore');
     try {
       const res = await restoreUsersFromFirestore();
-      onRestoreCloudData(res.members, res.requests);
+      onRestoreCloudData(res.members, res.requests, res.supportMessages);
       const stamp = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
       setLastCloudInfo(`Restored ${res.members.length} users & ${res.requests.length} requests at ${stamp}`);
     } catch (err) {

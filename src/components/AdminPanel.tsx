@@ -42,7 +42,8 @@ import {
   VolumeX,
   ExternalLink,
   ArrowDownUp,
-  Cloud
+  Cloud,
+  MessageSquare
 } from 'lucide-react';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { MerchantServerCard } from './MerchantServerCard';
@@ -186,7 +187,11 @@ interface AdminPanelProps {
   serverSyncError?: string;
   onRefreshServerUsers?: () => void;
   onRescueLocalUsers?: () => void;
-  onRestoreCloudData?: (members: ManagedUser[], cloudReqs: DepositWithdrawRequest[]) => void;
+  onRestoreCloudData?: (
+    members: ManagedUser[],
+    cloudReqs: DepositWithdrawRequest[],
+    cloudMessages?: SupportChatMessage[]
+  ) => void;
   fbAdminEmail?: string | null;
   fbSyncConnecting?: boolean;
   fbUnauthorizedHost?: string | null;
@@ -301,7 +306,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [notifications, setNotifications] = useState<
     Array<{
       id: string;
-      kind: 'deposit' | 'withdraw' | 'user';
+      kind: 'deposit' | 'withdraw' | 'user' | 'chat';
       title: string;
       subtitle: string;
       time: string;
@@ -312,6 +317,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
   const seenPendingReqIdsRef = useRef<Set<string> | null>(null);
   const seenUserIdsRef = useRef<Set<string> | null>(null);
+  const seenUnreadChatIdsRef = useRef<Set<string> | null>(null);
 
   // Plan editor state
   const [editingPlan, setEditingPlan] = useState<InvestmentTier | null>(null);
@@ -577,6 +583,63 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     );
     playAlertChime();
   }, [managedUsers, soundEnabled, showToast]);
+
+  // ID-based live alert for ANY new unread user support chat message across devices
+  useEffect(() => {
+    const unreadMsgs = supportMessages.filter((m) => m.sender === 'user' && !m.readByAdmin);
+    if (seenUnreadChatIdsRef.current === null) {
+      seenUnreadChatIdsRef.current = new Set(unreadMsgs.map((m) => m.id));
+      if (unreadMsgs.length > 0) {
+        setNotifications((prev) => {
+          const existingIds = new Set(prev.map((n) => n.id));
+          const initial = unreadMsgs
+            .slice(-8)
+            .reverse()
+            .filter((m) => !existingIds.has(`chat-${m.id}`))
+            .map((m) => ({
+              id: `chat-${m.id}`,
+              kind: 'chat' as const,
+              title: `Chat: ${m.senderName || m.userId || 'Member'}`,
+              subtitle: m.text.slice(0, 80),
+              time: m.timestamp || 'Unread',
+              unread: true,
+              targetId: m.userId || activeSessionUserId
+            }));
+          return [...initial, ...prev].slice(0, 40);
+        });
+      }
+      return;
+    }
+
+    const seen = seenUnreadChatIdsRef.current;
+    const newlyArrived = unreadMsgs.filter((m) => !seen.has(m.id));
+    if (newlyArrived.length === 0) return;
+
+    newlyArrived.forEach((m) => seen.add(m.id));
+    const latest = newlyArrived[newlyArrived.length - 1];
+    setNotifications((prev) => {
+      const existingIds = new Set(prev.map((n) => n.id));
+      const newEntries = newlyArrived
+        .filter((m) => !existingIds.has(`chat-${m.id}`))
+        .map((m) => ({
+          id: `chat-${m.id}`,
+          kind: 'chat' as const,
+          title: `New Chat: ${m.senderName || m.userId || 'Member'}`,
+          subtitle: m.text.slice(0, 80),
+          time: m.timestamp || 'Just now',
+          unread: true,
+          targetId: m.userId || activeSessionUserId
+        }));
+      return [...newEntries, ...prev].slice(0, 40);
+    });
+
+    showToast(
+      newlyArrived.length === 1
+        ? `New Chat Message from ${latest.senderName || latest.userId || 'Member'}!`
+        : `${newlyArrived.length} new user chat messages received!`
+    );
+    playAlertChime();
+  }, [supportMessages, activeSessionUserId, soundEnabled, showToast]);
   const activePlan = tiers.find((t) => t.id === activePlanId) || null;
   const adminUrl = typeof window !== 'undefined' ? `${window.location.origin}/admin` : '/admin';
 
@@ -921,7 +984,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <div className="relative" ref={notifContainerRef}>
               {(() => {
                 const unreadFeedCount = notifications.filter((n) => n.unread).length;
-                const badgeCount = Math.max(pendingRequests.length, unreadFeedCount);
+                const badgeCount = Math.max(pendingRequests.length + totalUnreadSupport, unreadFeedCount);
                 return (
                   <button
                     type="button"
@@ -933,7 +996,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         : 'bg-[#0b381d] border-[#1f6a3b] text-emerald-100 hover:bg-[#0f4726]'
                     }`}
                   >
-                    <Bell className={`w-4 h-4 ${pendingRequests.length > 0 ? 'animate-bounce' : ''}`} />
+                    <Bell className={`w-4 h-4 ${pendingRequests.length > 0 || totalUnreadSupport > 0 ? 'animate-bounce' : ''}`} />
                     <span className="tabular-nums">{badgeCount}</span>
                   </button>
                 );
@@ -1016,6 +1079,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               setUserStatusFilter('all');
                               setUserSearch(n.targetId);
                               handleTabSelect('users');
+                            } else if (n.kind === 'chat') {
+                              setSelectedChatUserId(n.targetId);
+                              handleTabSelect('support');
                             } else {
                               jumpToApprovalQueue(n.kind);
                             }
@@ -1026,7 +1092,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         >
                           <div
                             className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
-                              n.kind === 'user'
+                              n.kind === 'user' || n.kind === 'chat'
                                 ? 'bg-[#dbeafe] text-[#1d4ed8]'
                                 : n.kind === 'withdraw'
                                 ? 'bg-[#fef3c7] text-[#b45309]'
@@ -1035,6 +1101,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           >
                             {n.kind === 'user' ? (
                               <UserPlus className="w-3.5 h-3.5" />
+                            ) : n.kind === 'chat' ? (
+                              <MessageSquare className="w-3.5 h-3.5" />
                             ) : (
                               <ArrowDownUp className="w-3.5 h-3.5" />
                             )}
@@ -4120,8 +4188,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               serverSyncError={serverSyncError}
               onRefreshServerUsers={() => onRefreshServerUsers?.()}
               onRescueLocalUsers={() => onRescueLocalUsers?.()}
-              onRestoreCloudData={(members, cloudReqs) =>
-                onRestoreCloudData?.(members, cloudReqs)
+              onRestoreCloudData={(members, cloudReqs, cloudMessages) =>
+                onRestoreCloudData?.(members, cloudReqs, cloudMessages)
               }
               showToast={showToast}
             />

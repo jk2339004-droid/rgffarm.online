@@ -30,7 +30,13 @@ import {
   type Unsubscribe
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { DepositWithdrawRequest, ManagedUser } from '../types/rgf';
+import type {
+  BoundPaymentAccount,
+  DepositWithdrawRequest,
+  GatewayProvider,
+  ManagedUser,
+  SupportChatMessage
+} from '../types/rgf';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 let dbInstance: Firestore;
@@ -151,6 +157,57 @@ function safeDocId(raw: string): string {
     .replace(/[^a-zA-Z0-9_-]/g, '-')
     .replace(/-+/g, '-')
     .slice(0, 64) || `DOC-${Date.now()}`;
+}
+
+function encodeBoundAccountsSummary(accounts?: BoundPaymentAccount[]): string {
+  if (!Array.isArray(accounts) || accounts.length === 0) return '';
+  const sanitize = (v?: string) => String(v || '').replace(/[|\n]/g, ' ').trim();
+  const lines = accounts
+    .slice(0, 6)
+    .map((a) =>
+      [
+        sanitize(a.gatewayName).slice(0, 32),
+        sanitize(a.bankName).slice(0, 32),
+        sanitize(a.accountName).slice(0, 48),
+        sanitize(a.accountNumber).slice(0, 40),
+        sanitize(a.provider || 'duitnow_qr').slice(0, 20)
+      ].join('|')
+    )
+    .filter((line) => line.replace(/\|/g, '').trim().length > 0);
+  return lines.join('\n').slice(0, 1000);
+}
+
+function decodeBoundAccountsSummary(summary: unknown, memberId: string): BoundPaymentAccount[] | undefined {
+  if (typeof summary !== 'string' || !summary.trim()) return undefined;
+  const rows = summary
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 6)
+    .map((line, idx): BoundPaymentAccount | null => {
+      const [gatewayName, bankName, accountName, accountNumber, providerRaw] = line.split('|');
+      if (!accountNumber && !accountName) return null;
+      const validProvider = (
+        providerRaw === 'tng_ewallet' ||
+        providerRaw === 'bank_qr' ||
+        providerRaw === 'custom_qr' ||
+        providerRaw === 'duitnow_qr'
+          ? providerRaw
+          : 'duitnow_qr'
+      ) as GatewayProvider;
+      return {
+        id: `cloud-acc-${memberId}-${idx}`,
+        gatewayId: `cloud-${idx}`,
+        gatewayName: gatewayName || 'Bank / eWallet',
+        bankName: bankName || undefined,
+        accountName: accountName || '',
+        accountNumber: accountNumber || '',
+        provider: validProvider,
+        boundAt: 'Cloud Synced'
+      };
+    })
+    .filter((x): x is BoundPaymentAccount => x !== null);
+  return rows.length > 0 ? rows : undefined;
 }
 
 const FB_SYNC_CACHE_KEY = 'rgf_fb_synced_ids_v1';
@@ -318,6 +375,8 @@ export async function upsertSingleMemberInFirestore(m: ManagedUser): Promise<voi
   if (typeof m.totalSpinsUsed === 'number') mutableFields.totalSpinsUsed = Math.max(0, m.totalSpinsUsed);
   if (m.realName) mutableFields.realName = m.realName.slice(0, 120);
   if (typeof m.realNameVerified === 'boolean') mutableFields.realNameVerified = m.realNameVerified;
+  const boundSummary = encodeBoundAccountsSummary(m.boundAccounts);
+  if (boundSummary) mutableFields.boundAccountsSummary = boundSummary;
 
   try {
     const snap = await getDoc(ref);
@@ -447,12 +506,87 @@ export async function deleteMemberInFirestore(
       // non-fatal if individual doc already deleted
     }
   }
+
+  await deleteSupportMessagesForUserInFirestore(safeId);
+}
+
+export async function submitSupportMessageToFirestore(msg: SupportChatMessage): Promise<boolean> {
+  const messageId = safeDocId(msg.id).slice(0, 80);
+  const userId = safeDocId(msg.userId || '').slice(0, 40);
+  const text = String(msg.text || '').trim().slice(0, 1000);
+  if (messageId.length < 4 || userId.length < 2 || text.length < 1) return false;
+  const isAdminSender = msg.sender === 'admin';
+  if (isAdminSender && !auth.currentUser?.uid) return false;
+
+  const payload: Record<string, unknown> = {
+    messageId,
+    userId,
+    sender: isAdminSender ? 'admin' : 'user',
+    senderName: String(msg.senderName || (isAdminSender ? 'RGF Admin' : userId)).trim().slice(0, 120),
+    text,
+    timeLabel: String(msg.timestamp || '').slice(0, 32),
+    readByAdmin: isAdminSender ? true : false,
+    readByUser: isAdminSender ? false : true,
+    isChatInvite: isAdminSender ? Boolean(msg.isChatInvite) : false,
+    createdAt: serverTimestamp()
+  };
+
+  try {
+    await setDoc(doc(db, 'publicSupportMessages', messageId), payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function markSupportMessagesReadInFirestore(
+  messageIds: string[],
+  by: 'admin' | 'user'
+): Promise<void> {
+  if (!auth.currentUser?.uid || messageIds.length === 0) return;
+  const uniqueIds = Array.from(new Set(messageIds.map((id) => safeDocId(id).slice(0, 80)))).slice(0, 100);
+  const field = by === 'admin' ? 'readByAdmin' : 'readByUser';
+  const batch = writeBatch(db);
+  for (const mid of uniqueIds) {
+    batch.update(doc(db, 'publicSupportMessages', mid), {
+      [field]: true,
+      updatedAt: serverTimestamp()
+    });
+  }
+  try {
+    await batch.commit();
+  } catch {
+    // non-fatal if doc was deleted or only exists locally
+  }
+}
+
+export async function deleteSupportMessagesForUserInFirestore(userId: string): Promise<void> {
+  if (!auth.currentUser?.uid) return;
+  const safeUid = safeDocId(userId).slice(0, 40);
+  if (safeUid.length < 2) return;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'publicSupportMessages'), where('userId', '==', safeUid), limit(200))
+    );
+    if (snap.empty) return;
+    const docs = snap.docs;
+    for (let i = 0; i < docs.length; i += 100) {
+      const batch = writeBatch(db);
+      for (const d of docs.slice(i, i + 100)) {
+        batch.delete(d.ref);
+      }
+      await batch.commit();
+    }
+  } catch {
+    // non-fatal during cleanup
+  }
 }
 
 export function subscribeAdminLiveInbox(
   callbacks: {
     onMembers: (members: ManagedUser[], source: 'publicRegistrations' | 'cloudMembers') => void;
     onRequests: (reqs: DepositWithdrawRequest[], source: 'publicPaymentRequests' | 'cloudRequests') => void;
+    onSupportMessages?: (messages: SupportChatMessage[]) => void;
     onError?: (err: unknown) => void;
   }
 ): () => void {
@@ -578,7 +712,8 @@ export function subscribeAdminLiveInbox(
               totalSpinsUsed: typeof d.totalSpinsUsed === 'number' ? d.totalSpinsUsed : 0,
               freeTaskUsed: Boolean(d.freeTaskUsed),
               realName: d.realName ? String(d.realName) : undefined,
-              realNameVerified: Boolean(d.realNameVerified)
+              realNameVerified: Boolean(d.realNameVerified),
+              boundAccounts: decodeBoundAccountsSummary(d.boundAccountsSummary, String(d.memberId || docSnap.id))
             });
           });
           if (members.length > 0) callbacks.onMembers(members, 'cloudMembers');
@@ -629,6 +764,48 @@ export function subscribeAdminLiveInbox(
           callbacks.onError?.(error);
           try {
             handleFirestoreError(error, OperationType.LIST, 'cloudRequests');
+          } catch {
+            // logged cleanly
+          }
+        }
+      )
+    );
+  } catch (err) {
+    callbacks.onError?.(err);
+  }
+
+  try {
+    const qSupport = query(
+      collection(db, 'publicSupportMessages'),
+      orderBy('createdAt', 'desc'),
+      limit(500)
+    );
+    unsubs.push(
+      onSnapshot(
+        qSupport,
+        (snap) => {
+          if (!callbacks.onSupportMessages) return;
+          const msgs: SupportChatMessage[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            msgs.push({
+              id: String(d.messageId || docSnap.id),
+              userId: d.userId ? String(d.userId) : undefined,
+              sender: d.sender === 'admin' ? 'admin' : 'user',
+              senderName: String(d.senderName || 'Member'),
+              text: String(d.text || ''),
+              timestamp: String(d.timeLabel || ''),
+              readByAdmin: Boolean(d.readByAdmin),
+              readByUser: Boolean(d.readByUser),
+              isChatInvite: Boolean(d.isChatInvite)
+            });
+          });
+          if (msgs.length > 0) callbacks.onSupportMessages(msgs.reverse());
+        },
+        (error) => {
+          callbacks.onError?.(error);
+          try {
+            handleFirestoreError(error, OperationType.LIST, 'publicSupportMessages');
           } catch {
             // logged cleanly
           }
@@ -701,6 +878,8 @@ export async function backupAllUsersToFirestore(
       if (typeof m.totalSpinsUsed === 'number') mutableFields.totalSpinsUsed = Math.max(0, m.totalSpinsUsed);
       if (m.realName) mutableFields.realName = m.realName.slice(0, 120);
       if (typeof m.realNameVerified === 'boolean') mutableFields.realNameVerified = m.realNameVerified;
+      const boundSummary = encodeBoundAccountsSummary(m.boundAccounts);
+      if (boundSummary) mutableFields.boundAccountsSummary = boundSummary;
 
       if (existingMemberIds.has(memberId)) {
         batch.update(ref, mutableFields);
@@ -782,6 +961,7 @@ export async function backupAllUsersToFirestore(
 export async function restoreUsersFromFirestore(): Promise<{
   members: ManagedUser[];
   requests: DepositWithdrawRequest[];
+  supportMessages: SupportChatMessage[];
 }> {
   if (!auth.currentUser?.uid) {
     throw new Error('Sign in with Google Admin first to restore from Firebase Cloud.');
@@ -839,7 +1019,8 @@ export async function restoreUsersFromFirestore(): Promise<{
         totalSpinsUsed: typeof d.totalSpinsUsed === 'number' ? d.totalSpinsUsed : 0,
         freeTaskUsed: Boolean(d.freeTaskUsed),
         realName: d.realName ? String(d.realName) : undefined,
-        realNameVerified: Boolean(d.realNameVerified)
+        realNameVerified: Boolean(d.realNameVerified),
+        boundAccounts: decodeBoundAccountsSummary(d.boundAccountsSummary, id) || membersMap.get(id)?.boundAccounts
       });
     });
   } catch (error) {
@@ -899,8 +1080,33 @@ export async function restoreUsersFromFirestore(): Promise<{
     handleFirestoreError(error, OperationType.LIST, 'cloudRequests');
   }
 
+  const supportMessages: SupportChatMessage[] = [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'publicSupportMessages'), orderBy('createdAt', 'desc'), limit(500))
+    );
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      supportMessages.push({
+        id: String(d.messageId || docSnap.id),
+        userId: d.userId ? String(d.userId) : undefined,
+        sender: d.sender === 'admin' ? 'admin' : 'user',
+        senderName: String(d.senderName || 'Member'),
+        text: String(d.text || ''),
+        timestamp: String(d.timeLabel || ''),
+        readByAdmin: Boolean(d.readByAdmin),
+        readByUser: Boolean(d.readByUser),
+        isChatInvite: Boolean(d.isChatInvite)
+      });
+    });
+    supportMessages.reverse();
+  } catch {
+    // non-fatal if collection empty/newly added
+  }
+
   return {
     members: Array.from(membersMap.values()),
-    requests: Array.from(reqsMap.values())
+    requests: Array.from(reqsMap.values()),
+    supportMessages
   };
 }

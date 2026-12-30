@@ -81,6 +81,10 @@
         "realNameVerified": {
           "type": "boolean"
         },
+        "boundAccountsSummary": {
+          "type": "string",
+          "maxLength": 1000
+        },
         "ownerUid": {
           "type": "string",
           "maxLength": 128,
@@ -353,6 +357,70 @@
         "status",
         "createdAt"
       ]
+    },
+    "PublicSupportMessage": {
+      "title": "PublicSupportMessage",
+      "description": "Support chat messages synced across devices for Admin inbox and notifications (admin-only reads).",
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[A-Za-z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[A-Za-z0-9_\\-]+$"
+        },
+        "sender": {
+          "type": "string",
+          "enum": ["user", "admin"]
+        },
+        "senderName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "timeLabel": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "readByAdmin": {
+          "type": "boolean"
+        },
+        "readByUser": {
+          "type": "boolean"
+        },
+        "isChatInvite": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "messageId",
+        "userId",
+        "sender",
+        "senderName",
+        "text",
+        "readByAdmin",
+        "readByUser",
+        "isChatInvite",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -379,6 +447,10 @@
     "/publicPaymentRequests/{requestId}": {
       "schema": { "$ref": "#/entities/PublicPaymentRequest" },
       "description": "Deposit and withdrawal request submission inbox (admin-only read/approve)."
+    },
+    "/publicSupportMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/PublicSupportMessage" },
+      "description": "Support chat drop-box synced to Admin inbox across devices (admin-only read/manage)."
     }
   }
 }
