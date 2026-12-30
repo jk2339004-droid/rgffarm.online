@@ -77,6 +77,7 @@ import {
   safeStorageRemove
 } from './utils/safeRuntime';
 import {
+  changeMerchantAdminPassword,
   claimMerchantAdminPassword,
   fetchMerchantAdminStatus,
   loginMerchantAdmin,
@@ -5567,7 +5568,8 @@ export default function App() {
       }
     }
 
-    if (serverAuthSucceeded || (emailMatches && localPassMatches)) {
+    const serverEnforcesAuth = Boolean(st && st.claimed);
+    if (serverAuthSucceeded || (!serverEnforcesAuth && emailMatches && localPassMatches)) {
       if (resolvedServerToken) {
         setMerchantAdminToken(resolvedServerToken);
         try {
@@ -5586,9 +5588,122 @@ export default function App() {
         showToast('Admin unlocked! Loading all live user data & notifications from server.');
       }
     } else {
-      setAdminLoginError('Invalid admin email or password.');
+      setAdminLoginError(
+        serverEnforcesAuth
+          ? 'Incorrect Server Admin password. Use the latest password saved in Cloud SQL.'
+          : 'Invalid admin email or password.'
+      );
     }
   };
+
+  const handleAdminLogout = React.useCallback(() => {
+    const activeToken = merchantAdminToken;
+    safeStorageRemove(ADMIN_UI_OPEN_KEY);
+    try {
+      sessionStorage.removeItem(ADMIN_SERVER_TOKEN_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    adminContentHydratedRef.current = false;
+    autoRescuedAdminRef.current = false;
+    setMerchantAdminToken(null);
+    setAdminOpen(false);
+    setShowAdminLoginModal(false);
+    setAdminPasscodeInput('');
+    setAdminLoginError('');
+    exitAdminUrl();
+    if (activeToken) {
+      void logoutMerchantAdmin(activeToken);
+    }
+    showToast('Admin logged out successfully.');
+  }, [merchantAdminToken]);
+
+  const handleUpdateServerAdminPassword = React.useCallback(
+    async (
+      currentPass: string,
+      newPass: string
+    ): Promise<{ ok: boolean; message: string }> => {
+      const cleanNew = newPass.trim();
+      const cleanCurr = currentPass.trim();
+      if (cleanNew.length < 4) {
+        return { ok: false, message: 'New password must be at least 4 characters.' };
+      }
+
+      const st = await fetchMerchantAdminStatus(merchantAdminToken);
+      if (!st) {
+        setSiteConfig((prev) => ({ ...prev, adminPasscode: cleanNew }));
+        return {
+          ok: false,
+          message:
+            'Backend server unreachable on this preview link. Saved locally only — open the live full-stack link to update for ALL devices.'
+        };
+      }
+
+      if (st.envConfigured) {
+        return {
+          ok: false,
+          message: 'Server password is locked by environment secret (ADMIN_PASSCODE).'
+        };
+      }
+
+      if (!st.claimed) {
+        const claimRes = await claimMerchantAdminPassword(cleanNew);
+        if (!claimRes.ok || !claimRes.token) {
+          return {
+            ok: false,
+            message: claimRes.error || 'Could not save Admin password to server.'
+          };
+        }
+        setMerchantAdminToken(claimRes.token);
+        try {
+          sessionStorage.setItem(ADMIN_SERVER_TOKEN_KEY, claimRes.token);
+        } catch {
+          // ignore
+        }
+        setSiteConfig((prev) => ({ ...prev, adminPasscode: cleanNew }));
+        showToast('Admin password saved to Cloud SQL for ALL devices!');
+        return {
+          ok: true,
+          message:
+            'Admin password saved permanently to Cloud SQL! Any device can now log in with this password.'
+        };
+      }
+
+      if (!merchantAdminToken) {
+        return {
+          ok: false,
+          message: 'Unlock Server Admin first (inside Cloud & Server Sync) before changing password.'
+        };
+      }
+      if (!cleanCurr) {
+        return { ok: false, message: 'Enter your current Admin password to confirm.' };
+      }
+
+      const res = await changeMerchantAdminPassword(merchantAdminToken, cleanCurr, cleanNew);
+      if (!res.ok) {
+        return {
+          ok: false,
+          message: res.error || 'Current Admin password is incorrect.'
+        };
+      }
+      if (res.token) {
+        setMerchantAdminToken(res.token);
+        try {
+          sessionStorage.setItem(ADMIN_SERVER_TOKEN_KEY, res.token);
+        } catch {
+          // ignore
+        }
+      }
+      setSiteConfig((prev) => ({ ...prev, adminPasscode: cleanNew }));
+      showToast('Admin password updated in Cloud SQL! All old sessions signed out.');
+      return {
+        ok: true,
+        message:
+          'Password updated in Cloud SQL for ALL devices! Old sessions on other devices have been logged out.'
+      };
+    },
+    [merchantAdminToken]
+  );
 
   // ==================== USER LOGIN, QUICK REGISTER & LOGOUT ====================
   const applyAuthenticatedMember = (
@@ -6104,18 +6219,7 @@ export default function App() {
         )}
         <AppErrorBoundary
           scope="Admin Control Center"
-          onExitScope={() => {
-            safeStorageRemove(ADMIN_UI_OPEN_KEY);
-            try {
-              sessionStorage.removeItem(ADMIN_SERVER_TOKEN_KEY);
-            } catch {
-              // ignore
-            }
-            void logoutMerchantAdmin(merchantAdminToken);
-            setMerchantAdminToken(null);
-            setAdminOpen(false);
-            exitAdminUrl();
-          }}
+          onExitScope={handleAdminLogout}
         >
         <AdminPanel
           siteConfig={siteConfig}
@@ -6185,9 +6289,11 @@ export default function App() {
           serverSyncError={serverSyncError}
           onRefreshServerUsers={() => void handleRefreshServerUsers(false)}
           onRescueLocalUsers={() => void handleRescueLocalUsers()}
-          onRestoreCloudData={(members, cloudReqs) =>
-            void handleRestoreCloudData(members, cloudReqs)
+          onRestoreCloudData={(members, cloudReqs, cloudMessages) =>
+            void handleRestoreCloudData(members, cloudReqs, cloudMessages)
           }
+          onAdminLogout={handleAdminLogout}
+          onUpdateServerAdminPassword={handleUpdateServerAdminPassword}
           fbAdminEmail={fbAdminEmail}
           fbSyncConnecting={fbSyncConnecting}
           fbUnauthorizedHost={fbUnauthorizedHost}

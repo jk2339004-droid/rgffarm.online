@@ -44,7 +44,7 @@ try {
   dbInstance = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
       ignoreUndefinedProperties: true
     },
     firebaseConfig.firestoreDatabaseId
@@ -113,11 +113,17 @@ export async function testConnection(): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   connectionChecked = true;
   try {
+    await auth.authStateReady();
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (
+      msg.includes('the client is offline') ||
+      msg.includes("Backend didn't respond") ||
+      msg.includes('unavailable')
+    ) {
       connectionChecked = false;
-      console.warn('Cloud Firestore is currently unreachable; operating with local/SQL database.');
+      console.warn('Cloud Firestore is currently unreachable; operating with live Server/SQL database.');
     }
   }
 }

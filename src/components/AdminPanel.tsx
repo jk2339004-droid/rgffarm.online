@@ -43,7 +43,8 @@ import {
   ExternalLink,
   ArrowDownUp,
   Cloud,
-  MessageSquare
+  MessageSquare,
+  LogOut
 } from 'lucide-react';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { MerchantServerCard } from './MerchantServerCard';
@@ -57,7 +58,7 @@ import {
   DYNAMIC_BANNER_STYLE_OPTIONS,
   sanitizeHttpUrl
 } from './ThemeAndCommunityBars';
-import { ServerMerchantOrder } from '../utils/merchantApi';
+import { fetchMerchantAdminStatus, ServerMerchantOrder } from '../utils/merchantApi';
 import {
   SiteConfig,
   InvestmentTier,
@@ -200,6 +201,11 @@ interface AdminPanelProps {
   siteControlsSaving?: boolean;
   siteControlsSyncedAt?: string | null;
   onAdminRestoreLegacyBalance?: (userId: string) => void;
+  onAdminLogout?: () => void;
+  onUpdateServerAdminPassword?: (
+    currentPass: string,
+    newPass: string
+  ) => Promise<{ ok: boolean; message: string }>;
   onClose: () => void;
   showToast: (msg: string) => void;
 }
@@ -277,6 +283,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   siteControlsSaving = false,
   siteControlsSyncedAt = null,
   onAdminRestoreLegacyBalance,
+  onAdminLogout,
+  onUpdateServerAdminPassword,
   onClose,
   showToast
 }) => {
@@ -318,6 +326,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const seenPendingReqIdsRef = useRef<Set<string> | null>(null);
   const seenUserIdsRef = useRef<Set<string> | null>(null);
   const seenUnreadChatIdsRef = useRef<Set<string> | null>(null);
+  const [serverAuthState, setServerAuthState] = useState<{
+    checked: boolean;
+    reachable: boolean;
+    claimed: boolean;
+    envConfigured: boolean;
+  }>({ checked: false, reachable: false, claimed: false, envConfigured: false });
+  const [currAdminPassInput, setCurrAdminPassInput] = useState<string>('');
+  const [newAdminPassInput, setNewAdminPassInput] = useState<string>('');
+  const [confirmAdminPassInput, setConfirmAdminPassInput] = useState<string>('');
+  const [adminPassBusy, setAdminPassBusy] = useState<boolean>(false);
+  const [adminPassFeedback, setAdminPassFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchMerchantAdminStatus(merchantAdminToken).then((st) => {
+      if (cancelled) return;
+      if (!st) {
+        setServerAuthState({ checked: true, reachable: false, claimed: false, envConfigured: false });
+      } else {
+        setServerAuthState({
+          checked: true,
+          reachable: true,
+          claimed: Boolean(st.claimed),
+          envConfigured: Boolean(st.envConfigured)
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [merchantAdminToken]);
 
   // Plan editor state
   const [editingPlan, setEditingPlan] = useState<InvestmentTier | null>(null);
@@ -1146,12 +1185,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-3 sm:px-3.5 py-2 rounded-xl bg-white text-[#14532d] hover:bg-[#dcfce7] text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 transition"
+              className="px-2.5 sm:px-3.5 py-2 rounded-xl bg-white text-[#14532d] hover:bg-[#dcfce7] text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 transition"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Back to Site</span>
               <span className="sm:hidden">Site</span>
             </button>
+            {onAdminLogout && (
+              <button
+                type="button"
+                onClick={onAdminLogout}
+                title="Sign out of Admin Control Center"
+                className="px-2.5 sm:px-3 py-2 rounded-xl bg-red-600 hover:bg-red-700 border border-red-400/50 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 transition shadow-xs"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Logout</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1223,6 +1273,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             );
           })}
+          {onAdminLogout && (
+            <div className="pt-2 mt-2 border-t border-[#e4ece6]">
+              <button
+                type="button"
+                onClick={onAdminLogout}
+                className="w-full px-3 py-2.5 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Logout Admin</span>
+              </button>
+            </div>
+          )}
         </aside>
 
         {/* Main Content Container */}
@@ -1646,64 +1708,164 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-bold text-[#3f5949] block mb-1">Admin Password / Passcode</label>
-                  <div className="relative flex items-center">
-                    <input
-                      type={showAdminPass ? 'text' : 'password'}
-                      value={siteConfig.adminPasscode}
-                      onChange={(e) => updateConfig('adminPasscode', e.target.value)}
-                      onBlur={() => {
-                        if (!String(siteConfig.adminPasscode || '').trim()) {
-                          showToast('Admin passcode cannot be empty — please enter at least 4 characters.');
-                        }
-                      }}
-                      className="w-full pl-3 pr-9 py-2 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] font-mono font-bold"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowAdminPass((prev) => !prev)}
-                      aria-label={showAdminPass ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 text-[#5c7264] hover:text-[#14532d]"
-                    >
-                      {showAdminPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                  {String(siteConfig.adminPasscode || '').trim().length < 4 && (
-                    <p className="text-[10px] font-bold text-amber-700 mt-1">
-                      Keep at least 4 characters to protect admin access.
-                    </p>
-                  )}
+                  <label className="font-bold text-[#3f5949] block mb-1">
+                    Admin Password (Synced to Cloud SQL)
+                  </label>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                      !serverAuthState.checked
+                        ? 'bg-[#f1f5f9] border-[#cbd5e1] text-[#475569]'
+                        : !serverAuthState.reachable
+                        ? 'bg-amber-50 border-amber-300 text-amber-800'
+                        : serverAuthState.claimed && merchantAdminToken
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : serverAuthState.claimed
+                        ? 'bg-blue-50 border-blue-300 text-blue-800'
+                        : 'bg-amber-50 border-amber-300 text-amber-800'
+                    }`}
+                  >
+                    {!serverAuthState.checked
+                      ? 'Checking server...'
+                      : !serverAuthState.reachable
+                      ? 'Preview Link (Server Offline)'
+                      : serverAuthState.claimed && merchantAdminToken
+                      ? 'Cloud SQL Password Active'
+                      : serverAuthState.claimed
+                      ? 'Set on Server (Unlock to Change)'
+                      : 'Not Set on Server Yet — Set Below'}
+                  </span>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#f7f9f5] border border-[#dce6de] rounded-xl px-3 py-2.5 text-xs">
-                <p className="text-[11px] text-[#4b6355]">
-                  Password changes auto-save for <strong className="font-mono">/admin</strong> login. To change Server DB password or run Firebase Cloud Backup, open <strong>Cloud &amp; Server Sync</strong>.
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-3 space-y-2.5 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {serverAuthState.claimed && (
+                    <div>
+                      <label className="font-bold text-[#3f5949] block mb-1">
+                        Current Password
+                      </label>
+                      <input
+                        type={showAdminPass ? 'text' : 'password'}
+                        value={currAdminPassInput}
+                        onChange={(e) => setCurrAdminPassInput(e.target.value)}
+                        placeholder="Current password"
+                        className="w-full px-3 py-2 rounded-xl border border-[#cde0d1] bg-white font-mono font-bold"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="font-bold text-[#3f5949] block mb-1">
+                      New Admin Password
+                    </label>
+                    <input
+                      type={showAdminPass ? 'text' : 'password'}
+                      value={newAdminPassInput}
+                      onChange={(e) => setNewAdminPassInput(e.target.value)}
+                      placeholder="Min 4 characters"
+                      className="w-full px-3 py-2 rounded-xl border border-[#cde0d1] bg-white font-mono font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-[#3f5949] block mb-1">
+                      Confirm New Password
+                    </label>
+                    <input
+                      type={showAdminPass ? 'text' : 'password'}
+                      value={confirmAdminPassInput}
+                      onChange={(e) => setConfirmAdminPassInput(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="w-full px-3 py-2 rounded-xl border border-[#cde0d1] bg-white font-mono font-bold"
+                    />
+                  </div>
+                </div>
+
+                {adminPassFeedback && (
+                  <p
+                    className={`text-[11px] font-bold px-2.5 py-1.5 rounded-lg border ${
+                      adminPassFeedback.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50 border-red-200 text-red-700'
+                    }`}
+                  >
+                    {adminPassFeedback.text}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      const cleanPass = String(siteConfig.adminPasscode || '').trim();
-                      if (cleanPass.length < 4) {
-                        showToast('Admin passcode must be at least 4 characters.');
-                        return;
-                      }
-                      showToast('Admin /admin email & password saved!');
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-[#16a34a] hover:bg-[#15803d] text-white text-[11px] font-extrabold inline-flex items-center gap-1"
+                    onClick={() => setShowAdminPass((prev) => !prev)}
+                    className="text-[11px] font-bold text-[#4b6355] hover:text-[#14532d] inline-flex items-center gap-1"
                   >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Save Admin Password</span>
+                    {showAdminPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    <span>{showAdminPass ? 'Hide passwords' : 'Show passwords'}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleTabSelect('sync')}
-                    className="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-extrabold inline-flex items-center gap-1"
-                  >
-                    <Cloud className="w-3.5 h-3.5" />
-                    <span>Cloud &amp; Server Sync</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={adminPassBusy || !onUpdateServerAdminPassword}
+                      onClick={async () => {
+                        setAdminPassFeedback(null);
+                        const nextP = newAdminPassInput.trim();
+                        if (nextP.length < 4) {
+                          setAdminPassFeedback({
+                            ok: false,
+                            text: 'New password must be at least 4 characters.'
+                          });
+                          return;
+                        }
+                        if (nextP !== confirmAdminPassInput.trim()) {
+                          setAdminPassFeedback({
+                            ok: false,
+                            text: 'New passwords do not match.'
+                          });
+                          return;
+                        }
+                        if (serverAuthState.claimed && !currAdminPassInput.trim()) {
+                          setAdminPassFeedback({
+                            ok: false,
+                            text: 'Please enter your current Admin password.'
+                          });
+                          return;
+                        }
+                        if (!onUpdateServerAdminPassword) return;
+                        setAdminPassBusy(true);
+                        try {
+                          const res = await onUpdateServerAdminPassword(
+                            currAdminPassInput,
+                            nextP
+                          );
+                          setAdminPassFeedback({ ok: res.ok, text: res.message });
+                          if (res.ok) {
+                            setCurrAdminPassInput('');
+                            setNewAdminPassInput('');
+                            setConfirmAdminPassInput('');
+                            setServerAuthState((prev) => ({ ...prev, claimed: true }));
+                          }
+                        } finally {
+                          setAdminPassBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#16a34a] hover:bg-[#15803d] disabled:opacity-60 text-white text-[11px] font-extrabold inline-flex items-center gap-1"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>
+                        {adminPassBusy
+                          ? 'Saving...'
+                          : serverAuthState.claimed
+                          ? 'Update Password (All Devices)'
+                          : 'Set Password (All Devices)'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleTabSelect('sync')}
+                      className="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-extrabold inline-flex items-center gap-1"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span>Cloud &amp; Server Sync</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 

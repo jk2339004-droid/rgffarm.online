@@ -1400,14 +1400,27 @@ async function ensureSqlHydrated(): Promise<void> {
       typeof (kvAdminAuth as Partial<AdminAuthStore>).salt === 'string' &&
       typeof (kvAdminAuth as Partial<AdminAuthStore>).hash === 'string'
     ) {
-      const parsedAuth = kvAdminAuth as AdminAuthStore;
-      if (!adminAuthCache) {
+      const parsedAuth = kvAdminAuth as AdminAuthStore & { updatedAt?: number };
+      const localAuth = adminAuthCache as (AdminAuthStore & { updatedAt?: number }) | null;
+      const sqlTs = Math.max(
+        typeof parsedAuth.updatedAt === 'number' ? parsedAuth.updatedAt : 0,
+        typeof parsedAuth.claimedAt === 'number' ? parsedAuth.claimedAt : 0
+      );
+      const localTs = localAuth
+        ? Math.max(
+            typeof localAuth.updatedAt === 'number' ? localAuth.updatedAt : 0,
+            typeof localAuth.claimedAt === 'number' ? localAuth.claimedAt : 0
+          )
+        : 0;
+      if (!localAuth || sqlTs >= localTs) {
         adminAuthCache = {
           salt: parsedAuth.salt,
           hash: parsedAuth.hash,
           claimedAt: typeof parsedAuth.claimedAt === 'number' ? parsedAuth.claimedAt : now,
         };
         writeJsonAtomic(ADMIN_AUTH_FILE, adminAuthCache);
+      } else {
+        await saveStoreKvSql('admin_auth', localAuth);
       }
     } else if (adminAuthCache) {
       await saveStoreKvSql('admin_auth', adminAuthCache);
@@ -1697,6 +1710,8 @@ async function startServer(): Promise<void> {
       };
       writeJsonAtomic(ADMIN_AUTH_FILE, authRecord);
       await saveStoreKvSql('admin_auth', authRecord);
+      // Revoke all previous sessions across other devices when password changes
+      adminSessions.clear();
       const token = createAdminSession(res);
       await saveAdminSessionsToSql();
       res.json({ ok: true, token });
