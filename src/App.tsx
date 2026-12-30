@@ -84,12 +84,14 @@ import {
 } from './utils/merchantApi';
 import {
   deleteMemberInFirestore,
+  deleteRequestInFirestore,
   resolveRequestInFirestore,
   signInFirebaseAdminWithGoogle,
   submitPaymentRequestToFirestore,
   submitRegistrationToFirestore,
   subscribeAdminLiveInbox,
   subscribeFirebaseAdminAuth,
+  testConnection,
   upsertSingleMemberInFirestore,
   upsertSingleRequestInFirestore
 } from './lib/firebase';
@@ -98,6 +100,7 @@ import {
   changeUserPasswordOnServer,
   clearAdminSupportChatOnServer,
   completeTaskOnServer,
+  deleteAdminRequestOnServer,
   deleteAdminUserOnServer,
   fetchAdminAppContent,
   fetchAdminSupportMessagesFromServer,
@@ -1089,6 +1092,7 @@ export default function App() {
   // Keep active user record synced inside managedUsers directory
   useEffect(() => {
     if (activeUserDeleted) return;
+    if (!isAuthenticated && userProfile.memberId === 'RGF-5647') return;
     setManagedUsers((prev) => {
       const exists = prev.some((u) => u.id === userProfile.memberId);
       if (!exists) {
@@ -1538,6 +1542,56 @@ export default function App() {
     activePlanId
   ]);
 
+  // Keep a lightweight background retry on user sessions so any offline registration or pending
+  // deposit/withdraw request syncs automatically to Cloud & Server as soon as internet reconnects.
+  useEffect(() => {
+    if (adminOpen) return;
+    const retryUnsyncedToCloud = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (isAuthenticated && !activeUserDeleted && userProfile.memberId) {
+        void submitRegistrationToFirestore(
+          {
+            id: userProfile.memberId,
+            fullName: userProfile.fullName,
+            email: userProfile.email,
+            phone: userProfile.phone,
+            activePlanId,
+            createdAt: 'Active Session',
+            avatarLogo: userProfile.avatarLogo
+          },
+          'session-retry-sync'
+        );
+      }
+      const pendingLocal = requestsLatestRef.current.filter((r) => r && r.status === 'pending');
+      for (const reqItem of pendingLocal.slice(0, 10)) {
+        const owner = managedUsersLatestRef.current.find((u) => u.id === reqItem.userId);
+        void submitPaymentRequestToFirestore(reqItem, {
+          fullName: owner?.fullName || (reqItem.userId === userProfile.memberId ? userProfile.fullName : undefined),
+          phone: owner?.phone || (reqItem.userId === userProfile.memberId ? userProfile.phone : undefined)
+        });
+      }
+    };
+    const timer = window.setInterval(retryUnsyncedToCloud, 20_000);
+    const onOnline = () => retryUnsyncedToCloud();
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onOnline);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onOnline);
+    };
+  }, [
+    adminOpen,
+    isAuthenticated,
+    activeUserDeleted,
+    userProfile.memberId,
+    userProfile.fullName,
+    userProfile.email,
+    userProfile.phone,
+    userProfile.avatarLogo,
+    activePlanId
+  ]);
+
   // Silently obtain a server session for already-logged-in legacy browser users (who lack a token)
   // so their profile edits & pending requests immediately sync to the live Admin DB.
   const legacySelfSyncedRef = React.useRef<string>('');
@@ -1733,6 +1787,25 @@ export default function App() {
 
       setManagedUsers((prev) => mergeServerAndLocalUsers([srv], prev));
 
+      if (
+        srv.realName !== undefined ||
+        srv.realNameVerified !== undefined ||
+        (Array.isArray(srv.boundAccounts) && srv.boundAccounts.length > 0)
+      ) {
+        setUserProfile((prev) => ({
+          ...prev,
+          realName: srv.realName ?? prev.realName,
+          realNameVerified:
+            typeof srv.realNameVerified === 'boolean'
+              ? srv.realNameVerified
+              : prev.realNameVerified,
+          boundAccounts:
+            Array.isArray(srv.boundAccounts) && srv.boundAccounts.length > 0
+              ? srv.boundAccounts
+              : prev.boundAccounts
+        }));
+      }
+
       const skipNumericOverwrite = Date.now() < mutationInFlightUntilRef.current;
       if (!skipNumericOverwrite) {
         if (typeof srv.walletBalance === 'number' && Number.isFinite(srv.walletBalance)) {
@@ -1747,9 +1820,9 @@ export default function App() {
         if (typeof srv.totalEarnings === 'number' && Number.isFinite(srv.totalEarnings)) {
           setTotalEarnings((prev) => (srv.totalEarnings > prev ? srv.totalEarnings : prev));
         }
-        if (srv.activePlanId !== undefined && srv.activePlanId !== null) {
+        if (srv.activePlanId !== undefined) {
           setActivePlanId((prev) => (prev !== srv.activePlanId ? srv.activePlanId : prev));
-          setHasDeposited(true);
+          if (srv.activePlanId !== null) setHasDeposited(true);
         }
         if (typeof srv.spinCredits === 'number' && Number.isFinite(srv.spinCredits)) {
           setSpinCredits((prev) => (prev !== srv.spinCredits ? srv.spinCredits! : prev));
@@ -1831,6 +1904,7 @@ export default function App() {
         const srvUsers = res.users || [];
         const srvReqs = res.requests || [];
         setServerUserIds(srvUsers.map((u) => u.id));
+        serverReqIdsRef.current = srvReqs.map((r) => r.id);
         setServerUserCount(res.summary?.total ?? srvUsers.length);
         setManagedUsers((prev) => mergeServerAndLocalUsers(srvUsers, prev));
         if (srvReqs.length > 0) {
@@ -1979,6 +2053,12 @@ export default function App() {
 
   const merchantAdminTokenRef = React.useRef<string | null>(merchantAdminToken);
   const serverUserIdsRef = React.useRef<string[]>(serverUserIds);
+  const serverReqIdsRef = React.useRef<string[]>([]);
+  const deletedUserIdsRef = React.useRef<Set<string>>(new Set());
+  const deletedReqIdsRef = React.useRef<Set<string>>(new Set());
+  useEffect(() => {
+    void testConnection();
+  }, []);
   useEffect(() => {
     merchantAdminTokenRef.current = merchantAdminToken;
   }, [merchantAdminToken]);
@@ -1990,32 +2070,59 @@ export default function App() {
   useEffect(() => {
     if (!adminOpen || !fbAdminEmail) return;
     const unsub = subscribeAdminLiveInbox({
-      onMembers: (cloudMembers) => {
+      onMembers: (cloudMembers, source) => {
         if (!Array.isArray(cloudMembers) || cloudMembers.length === 0) return;
+        const activeCloudMembers = cloudMembers.filter(
+          (cm) => cm?.id && !deletedUserIdsRef.current.has(cm.id)
+        );
+        if (activeCloudMembers.length === 0) return;
         setManagedUsers((prev) => {
           const map = new Map<string, ManagedUser>();
           for (const u of prev) {
-            if (u?.id) map.set(u.id, u);
+            if (u?.id && !deletedUserIdsRef.current.has(u.id)) map.set(u.id, u);
           }
-          for (const cm of cloudMembers) {
+          for (const cm of activeCloudMembers) {
             if (!cm?.id) continue;
             const existing = map.get(cm.id);
             if (!existing) {
               map.set(cm.id, cm);
-            } else {
-              // Additive merge: never overwrite existing non-zero wallet/plan with 0 from publicRegistrations
+            } else if (source === 'cloudMembers') {
+              // Authoritative Admin cloud state: sync balances, plans, bans & spin edits across phones
               map.set(cm.id, {
                 ...existing,
-                fullName: existing.fullName && existing.fullName !== 'Member' ? existing.fullName : cm.fullName,
+                fullName: cm.fullName && cm.fullName !== 'Member' ? cm.fullName : existing.fullName,
+                email: cm.email || existing.email,
+                phone: cm.phone && cm.phone !== '+60' ? cm.phone : existing.phone,
+                walletBalance: Math.max(0, Number(cm.walletBalance) || 0),
+                totalEarnings: Math.max(0, Number(cm.totalEarnings) || 0),
+                activePlanId: cm.activePlanId ?? null,
+                status: cm.status === 'banned' ? 'banned' : 'active',
+                referralCode: cm.referralCode || existing.referralCode,
+                spinCredits:
+                  typeof cm.spinCredits === 'number' ? cm.spinCredits : existing.spinCredits,
+                totalSpinsUsed:
+                  typeof cm.totalSpinsUsed === 'number' ? cm.totalSpinsUsed : existing.totalSpinsUsed,
+                freeTaskUsed:
+                  typeof cm.freeTaskUsed === 'boolean' ? cm.freeTaskUsed : existing.freeTaskUsed,
+                realName: cm.realName || existing.realName,
+                realNameVerified:
+                  typeof cm.realNameVerified === 'boolean'
+                    ? cm.realNameVerified
+                    : existing.realNameVerified
+              });
+            } else {
+              // publicRegistrations: additive only, never overwrite existing wallet/plan/status
+              map.set(cm.id, {
+                ...existing,
+                fullName:
+                  existing.fullName && existing.fullName !== 'Member'
+                    ? existing.fullName
+                    : cm.fullName,
                 email: existing.email || cm.email,
                 phone: existing.phone && existing.phone !== '+60' ? existing.phone : cm.phone,
-                walletBalance: Math.max(Number(existing.walletBalance) || 0, Number(cm.walletBalance) || 0),
-                totalEarnings: Math.max(Number(existing.totalEarnings) || 0, Number(cm.totalEarnings) || 0),
                 activePlanId: existing.activePlanId || cm.activePlanId || null,
                 referralCode: existing.referralCode || cm.referralCode,
-                avatarLogo: existing.avatarLogo || cm.avatarLogo,
-                realName: existing.realName || cm.realName,
-                realNameVerified: existing.realNameVerified || cm.realNameVerified
+                avatarLogo: existing.avatarLogo || cm.avatarLogo
               });
             }
           }
@@ -2024,7 +2131,7 @@ export default function App() {
         const tok = merchantAdminTokenRef.current;
         if (tok) {
           const knownIds = serverUserIdsRef.current;
-          const missingOnServer = cloudMembers.filter((cm) => !knownIds.includes(cm.id));
+          const missingOnServer = activeCloudMembers.filter((cm) => !knownIds.includes(cm.id));
           if (missingOnServer.length > 0) {
             void importAdminUsersToServer(tok, missingOnServer, []).then(() => {
               setServerUserIds((prev) =>
@@ -2034,22 +2141,32 @@ export default function App() {
           }
         }
       },
-      onRequests: (cloudReqs) => {
+      onRequests: (cloudReqs, source) => {
         if (!Array.isArray(cloudReqs) || cloudReqs.length === 0) return;
+        const activeCloudReqs = cloudReqs.filter(
+          (cr) =>
+            cr?.id &&
+            !deletedReqIdsRef.current.has(cr.id) &&
+            !deletedUserIdsRef.current.has(cr.userId)
+        );
+        if (activeCloudReqs.length === 0) return;
         setRequests((prev) => {
           const map = new Map<string, DepositWithdrawRequest>();
           for (const r of prev) {
-            if (r?.id) map.set(r.id, r);
+            if (r?.id && !deletedReqIdsRef.current.has(r.id) && !deletedUserIdsRef.current.has(r.userId)) {
+              map.set(r.id, r);
+            }
           }
-          for (const cr of cloudReqs) {
+          for (const cr of activeCloudReqs) {
             if (!cr?.id) continue;
             const existing = map.get(cr.id);
             if (!existing) {
               map.set(cr.id, cr);
             } else {
-              // Keep resolved status if either side is already approved/rejected
               const resolvedStatus =
-                existing.status !== 'pending'
+                source === 'cloudRequests' && cr.status !== 'pending'
+                  ? cr.status
+                  : existing.status !== 'pending'
                   ? existing.status
                   : cr.status !== 'pending'
                   ? cr.status
@@ -2057,6 +2174,8 @@ export default function App() {
               map.set(cr.id, {
                 ...existing,
                 ...cr,
+                userName: existing.userName || cr.userName,
+                userPhone: existing.userPhone || cr.userPhone,
                 status: resolvedStatus,
                 receiptImage: existing.receiptImage || cr.receiptImage
               });
@@ -2064,9 +2183,37 @@ export default function App() {
           }
           return Array.from(map.values());
         });
+        setManagedUsers((prev) => {
+          const existingIds = new Set(prev.map((u) => u.id));
+          const additions: ManagedUser[] = [];
+          for (const cr of activeCloudReqs) {
+            if (!cr?.userId || existingIds.has(cr.userId) || deletedUserIdsRef.current.has(cr.userId)) continue;
+            existingIds.add(cr.userId);
+            additions.push({
+              id: cr.userId,
+              fullName: cr.userName || cr.userId,
+              email: '',
+              phone: cr.userPhone || '+60',
+              walletBalance: 0,
+              totalEarnings: 0,
+              activePlanId: null,
+              status: 'active',
+              createdAt: cr.date || 'Cloud Request'
+            });
+          }
+          return additions.length > 0 ? [...additions, ...prev] : prev;
+        });
         const tok = merchantAdminTokenRef.current;
         if (tok) {
-          void importAdminUsersToServer(tok, [], cloudReqs);
+          const knownReqIds = serverReqIdsRef.current;
+          const missingReqs = activeCloudReqs.filter((cr) => !knownReqIds.includes(cr.id));
+          if (missingReqs.length > 0) {
+            void importAdminUsersToServer(tok, [], missingReqs).then(() => {
+              serverReqIdsRef.current = Array.from(
+                new Set([...serverReqIdsRef.current, ...missingReqs.map((r) => r.id)])
+              );
+            });
+          }
         }
       },
       onError: () => {
@@ -3600,6 +3747,18 @@ export default function App() {
     const nextWithdrawReqs = [newWithdrawReq, ...requests];
     setRequests(nextWithdrawReqs);
     void saveRequestToServer(newWithdrawReq);
+    void submitRegistrationToFirestore(
+      {
+        id: userProfile.memberId,
+        fullName: userProfile.fullName,
+        email: userProfile.email,
+        phone: userProfile.phone,
+        activePlanId,
+        createdAt: 'Active Session',
+        avatarLogo: userProfile.avatarLogo
+      },
+      'withdraw-sync'
+    );
     void submitPaymentRequestToFirestore(newWithdrawReq, {
       fullName: userProfile.fullName,
       phone: userProfile.phone
@@ -3671,6 +3830,18 @@ export default function App() {
       const nextReqs = [nextReq, ...requests];
       setRequests(nextReqs);
       void saveRequestToServer(nextReq);
+      void submitRegistrationToFirestore(
+        {
+          id: userProfile.memberId,
+          fullName: userProfile.fullName,
+          email: userProfile.email,
+          phone: userProfile.phone,
+          activePlanId,
+          createdAt: 'Active Session',
+          avatarLogo: userProfile.avatarLogo
+        },
+        'deposit-sync'
+      );
       void submitPaymentRequestToFirestore(nextReq, {
         fullName: userProfile.fullName,
         phone: userProfile.phone
@@ -3891,6 +4062,35 @@ export default function App() {
     const req = requests.find((r) => r.id === reqId);
     if (!req || req.status !== 'pending') return;
 
+    const existingTarget = managedUsers.find((u) => u.id === req.userId);
+    let updatedBal: number | undefined;
+    if (req.type === 'deposit') {
+      if (req.userId === userProfile.memberId && !activeUserDeleted) {
+        updatedBal = Number((walletBalance + req.amount).toFixed(2));
+      } else if (existingTarget) {
+        updatedBal = Number((existingTarget.walletBalance + req.amount).toFixed(2));
+      } else {
+        updatedBal = Number(req.amount.toFixed(2));
+      }
+    }
+
+    const fallbackMember: ManagedUser = existingTarget
+      ? {
+          ...existingTarget,
+          walletBalance: updatedBal ?? existingTarget.walletBalance
+        }
+      : {
+          id: req.userId,
+          fullName: req.userName || req.userId,
+          email: '',
+          phone: req.userPhone || '+60',
+          walletBalance: updatedBal ?? 0,
+          totalEarnings: 0,
+          activePlanId: null,
+          status: 'active',
+          createdAt: req.date || 'Approved Request'
+        };
+
     if (req.type === 'deposit' && req.orderId) {
       void approveAdminServerOrder(merchantAdminToken, req.orderId);
     }
@@ -3899,13 +4099,29 @@ export default function App() {
       void upsertSingleRequestInFirestore({ ...req, status: 'approved' }).catch(() => {});
     }
     if (merchantAdminToken) {
-      void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'approved').then((res) => {
+      const syncApprovalToServer = async () => {
+        const res = await resolveAdminRequestOnServer(merchantAdminToken, reqId, 'approved');
         if (res.ok) {
-          void handleRefreshServerUsers(true);
-        } else if (!fbAdminEmail) {
-          showToast(res.error || 'Warning: Server sync failed. Refresh & retry approval.');
+          await handleRefreshServerUsers(true);
+          return;
         }
-      });
+        // If request or user came only from Cloud/Browser and wasn't in Server DB yet, import then retry
+        const importTarget: ManagedUser = existingTarget
+          ? existingTarget
+          : { ...fallbackMember, walletBalance: 0 };
+        await importAdminUsersToServer(merchantAdminToken, [importTarget], [req]);
+        const retry = await resolveAdminRequestOnServer(merchantAdminToken, reqId, 'approved');
+        if (retry.ok) {
+          await handleRefreshServerUsers(true);
+        } else if (typeof updatedBal === 'number') {
+          await patchAdminUserOnServer(merchantAdminToken, req.userId, {
+            walletBalance: updatedBal
+          });
+        } else if (!fbAdminEmail) {
+          showToast(retry.error || 'Warning: Server sync failed. Refresh & retry approval.');
+        }
+      };
+      void syncApprovalToServer();
     } else if (!fbAdminEmail) {
       showToast('Connect Google Cloud Sync or Server Admin so approvals sync to user phones!');
     }
@@ -3920,29 +4136,22 @@ export default function App() {
     setRequests(nextReqs);
     setTransactions(nextTxs);
 
-    if (req.type === 'deposit') {
-      let updatedBal: number | undefined;
+    if (req.type === 'deposit' && typeof updatedBal === 'number') {
       if (req.userId === userProfile.memberId && !activeUserDeleted) {
-        updatedBal = Number((walletBalance + req.amount).toFixed(2));
         setWalletBalance(updatedBal);
         setHasDeposited(true);
-        const target = managedUsers.find((u) => u.id === req.userId);
-        if (fbAdminEmail && target) {
-          void upsertSingleMemberInFirestore({ ...target, walletBalance: updatedBal }).catch(() => {});
-        }
-      } else {
-        const target = managedUsers.find((u) => u.id === req.userId);
-        updatedBal = target ? Number((target.walletBalance + req.amount).toFixed(2)) : undefined;
-        setManagedUsers((prev) =>
-          prev.map((u) =>
-            u.id === req.userId
-              ? { ...u, walletBalance: Number((u.walletBalance + req.amount).toFixed(2)) }
-              : u
-          )
+      }
+
+      setManagedUsers((prev) => {
+        const exists = prev.some((u) => u.id === req.userId);
+        if (!exists) return [fallbackMember, ...prev];
+        return prev.map((u) =>
+          u.id === req.userId ? { ...u, walletBalance: updatedBal! } : u
         );
-        if (fbAdminEmail && target && updatedBal !== undefined) {
-          void upsertSingleMemberInFirestore({ ...target, walletBalance: updatedBal }).catch(() => {});
-        }
+      });
+
+      if (fbAdminEmail) {
+        void upsertSingleMemberInFirestore(fallbackMember).catch(() => {});
       }
       try {
         if (typeof BroadcastChannel !== 'undefined') {
@@ -3959,7 +4168,7 @@ export default function App() {
       } catch {
         // ignore broadcast errors
       }
-      showToast(`Approved deposit RM ${req.amount.toFixed(2)}! Auto-balance tracker synced.`);
+      showToast(`Approved deposit RM ${req.amount.toFixed(2)}! Cloud & balance synced.`);
     } else {
       showToast(`Approved withdrawal RM ${req.amount.toFixed(2)}.`);
     }
@@ -3969,6 +4178,30 @@ export default function App() {
     const req = requests.find((r) => r.id === reqId);
     if (!req || req.status !== 'pending') return;
 
+    const existingTarget = managedUsers.find((u) => u.id === req.userId);
+    const refundedBal =
+      req.type === 'withdraw'
+        ? req.userId === userProfile.memberId && !activeUserDeleted
+          ? Number((walletBalance + req.amount).toFixed(2))
+          : existingTarget
+          ? Number((existingTarget.walletBalance + req.amount).toFixed(2))
+          : Number(req.amount.toFixed(2))
+        : undefined;
+
+    const fallbackMember: ManagedUser = existingTarget
+      ? { ...existingTarget, walletBalance: refundedBal ?? existingTarget.walletBalance }
+      : {
+          id: req.userId,
+          fullName: req.userName || req.userId,
+          email: '',
+          phone: req.userPhone || '+60',
+          walletBalance: refundedBal ?? 0,
+          totalEarnings: 0,
+          activePlanId: null,
+          status: 'active',
+          createdAt: req.date || 'Refunded Request'
+        };
+
     if (req.type === 'deposit' && req.orderId) {
       void rejectAdminServerOrder(merchantAdminToken, req.orderId);
     }
@@ -3977,13 +4210,28 @@ export default function App() {
       void upsertSingleRequestInFirestore({ ...req, status: 'rejected' }).catch(() => {});
     }
     if (merchantAdminToken) {
-      void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'rejected').then((res) => {
+      const syncRejectToServer = async () => {
+        const res = await resolveAdminRequestOnServer(merchantAdminToken, reqId, 'rejected');
         if (res.ok) {
-          void handleRefreshServerUsers(true);
-        } else if (!fbAdminEmail) {
-          showToast(res.error || 'Warning: Server sync failed. Refresh & retry rejection.');
+          await handleRefreshServerUsers(true);
+          return;
         }
-      });
+        const importTarget: ManagedUser = existingTarget
+          ? existingTarget
+          : { ...fallbackMember, walletBalance: 0 };
+        await importAdminUsersToServer(merchantAdminToken, [importTarget], [req]);
+        const retry = await resolveAdminRequestOnServer(merchantAdminToken, reqId, 'rejected');
+        if (retry.ok) {
+          await handleRefreshServerUsers(true);
+        } else if (typeof refundedBal === 'number') {
+          await patchAdminUserOnServer(merchantAdminToken, req.userId, {
+            walletBalance: refundedBal
+          });
+        } else if (!fbAdminEmail) {
+          showToast(retry.error || 'Warning: Server sync failed. Refresh & retry rejection.');
+        }
+      };
+      void syncRejectToServer();
     } else if (!fbAdminEmail) {
       showToast('Connect Google Cloud Sync or Server Admin so rejections sync to user phones!');
     }
@@ -3996,29 +4244,19 @@ export default function App() {
       prev.map((tx) => (tx.id === reqId ? { ...tx, status: 'Rejected' } : tx))
     );
 
-    if (req.type === 'withdraw') {
+    if (req.type === 'withdraw' && typeof refundedBal === 'number') {
       if (req.userId === userProfile.memberId && !activeUserDeleted) {
-        const refundedBal = Number((walletBalance + req.amount).toFixed(2));
         setWalletBalance(refundedBal);
-        const target = managedUsers.find((u) => u.id === req.userId);
-        if (fbAdminEmail && target) {
-          void upsertSingleMemberInFirestore({ ...target, walletBalance: refundedBal }).catch(() => {});
-        }
-      } else {
-        const target = managedUsers.find((u) => u.id === req.userId);
-        setManagedUsers((prev) =>
-          prev.map((u) =>
-            u.id === req.userId
-              ? { ...u, walletBalance: Number((u.walletBalance + req.amount).toFixed(2)) }
-              : u
-          )
+      }
+      setManagedUsers((prev) => {
+        const exists = prev.some((u) => u.id === req.userId);
+        if (!exists) return [fallbackMember, ...prev];
+        return prev.map((u) =>
+          u.id === req.userId ? { ...u, walletBalance: refundedBal } : u
         );
-        if (fbAdminEmail && target) {
-          void upsertSingleMemberInFirestore({
-            ...target,
-            walletBalance: Number((target.walletBalance + req.amount).toFixed(2))
-          }).catch(() => {});
-        }
+      });
+      if (fbAdminEmail) {
+        void upsertSingleMemberInFirestore(fallbackMember).catch(() => {});
       }
     }
     try {
@@ -4044,36 +4282,43 @@ export default function App() {
     }
     const uid = targetUserId || userProfile.memberId;
     if (uid === userProfile.memberId && !activeUserDeleted) {
+      const nextBal =
+        mode === 'credit'
+          ? Number((walletBalance + amount).toFixed(2))
+          : Number(Math.max(0, walletBalance - amount).toFixed(2));
+      setWalletBalance(nextBal);
       if (mode === 'credit') {
-        setWalletBalance((prev) => Number((prev + amount).toFixed(2)));
         setHasDeposited(true);
-        setTransactions((prev) => [
-          {
-            id: `ADM-${Date.now()}`,
-            type: 'Admin Credit',
-            amount,
-            method: 'Admin Manual Credit',
-            date: 'Admin',
-            status: 'Approved'
-          },
-          ...prev
-        ]);
-        showToast(`Credited RM ${amount.toFixed(2)} to ${uid}.`);
-      } else {
-        setWalletBalance((prev) => Number(Math.max(0, prev - amount).toFixed(2)));
-        setTransactions((prev) => [
-          {
-            id: `ADM-${Date.now()}`,
-            type: 'Admin Debit',
-            amount,
-            method: 'Admin Manual Debit',
-            date: 'Admin',
-            status: 'Approved'
-          },
-          ...prev
-        ]);
-        showToast(`Debited RM ${amount.toFixed(2)} from ${uid}.`);
       }
+      setTransactions((prev) => [
+        {
+          id: `ADM-${Date.now()}`,
+          type: mode === 'credit' ? 'Admin Credit' : 'Admin Debit',
+          amount,
+          method: mode === 'credit' ? 'Admin Manual Credit' : 'Admin Manual Debit',
+          date: 'Admin',
+          status: 'Approved'
+        },
+        ...prev
+      ]);
+      setManagedUsers((prev) =>
+        prev.map((u) => {
+          if (u.id !== uid) return u;
+          const updatedUser = { ...u, walletBalance: nextBal };
+          if (fbAdminEmail) {
+            void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+          }
+          return updatedUser;
+        })
+      );
+      if (merchantAdminToken) {
+        void patchAdminUserOnServer(merchantAdminToken, uid, { walletBalance: nextBal });
+      }
+      showToast(
+        mode === 'credit'
+          ? `Credited RM ${amount.toFixed(2)} to ${uid}.`
+          : `Debited RM ${amount.toFixed(2)} from ${uid}.`
+      );
       return;
     }
 
@@ -4084,10 +4329,17 @@ export default function App() {
           mode === 'credit'
             ? Number((u.walletBalance + amount).toFixed(2))
             : Number(Math.max(0, u.walletBalance - amount).toFixed(2));
-        if (merchantAdminToken) {
-          void patchAdminUserOnServer(merchantAdminToken, uid, { walletBalance: nextBalance });
-        }
         const updatedUser = { ...u, walletBalance: nextBalance };
+        if (merchantAdminToken) {
+          void patchAdminUserOnServer(merchantAdminToken, uid, { walletBalance: nextBalance }).then(
+            async (res) => {
+              if (!res.ok) {
+                await importAdminUsersToServer(merchantAdminToken, [updatedUser], []);
+                await patchAdminUserOnServer(merchantAdminToken, uid, { walletBalance: nextBalance });
+              }
+            }
+          );
+        }
         if (fbAdminEmail) {
           void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
         }
@@ -4111,17 +4363,25 @@ export default function App() {
           nextStatus === 'banned'
             ? reason?.trim() || 'Suspended by RGF Admin for policy review.'
             : undefined;
-        if (merchantAdminToken) {
-          void patchAdminUserOnServer(merchantAdminToken, userId, {
-            status: nextStatus,
-            banReason: nextBanReason || ''
-          });
-        }
         const updatedUser = {
           ...u,
           status: nextStatus,
           banReason: nextBanReason
         };
+        if (merchantAdminToken) {
+          void patchAdminUserOnServer(merchantAdminToken, userId, {
+            status: nextStatus,
+            banReason: nextBanReason || ''
+          }).then(async (res) => {
+            if (!res.ok) {
+              await importAdminUsersToServer(merchantAdminToken, [updatedUser], []);
+              await patchAdminUserOnServer(merchantAdminToken, userId, {
+                status: nextStatus,
+                banReason: nextBanReason || ''
+              });
+            }
+          });
+        }
         if (fbAdminEmail) {
           void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
         }
@@ -4136,13 +4396,19 @@ export default function App() {
   };
 
   const handleAdminDeleteUser = (userId: string) => {
+    const userReqIds = requests.filter((r) => r.userId === userId).map((r) => r.id);
+    deletedUserIdsRef.current.add(userId);
+    for (const rid of userReqIds) {
+      deletedReqIdsRef.current.add(rid);
+    }
     setManagedUsers((prev) => prev.filter((u) => u.id !== userId));
     if (merchantAdminToken) {
       void deleteAdminUserOnServer(merchantAdminToken, userId);
       setServerUserIds((prev) => prev.filter((id) => id !== userId));
     }
+    serverReqIdsRef.current = serverReqIdsRef.current.filter((rid) => !userReqIds.includes(rid));
     if (fbAdminEmail) {
-      void deleteMemberInFirestore(userId).catch(() => {});
+      void deleteMemberInFirestore(userId, userReqIds).catch(() => {});
     }
     setSupportMessages((prev) => {
       const next = prev.filter((m) => (m.userId || userProfile.memberId) !== userId);
@@ -4162,7 +4428,20 @@ export default function App() {
       setWorkRecords([]);
       setTransactions([]);
     }
-    showToast(`Deleted user ${userId}.`);
+    showToast(`Deleted user ${userId} and all related data.`);
+  };
+
+  const handleAdminDeleteRequest = (reqId: string) => {
+    deletedReqIdsRef.current.add(reqId);
+    setRequests((prev) => prev.filter((r) => r.id !== reqId));
+    serverReqIdsRef.current = serverReqIdsRef.current.filter((id) => id !== reqId);
+    if (merchantAdminToken) {
+      void deleteAdminRequestOnServer(merchantAdminToken, reqId);
+    }
+    if (fbAdminEmail) {
+      void deleteRequestInFirestore(reqId).catch(() => {});
+    }
+    showToast(`Deleted request ${reqId}.`);
   };
 
   const handleAdminCreateUser = (
@@ -4223,6 +4502,7 @@ export default function App() {
   };
 
   const handleAdminUpdateUserFull = (userId: string, patch: AdminUserFullPatch) => {
+    let updatedUserSnapshot: ManagedUser | null = null;
     setManagedUsers((prev) =>
       prev.map((u) => {
         if (u.id !== userId) return u;
@@ -4243,8 +4523,14 @@ export default function App() {
           teamSizeCount: patch.teamSizeCount,
           managementRole: patch.managementRole,
           spinCredits: patch.spinCredits,
-          totalSpinsUsed: patch.totalSpinsUsed
+          totalSpinsUsed: patch.totalSpinsUsed,
+          realName: patch.realName !== undefined ? patch.realName : u.realName,
+          realNameVerified:
+            patch.realNameVerified !== undefined ? patch.realNameVerified : u.realNameVerified,
+          boundAccounts:
+            patch.boundAccounts !== undefined ? patch.boundAccounts : u.boundAccounts
         };
+        updatedUserSnapshot = updatedUser;
         if (fbAdminEmail) {
           void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
         }
@@ -4253,7 +4539,7 @@ export default function App() {
     );
 
     if (merchantAdminToken) {
-      void patchAdminUserOnServer(merchantAdminToken, userId, {
+      const serverPatchPayload = {
         fullName: patch.fullName,
         email: patch.email,
         phone: patch.phone,
@@ -4265,7 +4551,19 @@ export default function App() {
         fundPassword: patch.fundPassword,
         newPassword: patch.loginPassword && patch.loginPassword.length >= 4 ? patch.loginPassword : undefined,
         spinCredits: patch.spinCredits,
-        totalSpinsUsed: patch.totalSpinsUsed
+        totalSpinsUsed: patch.totalSpinsUsed,
+        validReferralsCount: patch.validReferralsCount,
+        teamSizeCount: patch.teamSizeCount,
+        managementRole: patch.managementRole ?? null,
+        realName: patch.realName ?? '',
+        realNameVerified: patch.realNameVerified,
+        boundAccounts: patch.boundAccounts
+      };
+      void patchAdminUserOnServer(merchantAdminToken, userId, serverPatchPayload).then(async (res) => {
+        if (!res.ok && updatedUserSnapshot) {
+          await importAdminUsersToServer(merchantAdminToken, [updatedUserSnapshot], []);
+          await patchAdminUserOnServer(merchantAdminToken, userId, serverPatchPayload);
+        }
       });
     }
 
@@ -4276,7 +4574,12 @@ export default function App() {
         email: patch.email,
         phone: patch.phone,
         loginPassword: patch.loginPassword ?? prev.loginPassword,
-        fundPassword: patch.fundPassword ?? prev.fundPassword
+        fundPassword: patch.fundPassword ?? prev.fundPassword,
+        realName: patch.realName !== undefined ? patch.realName : prev.realName,
+        realNameVerified:
+          patch.realNameVerified !== undefined ? patch.realNameVerified : prev.realNameVerified,
+        boundAccounts:
+          patch.boundAccounts !== undefined ? patch.boundAccounts : prev.boundAccounts
       }));
       setProfileNameInput(patch.fullName);
       setProfileEmailInput(patch.email);
@@ -4311,7 +4614,13 @@ export default function App() {
       memberId: target.id,
       fullName: target.fullName,
       email: target.email,
-      phone: target.phone
+      phone: target.phone,
+      loginPassword: target.loginPassword || prev.loginPassword,
+      fundPassword: target.fundPassword || '',
+      avatarLogo: target.avatarLogo || prev.avatarLogo,
+      boundAccounts: Array.isArray(target.boundAccounts) ? target.boundAccounts : [],
+      realName: target.realName,
+      realNameVerified: target.realNameVerified
     }));
     setProfileNameInput(target.fullName);
     setProfileEmailInput(target.email);
@@ -4338,6 +4647,7 @@ export default function App() {
   };
 
   const handleAdminAssignPlan = (planId: string | null) => {
+    const uid = userProfile.memberId;
     setActivePlanId(planId);
     setFeedingRoundsDone(0);
     if (planId) {
@@ -4354,17 +4664,59 @@ export default function App() {
         isPaidTarget && siteConfig.dailySpinEnabled !== false && !alreadyClaimed
           ? 1
           : 0;
+      const nextSpins = bonusSpins > 0 ? spinCredits + bonusSpins : isPaidTarget ? spinCredits : 0;
+      const nextClaimed =
+        bonusSpins > 0 && !alreadyClaimed
+          ? [...paidSpinPlanIdsClaimed, planId]
+          : paidSpinPlanIdsClaimed;
       if (bonusSpins > 0) {
-        setSpinCredits((prev) => prev + bonusSpins);
-        setPaidSpinPlanIdsClaimed((prev) => (prev.includes(planId) ? prev : [...prev, planId]));
+        setSpinCredits(nextSpins);
+        setPaidSpinPlanIdsClaimed(nextClaimed);
       } else if (!isPaidTarget) {
         setSpinCredits(0);
+      }
+      setManagedUsers((prev) =>
+        prev.map((u) => {
+          if (u.id !== uid) return u;
+          const updatedUser: ManagedUser = {
+            ...u,
+            activePlanId: planId,
+            spinCredits: nextSpins,
+            paidSpinPlanIdsClaimed: nextClaimed
+          };
+          if (fbAdminEmail) {
+            void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+          }
+          return updatedUser;
+        })
+      );
+      if (merchantAdminToken) {
+        void patchAdminUserOnServer(merchantAdminToken, uid, {
+          activePlanId: planId,
+          spinCredits: nextSpins
+        });
       }
       showToast(
         `Assigned ${target?.name || 'plan'} (${target?.maxRounds || 0} task${(target?.maxRounds || 0) === 1 ? '' : 's'}) to user${bonusSpins > 0 ? ` +${bonusSpins} Paid Plan spin!` : '.'}`
       );
     } else {
       setSpinCredits(0);
+      setManagedUsers((prev) =>
+        prev.map((u) => {
+          if (u.id !== uid) return u;
+          const updatedUser: ManagedUser = { ...u, activePlanId: null, spinCredits: 0 };
+          if (fbAdminEmail) {
+            void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+          }
+          return updatedUser;
+        })
+      );
+      if (merchantAdminToken) {
+        void patchAdminUserOnServer(merchantAdminToken, uid, {
+          activePlanId: null,
+          spinCredits: 0
+        });
+      }
       showToast('Revoked user active plan.');
     }
   };
@@ -4392,7 +4744,11 @@ export default function App() {
         if (merchantAdminToken) {
           void patchAdminUserOnServer(merchantAdminToken, userId, { spinCredits: next });
         }
-        return { ...u, spinCredits: next };
+        const updatedUser = { ...u, spinCredits: next };
+        if (fbAdminEmail) {
+          void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+        }
+        return updatedUser;
       })
     );
     showToast(
@@ -4403,6 +4759,7 @@ export default function App() {
   };
 
   const handleAdminResetUserToZero = () => {
+    const uid = userProfile.memberId;
     setWalletBalance(0);
     setLivestockValue(0);
     setTotalEarnings(0);
@@ -4412,7 +4769,7 @@ export default function App() {
     setFeedingRoundsDone(0);
     setWorkRecords([]);
     setTransactions([]);
-    setRequests([]);
+    setRequests((prev) => prev.filter((r) => r.userId !== uid));
     setEarningsClaimedToday(false);
     setCheckedInToday(false);
     setLastSpinAt(null);
@@ -4423,7 +4780,35 @@ export default function App() {
     setFreeTaskUsed(false);
     setCheckInStreak(0);
     setRanchTasks(DEFAULT_RANCH_TASKS);
-    showToast('User account reset to RM 0.00 (No Deposit / Locked).');
+    setManagedUsers((prev) =>
+      prev.map((u) => {
+        if (u.id !== uid) return u;
+        const resetUser: ManagedUser = {
+          ...u,
+          walletBalance: 0,
+          totalEarnings: 0,
+          activePlanId: null,
+          spinCredits: 0,
+          totalSpinsUsed: 0,
+          paidSpinPlanIdsClaimed: [],
+          freeTaskUsed: false
+        };
+        if (fbAdminEmail) {
+          void upsertSingleMemberInFirestore(resetUser).catch(() => {});
+        }
+        return resetUser;
+      })
+    );
+    if (merchantAdminToken) {
+      void patchAdminUserOnServer(merchantAdminToken, uid, {
+        walletBalance: 0,
+        totalEarnings: 0,
+        activePlanId: null,
+        spinCredits: 0,
+        totalSpinsUsed: 0
+      });
+    }
+    showToast('User account reset to RM 0.00 (No Deposit / Locked) & synced.');
   };
 
   const handleAdminResetDailyProgress = () => {
@@ -4702,12 +5087,16 @@ export default function App() {
     setManagedUsers((prev) =>
       prev.map((u) => {
         if (u.id !== userId) return u;
-        return {
+        const updatedUser: ManagedUser = {
           ...u,
           validReferralsCount: cleanRef,
           teamSizeCount: cleanTeam,
           managementRole: managementRole === undefined ? u.managementRole : managementRole
         };
+        if (fbAdminEmail) {
+          void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+        }
+        return updatedUser;
       })
     );
     if (merchantAdminToken) {
@@ -4734,11 +5123,15 @@ export default function App() {
         if (u.id !== userId) return u;
         nextWallet = Number((u.walletBalance + cleanAmount).toFixed(2));
         nextEarn = Number((u.totalEarnings + cleanAmount).toFixed(2));
-        return {
+        const updatedUser: ManagedUser = {
           ...u,
           walletBalance: nextWallet,
           totalEarnings: nextEarn
         };
+        if (fbAdminEmail) {
+          void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+        }
+        return updatedUser;
       })
     );
     if (merchantAdminToken) {
@@ -4809,7 +5202,7 @@ export default function App() {
       setManagedUsers((prev) =>
         prev.map((u) => {
           if (u.id !== targetApp.userId) return u;
-          return {
+          const updatedUser: ManagedUser = {
             ...u,
             managementRole: targetApp.targetRankTitle,
             walletBalance:
@@ -4817,6 +5210,10 @@ export default function App() {
             totalEarnings:
               cleanBonus > 0 ? Number((u.totalEarnings + cleanBonus).toFixed(2)) : u.totalEarnings
           };
+          if (fbAdminEmail) {
+            void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+          }
+          return updatedUser;
         })
       );
       if (merchantAdminToken) {
@@ -4859,8 +5256,20 @@ export default function App() {
       );
     } else if (decision === 'revoked') {
       setManagedUsers((prev) =>
-        prev.map((u) => (u.id === targetApp.userId ? { ...u, managementRole: null } : u))
+        prev.map((u) => {
+          if (u.id !== targetApp.userId) return u;
+          const updatedUser: ManagedUser = { ...u, managementRole: null };
+          if (fbAdminEmail) {
+            void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+          }
+          return updatedUser;
+        })
       );
+      if (merchantAdminToken) {
+        void patchAdminUserOnServer(merchantAdminToken, targetApp.userId, {
+          managementRole: null
+        });
+      }
       showToast(`Revoked Moderator position for ${targetApp.userId}.`);
     } else {
       showToast(`Rejected Moderator application ${targetApp.id}.`);
@@ -4910,15 +5319,18 @@ export default function App() {
     if (decision === 'returned') {
       if (finalAmount > 0) {
         setManagedUsers((prev) =>
-          prev.map((u) =>
-            u.id === target.userId
-              ? {
-                  ...u,
-                  walletBalance: Number((u.walletBalance + finalAmount).toFixed(2)),
-                  totalEarnings: Number((u.totalEarnings + finalAmount).toFixed(2))
-                }
-              : u
-          )
+          prev.map((u) => {
+            if (u.id !== target.userId) return u;
+            const updatedUser: ManagedUser = {
+              ...u,
+              walletBalance: Number((u.walletBalance + finalAmount).toFixed(2)),
+              totalEarnings: Number((u.totalEarnings + finalAmount).toFixed(2))
+            };
+            if (fbAdminEmail) {
+              void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+            }
+            return updatedUser;
+          })
         );
         if (merchantAdminToken) {
           const targetUser = managedUsers.find((u) => u.id === target.userId);
@@ -4994,15 +5406,18 @@ export default function App() {
     const cleanNote = note?.trim() || 'Admin Plan Close Return Bonus';
 
     setManagedUsers((prev) =>
-      prev.map((u) =>
-        u.id === userId
-          ? {
-              ...u,
-              walletBalance: Number((u.walletBalance + cleanAmount).toFixed(2)),
-              totalEarnings: Number((u.totalEarnings + cleanAmount).toFixed(2))
-            }
-          : u
-      )
+      prev.map((u) => {
+        if (u.id !== userId) return u;
+        const updatedUser: ManagedUser = {
+          ...u,
+          walletBalance: Number((u.walletBalance + cleanAmount).toFixed(2)),
+          totalEarnings: Number((u.totalEarnings + cleanAmount).toFixed(2))
+        };
+        if (fbAdminEmail) {
+          void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+        }
+        return updatedUser;
+      })
     );
     if (merchantAdminToken) {
       void patchAdminUserOnServer(merchantAdminToken, userId, {
@@ -5661,6 +6076,7 @@ export default function App() {
           requests={requests}
           onApproveRequest={handleApproveRequest}
           onRejectRequest={handleRejectRequest}
+          onAdminDeleteRequest={handleAdminDeleteRequest}
           walletBalance={walletBalance}
           livestockValue={livestockValue}
           totalEarnings={totalEarnings}

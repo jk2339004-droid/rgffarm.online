@@ -111,34 +111,61 @@ export function safePersistAppState(key: string, payload: Record<string, unknown
     return true;
   } catch {
     try {
-      const compacted: Record<string, unknown> = {
-        ...payload,
-        supportMessages: Array.isArray(payload.supportMessages)
-          ? payload.supportMessages.slice(-120)
-          : payload.supportMessages,
-        workRecords: Array.isArray(payload.workRecords)
-          ? payload.workRecords.slice(0, 150)
-          : payload.workRecords,
-        transactions: Array.isArray(payload.transactions)
-          ? payload.transactions.slice(0, 200)
-          : payload.transactions,
-        requests: Array.isArray(payload.requests)
-          ? payload.requests.slice(0, 120).map((r) => {
+      const trimReqs = (maxReqs: number, keepReceiptsCount: number) =>
+        Array.isArray(payload.requests)
+          ? payload.requests.slice(0, maxReqs).map((r, idx) => {
               if (r && typeof r === 'object') {
                 const reqObj = r as Record<string, unknown>;
                 const receipt = reqObj.receiptImage;
-                if (typeof receipt === 'string' && receipt.length > 250_000) {
+                if (typeof receipt === 'string' && (idx >= keepReceiptsCount || receipt.length > 180_000)) {
                   return { ...reqObj, receiptImage: undefined };
                 }
               }
               return r;
             })
-          : payload.requests
+          : payload.requests;
+
+      const compacted: Record<string, unknown> = {
+        ...payload,
+        supportMessages: Array.isArray(payload.supportMessages)
+          ? payload.supportMessages.slice(-100)
+          : payload.supportMessages,
+        workRecords: Array.isArray(payload.workRecords)
+          ? payload.workRecords.slice(0, 100)
+          : payload.workRecords,
+        transactions: Array.isArray(payload.transactions)
+          ? payload.transactions.slice(0, 150)
+          : payload.transactions,
+        requests: trimReqs(150, 5)
       };
       window.localStorage.setItem(key, JSON.stringify(compacted));
       return true;
     } catch {
-      return false;
+      try {
+        // Emergency pass: strip all inline receipt blobs while keeping ALL users & request records intact
+        const strippedReqs = Array.isArray(payload.requests)
+          ? payload.requests.slice(0, 250).map((r) =>
+              r && typeof r === 'object'
+                ? { ...(r as Record<string, unknown>), receiptImage: undefined }
+                : r
+            )
+          : payload.requests;
+        const minimal: Record<string, unknown> = {
+          ...payload,
+          supportMessages: Array.isArray(payload.supportMessages)
+            ? payload.supportMessages.slice(-50)
+            : [],
+          workRecords: [],
+          transactions: Array.isArray(payload.transactions)
+            ? payload.transactions.slice(0, 80)
+            : [],
+          requests: strippedReqs
+        };
+        window.localStorage.setItem(key, JSON.stringify(minimal));
+        return true;
+      } catch {
+        return false;
+      }
     }
   }
 }

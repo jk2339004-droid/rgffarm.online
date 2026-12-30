@@ -1,22 +1,33 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDownCircle,
+  ArrowUpCircle,
   Ban,
   Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
+  Landmark,
   Layers,
   LogIn,
   MessageCircle,
+  Plus,
+  ShieldCheck,
   Sparkles,
   Trash2,
   User,
   Users,
   Wallet,
-  X
+  X,
+  XCircle,
+  ZoomIn
 } from 'lucide-react';
 import {
+  BoundPaymentAccount,
+  DepositWithdrawRequest,
+  GatewayProvider,
   InvestmentTier,
   LOGOS,
   ManagedUser,
@@ -40,30 +51,41 @@ export interface AdminUserFullPatch {
   managementRole?: string | null;
   spinCredits: number;
   totalSpinsUsed: number;
+  realName?: string;
+  realNameVerified?: boolean;
+  boundAccounts?: BoundPaymentAccount[];
 }
 
 interface AdminUserEditModalProps {
   user: ManagedUser | null;
   tiers: InvestmentTier[];
   managementRanks: ManagementRankRule[];
+  requests?: DepositWithdrawRequest[];
   isActiveSession: boolean;
   onClose: () => void;
   onSave: (userId: string, patch: AdminUserFullPatch) => void;
   onLoginAsUser: (userId: string) => void;
   onOpenChat: (userId: string) => void;
   onDeleteUser: (userId: string) => void;
+  onApproveRequest?: (reqId: string) => void;
+  onRejectRequest?: (reqId: string) => void;
+  onCopyText?: (text: string, label: string) => void;
 }
 
 export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
   user,
   tiers,
   managementRanks,
+  requests = [],
   isActiveSession,
   onClose,
   onSave,
   onLoginAsUser,
   onOpenChat,
-  onDeleteUser
+  onDeleteUser,
+  onApproveRequest,
+  onRejectRequest,
+  onCopyText
 }) => {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -83,6 +105,15 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
   const [managementRole, setManagementRole] = useState('');
   const [spinCredits, setSpinCredits] = useState('0');
   const [totalSpinsUsed, setTotalSpinsUsed] = useState('0');
+  const [realName, setRealName] = useState('');
+  const [realNameVerified, setRealNameVerified] = useState(false);
+  const [boundAccounts, setBoundAccounts] = useState<BoundPaymentAccount[]>([]);
+  const [showAddAccount, setShowAddAccount] = useState(false);
+  const [newAccProvider, setNewAccProvider] = useState<GatewayProvider>('bank');
+  const [newAccBank, setNewAccBank] = useState('');
+  const [newAccHolder, setNewAccHolder] = useState('');
+  const [newAccNumber, setNewAccNumber] = useState('');
+  const [zoomReceipt, setZoomReceipt] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
@@ -104,10 +135,21 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
     setManagementRole(user.managementRole || '');
     setSpinCredits(String(user.spinCredits ?? 0));
     setTotalSpinsUsed(String(user.totalSpinsUsed ?? 0));
+    setRealName(user.realName || '');
+    setRealNameVerified(Boolean(user.realNameVerified));
+    setBoundAccounts(Array.isArray(user.boundAccounts) ? user.boundAccounts : []);
+    setShowAddAccount(false);
+    setNewAccProvider('bank');
+    setNewAccBank('');
+    setNewAccHolder(user.realName || user.fullName || '');
+    setNewAccNumber('');
+    setZoomReceipt(null);
     setConfirmDelete(false);
   }, [user]);
 
   if (!user) return null;
+
+  const userRequests = requests.filter((r) => r.userId === user.id);
 
   const parseSafeNum = (val: string) => {
     const n = Number(val);
@@ -117,6 +159,33 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
   const handleAdjustBalance = (delta: number) => {
     const next = Math.max(0, Number((parseSafeNum(walletBalance) + delta).toFixed(2)));
     setWalletBalance(String(next));
+  };
+
+  const handleAddBoundAccount = () => {
+    const cleanNum = newAccNumber.trim();
+    const cleanHolder = newAccHolder.trim() || fullName.trim() || user.fullName;
+    if (!cleanNum || !cleanHolder) return;
+    const labelMap: Record<GatewayProvider, string> = {
+      duitnow: 'DuitNow Account',
+      tng: "Touch 'n Go eWallet",
+      maybank: 'Maybank2u',
+      boost: 'Boost eWallet',
+      bank: newAccBank.trim() || 'Bank Transfer'
+    };
+    const nextItem: BoundPaymentAccount = {
+      id: `ba-${Date.now()}`,
+      gatewayId: `gw-${newAccProvider}`,
+      gatewayName: labelMap[newAccProvider],
+      provider: newAccProvider,
+      bankName: newAccBank.trim() || labelMap[newAccProvider],
+      accountName: cleanHolder,
+      accountNumber: cleanNum,
+      boundAt: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+    };
+    setBoundAccounts((prev) => [nextItem, ...prev]);
+    setNewAccBank('');
+    setNewAccNumber('');
+    setShowAddAccount(false);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -138,7 +207,10 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
       teamSizeCount: Math.max(0, Math.floor(parseSafeNum(teamSize))),
       managementRole: managementRole.trim() || null,
       spinCredits: Math.max(0, Math.floor(parseSafeNum(spinCredits))),
-      totalSpinsUsed: Math.max(0, Math.floor(parseSafeNum(totalSpinsUsed)))
+      totalSpinsUsed: Math.max(0, Math.floor(parseSafeNum(totalSpinsUsed))),
+      realName: realName.trim() || undefined,
+      realNameVerified,
+      boundAccounts
     });
     onClose();
   };
@@ -363,11 +435,16 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
             )}
           </div>
 
-          {/* 3. Profile Info & Ban Reason */}
+          {/* 3. Profile Info, KYC Real Name & Ban Reason */}
           <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5 space-y-2.5">
-            <div className="flex items-center gap-1.5 border-b border-[#edf3ee] pb-2 font-extrabold text-[#132a1c]">
-              <User className="w-4 h-4 text-[#16a34a]" />
-              <span>Profile Info &amp; Account Status</span>
+            <div className="flex items-center justify-between gap-2 border-b border-[#edf3ee] pb-2">
+              <span className="font-extrabold text-[#132a1c] inline-flex items-center gap-1.5">
+                <User className="w-4 h-4 text-[#16a34a]" />
+                <span>Profile Info &amp; KYC Identity</span>
+              </span>
+              <span className="text-[10px] font-bold text-[#5c7264]">
+                Joined: {user.createdAt || 'Active'}
+              </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div>
@@ -399,6 +476,35 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
               </div>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+              <div>
+                <label className="font-bold text-[#3f5949] block mb-1">
+                  KYC Real Name (IC / Bank Holder)
+                </label>
+                <input
+                  type="text"
+                  value={realName}
+                  onChange={(e) => setRealName(e.target.value)}
+                  placeholder="Optional verified real name"
+                  className="w-full px-3 py-2 rounded-xl border border-[#cde0d1] font-semibold"
+                />
+              </div>
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  onClick={() => setRealNameVerified((v) => !v)}
+                  className={`w-full py-2 px-3 rounded-xl border font-extrabold inline-flex items-center justify-center gap-1.5 transition ${
+                    realNameVerified
+                      ? 'bg-[#dcfce7] border-[#86efac] text-[#15803d]'
+                      : 'bg-[#f7f9f5] border-[#cde0d1] text-[#5c7264]'
+                  }`}
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>{realNameVerified ? 'Real Name Verified' : 'Mark Real Name Verified'}</span>
+                </button>
+              </div>
+            </div>
+
             {status === 'banned' && (
               <div>
                 <label className="font-bold text-[#b91c1c] block mb-1">Ban Reason (Shown to User)</label>
@@ -409,6 +515,118 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
                   placeholder="Policy violation / suspicious activity"
                   className="w-full px-3 py-2 rounded-xl border border-[#fca5a5] bg-[#fef2f2] font-semibold text-[#991b1b]"
                 />
+              </div>
+            )}
+          </div>
+
+          {/* 3B. Bound Bank & eWallet Payout Accounts */}
+          <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 border-b border-[#edf3ee] pb-2">
+              <span className="font-extrabold text-[#132a1c] inline-flex items-center gap-1.5">
+                <Landmark className="w-4 h-4 text-[#0284c7]" />
+                <span>Bound Bank &amp; eWallet Accounts ({boundAccounts.length})</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowAddAccount((v) => !v)}
+                className="px-2.5 py-1 rounded-lg bg-[#edf6ef] hover:bg-[#dcfce7] border border-[#b8dfc0] text-[#14532d] text-[10.5px] font-extrabold inline-flex items-center gap-1"
+              >
+                <Plus className="w-3 h-3" />
+                <span>{showAddAccount ? 'Close' : 'Add Account'}</span>
+              </button>
+            </div>
+
+            {showAddAccount && (
+              <div className="bg-[#f7faf5] border border-[#cde0d1] rounded-xl p-2.5 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <select
+                    value={newAccProvider}
+                    onChange={(e) => setNewAccProvider(e.target.value as GatewayProvider)}
+                    className="px-2.5 py-1.5 rounded-lg border border-[#cde0d1] bg-white font-bold text-[11px]"
+                  >
+                    <option value="bank">Bank Account (Maybank / CIMB / Public Bank)</option>
+                    <option value="tng">Touch &apos;n Go eWallet</option>
+                    <option value="duitnow">DuitNow ID</option>
+                    <option value="maybank">Maybank MAE</option>
+                    <option value="boost">Boost eWallet</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={newAccBank}
+                    onChange={(e) => setNewAccBank(e.target.value)}
+                    placeholder="Bank / Wallet Name (e.g. Maybank)"
+                    className="px-2.5 py-1.5 rounded-lg border border-[#cde0d1] bg-white text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={newAccHolder}
+                    onChange={(e) => setNewAccHolder(e.target.value)}
+                    placeholder="Account Holder Name"
+                    className="px-2.5 py-1.5 rounded-lg border border-[#cde0d1] bg-white text-[11px] font-semibold"
+                  />
+                  <input
+                    type="text"
+                    value={newAccNumber}
+                    onChange={(e) => setNewAccNumber(e.target.value)}
+                    placeholder="Account Number / eWallet Phone"
+                    className="px-2.5 py-1.5 rounded-lg border border-[#cde0d1] bg-white font-mono text-[11px] font-bold"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAddBoundAccount}
+                  className="px-3 py-1.5 rounded-lg bg-[#14532d] text-white text-[11px] font-extrabold"
+                >
+                  Save Account to User (Remember to Save All Changes below)
+                </button>
+              </div>
+            )}
+
+            {boundAccounts.length === 0 ? (
+              <p className="text-[11px] text-[#5c7264] bg-[#f8faf8] rounded-xl px-3 py-2 border border-dashed border-[#dce6de]">
+                No bank or eWallet withdrawal account bound by this user yet.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {boundAccounts.map((acc) => (
+                  <div
+                    key={acc.id}
+                    className="flex flex-wrap items-center justify-between gap-2 bg-[#f7faf5] border border-[#dce6de] rounded-xl px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-[#132a1c] text-[11.5px] truncate">
+                        {acc.bankName || acc.gatewayName} · {acc.accountName}
+                      </p>
+                      <p className="font-mono text-[11px] font-bold text-[#14532d]">
+                        {acc.accountNumber}{' '}
+                        <span className="font-sans font-normal text-[10px] text-[#5c7264]">
+                          ({acc.gatewayName} · {acc.boundAt})
+                        </span>
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(acc.accountNumber).catch(() => {});
+                          onCopyText?.(acc.accountNumber, 'Account number copied!');
+                        }}
+                        className="px-2 py-1 rounded-lg bg-white border border-[#cde0d1] text-[#14532d] text-[10px] font-extrabold inline-flex items-center gap-1"
+                      >
+                        <Copy className="w-3 h-3" /> Copy
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setBoundAccounts((prev) => prev.filter((item) => item.id !== acc.id))
+                        }
+                        className="px-2 py-1 rounded-lg bg-[#fef2f2] border border-[#fecaca] text-[#b91c1c] text-[10px] font-extrabold"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -564,6 +782,118 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
               </div>
             </div>
           </div>
+
+          {/* 6. Member Deposit & Withdrawal History */}
+          <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between border-b border-[#edf3ee] pb-2">
+              <span className="font-extrabold text-[#132a1c] inline-flex items-center gap-1.5">
+                <ArrowDownCircle className="w-4 h-4 text-[#16a34a]" />
+                <span>Deposit &amp; Withdrawal History ({userRequests.length})</span>
+              </span>
+              <span className="text-[10.5px] font-bold text-[#5c7264] tabular-nums">
+                {userRequests.filter((r) => r.status === 'pending').length} Pending
+              </span>
+            </div>
+
+            {userRequests.length === 0 ? (
+              <p className="text-[11px] text-[#5c7264] bg-[#f8faf8] rounded-xl px-3 py-2 border border-dashed border-[#dce6de]">
+                No deposit or withdrawal requests from {user.id} yet.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-[240px] overflow-y-auto pr-0.5">
+                {userRequests.map((req) => {
+                  const isDeposit = req.type === 'deposit';
+                  const isPending = req.status === 'pending';
+                  return (
+                    <div
+                      key={req.id}
+                      className={`rounded-xl p-2.5 border flex flex-wrap items-center justify-between gap-2 ${
+                        isPending
+                          ? isDeposit
+                            ? 'bg-[#f0fdf4] border-[#86efac]'
+                            : 'bg-[#fffbeb] border-[#fcd34d]'
+                          : 'bg-[#f8faf8] border-[#dce6de]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        {req.receiptImage ? (
+                          <button
+                            type="button"
+                            onClick={() => setZoomReceipt(req.receiptImage || null)}
+                            className="w-10 h-10 rounded-lg overflow-hidden border border-[#16a34a] shrink-0 relative group"
+                            title="Zoom receipt"
+                          >
+                            <img
+                              src={req.receiptImage}
+                              alt="Receipt"
+                              className="w-full h-full object-cover"
+                            />
+                            <span className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white">
+                              <ZoomIn className="w-3.5 h-3.5" />
+                            </span>
+                          </button>
+                        ) : isDeposit ? (
+                          <ArrowDownCircle className="w-5 h-5 text-[#16a34a] shrink-0" />
+                        ) : (
+                          <ArrowUpCircle className="w-5 h-5 text-[#d97706] shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9.5px] font-black uppercase ${
+                                isDeposit
+                                  ? 'bg-[#16a34a] text-white'
+                                  : 'bg-[#d97706] text-white'
+                              }`}
+                            >
+                              {req.type}
+                            </span>
+                            <strong className="text-xs font-extrabold text-[#132a1c] tabular-nums">
+                              RM {Number(req.amount).toFixed(2)}
+                            </strong>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold uppercase ${
+                                req.status === 'approved'
+                                  ? 'bg-[#dcfce7] text-[#15803d]'
+                                  : req.status === 'rejected'
+                                  ? 'bg-[#fee2e2] text-[#b91c1c]'
+                                  : 'bg-[#fef3c7] text-[#92400e]'
+                              }`}
+                            >
+                              {req.status}
+                            </span>
+                          </div>
+                          <p className="text-[10.5px] text-[#4b6355] truncate">
+                            {req.method} · {req.date || 'Recent'}
+                            {req.reference ? ` · Ref: ${req.reference}` : ''}
+                          </p>
+                        </div>
+                      </div>
+
+                      {isPending && onApproveRequest && onRejectRequest && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onApproveRequest(req.id)}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#16a34a] hover:bg-[#15803d] text-white text-[10.5px] font-extrabold inline-flex items-center gap-1"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRejectRequest(req.id)}
+                            className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#fef2f2] border border-[#fca5a5] text-[#b91c1c] text-[10.5px] font-extrabold inline-flex items-center gap-1"
+                          >
+                            <XCircle className="w-3.5 h-3.5" /> Reject
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Sticky Footer Bar */}
@@ -617,6 +947,34 @@ export const AdminUserEditModal: React.FC<AdminUserEditModalProps> = ({
           </div>
         </div>
       </form>
+
+      {zoomReceipt && (
+        <div
+          className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setZoomReceipt(null)}
+        >
+          <div
+            className="relative max-w-lg w-full bg-white rounded-2xl overflow-hidden shadow-2xl border border-[#cde0d1]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#e4ece6]">
+              <p className="text-xs font-extrabold text-[#132a1c]">Payment Receipt Proof</p>
+              <button
+                type="button"
+                onClick={() => setZoomReceipt(null)}
+                className="w-8 h-8 rounded-full hover:bg-[#edf4ee] flex items-center justify-center text-[#4b6355]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={zoomReceipt}
+              alt="Payment receipt full view"
+              className="w-full max-h-[75vh] object-contain bg-[#f8faf8]"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -247,67 +247,84 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
 
       {/* Inline Setup / Unlock Form when Admin session isn't active */}
       {!isAuthed ? (
-        <form onSubmit={handleAuthSubmit} className="bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-3 space-y-2.5">
-          {isBackendMissing && (
-            <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3 py-2 text-[11px] text-[#92400e] space-y-1">
-              <p className="font-extrabold">
-                Live backend server reachable noy (jodi static preview link e thaken).
-              </p>
-              <p>
-                Tap <strong>Retry</strong> or open the live full-stack app link. Meanwhile, your{' '}
-                <strong>Firebase Cloud Firestore Backup / Restore</strong> &amp;{' '}
-                <strong>Export / Import JSON</strong> above still work 100% directly!
-              </p>
-            </div>
-          )}
-
-          <div className="flex items-start gap-2 text-xs text-[#3f5949]">
-            <Lock className="w-4 h-4 text-[#15803d] shrink-0 mt-0.5" />
-            <div>
-              <p className="font-extrabold text-[#132a1c]">
-                {isClaimMode
-                  ? 'First-Time Setup: Set Any Server Admin Password'
-                  : 'Unlock Server Database & Payment Orders'}
-              </p>
-              <p className="text-[11px] text-[#5c7264] mt-0.5">
-                {isClaimMode
-                  ? 'No preset passcode needed yet — enter any 4+ character passcode you choose (e.g. your /admin passcode) and tap Set & Unlock. You can change it anytime later.'
-                  : 'Enter the Server Admin passcode you set (or re-login once at /admin) to sync all users and approve/reject live orders.'}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-col sm:flex-row gap-2">
-            <div className="relative flex-1 flex items-center">
-              <input
-                type={showPasscode ? 'text' : 'password'}
-                value={passcodeInput}
-                onChange={(e) => {
-                  setPasscodeInput(e.target.value);
-                  setAuthError('');
-                }}
-                placeholder={isClaimMode ? 'Create server password (4+ chars)' : 'Enter server passcode'}
-                className="w-full min-h-[40px] pl-3 pr-10 py-2 rounded-xl border border-[#cde0d1] bg-white text-xs font-bold text-[#132a1c] outline-none focus:border-[#16a34a]"
-              />
+        isBackendMissing ? (
+          <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl p-3.5 space-y-2.5 text-xs text-[#92400e]">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1 flex-1 min-w-[220px]">
+                <p className="font-extrabold text-[#78350f]">
+                  Static / Preview Link Detected — Node Backend Server Not Running Here
+                </p>
+                <p className="text-[11px] leading-relaxed">
+                  Ei link-e shudhu static website cholche (jemon Cloudflare Pages ba static preview), tai{' '}
+                  <strong>Live Payment &amp; User Server</strong> unlock kora jacche na.
+                </p>
+                <p className="text-[11px] leading-relaxed">
+                  • <strong>Firebase Cloud Firestore (139+ users)</strong> o <strong>Export / Import JSON</strong> upore 100% kaj korche.<br />
+                  • <strong>Full-Stack Server + Cloud SQL</strong> chalate hole live Node server link (ba Cloud Run Publish) open kore{' '}
+                  <strong>Set &amp; Unlock</strong> + <strong>Restore from Cloud</strong> click korun.
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setShowPasscode((prev) => !prev)}
-                aria-label={showPasscode ? 'Hide password' : 'Show password'}
-                className="absolute right-2.5 text-[#5c7264] hover:text-[#14532d]"
+                disabled={refreshing}
+                onClick={() => void loadStatusAndOrders(merchantAdminToken)}
+                className="min-h-[36px] px-3.5 py-2 rounded-xl bg-[#92400e] hover:bg-[#78350f] disabled:opacity-60 text-white text-[11px] font-extrabold inline-flex items-center gap-1.5 shrink-0"
               >
-                {showPasscode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                <span>{refreshing ? 'Checking...' : 'Retry Server Check'}</span>
               </button>
             </div>
-            <button
-              type="submit"
-              disabled={busy}
-              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] disabled:opacity-60 text-white text-xs font-extrabold whitespace-nowrap shrink-0"
-            >
-              {busy ? 'Checking...' : isClaimMode ? 'Set & Unlock' : 'Unlock Server'}
-            </button>
           </div>
-          {authError && <p className="text-[11px] font-bold text-[#b91c1c]">{authError}</p>}
-        </form>
+        ) : (
+          <form onSubmit={handleAuthSubmit} className="bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-3 space-y-2.5">
+            <div className="flex items-start gap-2 text-xs text-[#3f5949]">
+              <Lock className="w-4 h-4 text-[#15803d] shrink-0 mt-0.5" />
+              <div>
+                <p className="font-extrabold text-[#132a1c]">
+                  {isClaimMode
+                    ? 'First-Time Setup: Set Any Server Admin Password'
+                    : 'Unlock Server Database & Payment Orders'}
+                </p>
+                <p className="text-[11px] text-[#5c7264] mt-0.5">
+                  {isClaimMode
+                    ? 'No preset passcode needed yet — enter any 4+ character passcode you choose (e.g. your /admin passcode) and tap Set & Unlock. You can change it anytime later.'
+                    : 'Enter the Server Admin passcode you set (or re-login once at /admin) to sync all users and approve/reject live orders.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <div className="relative flex-1 flex items-center">
+                <input
+                  type={showPasscode ? 'text' : 'password'}
+                  value={passcodeInput}
+                  onChange={(e) => {
+                    setPasscodeInput(e.target.value);
+                    setAuthError('');
+                  }}
+                  placeholder={isClaimMode ? 'Create server password (4+ chars)' : 'Enter server passcode'}
+                  className="w-full min-h-[40px] pl-3 pr-10 py-2 rounded-xl border border-[#cde0d1] bg-white text-xs font-bold text-[#132a1c] outline-none focus:border-[#16a34a]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPasscode((prev) => !prev)}
+                  aria-label={showPasscode ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 text-[#5c7264] hover:text-[#14532d]"
+                >
+                  {showPasscode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] disabled:opacity-60 text-white text-xs font-extrabold whitespace-nowrap shrink-0"
+              >
+                {busy ? 'Checking...' : isClaimMode ? 'Set & Unlock' : 'Unlock Server'}
+              </button>
+            </div>
+            {authError && <p className="text-[11px] font-bold text-[#b91c1c]">{authError}</p>}
+          </form>
+        )
       ) : (
         <div className="space-y-2.5">
           {showChangePass && (

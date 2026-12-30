@@ -109,6 +109,7 @@ interface AdminPanelProps {
   requests: DepositWithdrawRequest[];
   onApproveRequest: (id: string) => void;
   onRejectRequest: (id: string) => void;
+  onAdminDeleteRequest?: (id: string) => void;
   walletBalance: number;
   livestockValue: number;
   totalEarnings: number;
@@ -234,6 +235,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   managedUsers,
   onAdminToggleBanUser,
   onAdminDeleteUser,
+  onAdminDeleteRequest,
   onAdminCreateUser,
   onAdminSwitchActiveUser,
   onAdminUpdateUserFull,
@@ -295,7 +297,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'active' | 'vip' | 'banned'>('all');
   const [queueStatusFilter, setQueueStatusFilter] = useState<'pending' | 'approved' | 'rejected' | 'all'>('pending');
   const [queueTypeFilter, setQueueTypeFilter] = useState<'all' | 'deposit' | 'withdraw'>('all');
-  const prevPendingCountRef = useRef<number | null>(null);
+  const [notifOpen, setNotifOpen] = useState<boolean>(false);
+  const [notifications, setNotifications] = useState<
+    Array<{
+      id: string;
+      kind: 'deposit' | 'withdraw' | 'user';
+      title: string;
+      subtitle: string;
+      time: string;
+      unread: boolean;
+      targetId: string;
+    }>
+  >([]);
+  const notifContainerRef = useRef<HTMLDivElement | null>(null);
+  const seenPendingReqIdsRef = useRef<Set<string> | null>(null);
+  const seenUserIdsRef = useRef<Set<string> | null>(null);
 
   // Plan editor state
   const [editingPlan, setEditingPlan] = useState<InvestmentTier | null>(null);
@@ -395,46 +411,172 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }, 80);
   };
 
+  const playAlertChime = () => {
+    if (!soundEnabled || typeof window === 'undefined') return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(784, ctx.currentTime);
+        osc.frequency.setValueAtTime(1046.5, ctx.currentTime + 0.12);
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.36);
+      }
+    } catch {
+      // ignore autoplay audio blocks
+    }
+  };
+
   useEffect(() => {
-    if (prevPendingCountRef.current === null) {
-      prevPendingCountRef.current = pendingRequests.length;
+    if (!notifOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (notifContainerRef.current && !notifContainerRef.current.contains(e.target as Node)) {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [notifOpen]);
+
+  // ID-based live alert for ANY new deposit or withdrawal request
+  useEffect(() => {
+    if (seenPendingReqIdsRef.current === null) {
+      seenPendingReqIdsRef.current = new Set(pendingRequests.map((r) => r.id));
+      if (pendingRequests.length > 0) {
+        setNotifications((prev) => {
+          const existingIds = new Set(prev.map((n) => n.id));
+          const initialItems = pendingRequests
+            .slice(0, 12)
+            .filter((r) => !existingIds.has(`req-${r.id}`))
+            .map((r) => {
+              const mName =
+                managedUsers.find((u) => u.id === r.userId)?.fullName || r.userId || 'Member';
+              return {
+                id: `req-${r.id}`,
+                kind: r.type,
+                title: `${r.type === 'withdraw' ? 'Pending Withdrawal' : 'Pending Deposit'} · RM ${Number(
+                  r.amount || 0
+                ).toFixed(2)}`,
+                subtitle: `${mName} (${r.userId}) · ${r.method}`,
+                time: r.date || 'Pending',
+                unread: true,
+                targetId: r.id
+              };
+            });
+          return [...initialItems, ...prev].slice(0, 40);
+        });
+      }
       return;
     }
-    if (pendingRequests.length > prevPendingCountRef.current) {
-      const newest = pendingRequests[0];
-      const memberName =
-        managedUsers.find((u) => u.id === newest?.userId)?.fullName || newest?.userId || 'Member';
-      showToast(
-        `New ${newest?.type === 'withdraw' ? 'Withdrawal' : 'Deposit'} Alert: RM ${Number(
-          newest?.amount || 0
-        ).toFixed(2)} from ${memberName}!`
-      );
-      if (soundEnabled && typeof window !== 'undefined') {
-        try {
-          const AudioCtx =
-            window.AudioContext ||
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-          if (AudioCtx) {
-            const ctx = new AudioCtx();
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(784, ctx.currentTime);
-            osc.frequency.setValueAtTime(1046.5, ctx.currentTime + 0.12);
-            gain.gain.setValueAtTime(0.08, ctx.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
-            osc.connect(gain);
-            gain.connect(ctx.destination);
-            osc.start();
-            osc.stop(ctx.currentTime + 0.36);
-          }
-        } catch {
-          // ignore autoplay audio blocks
-        }
-      }
-    }
-    prevPendingCountRef.current = pendingRequests.length;
+
+    const seen = seenPendingReqIdsRef.current;
+    const newlyArrived = pendingRequests.filter((r) => !seen.has(r.id));
+    if (newlyArrived.length === 0) return;
+
+    newlyArrived.forEach((r) => seen.add(r.id));
+    const newest = newlyArrived[0];
+    const memberName =
+      managedUsers.find((u) => u.id === newest.userId)?.fullName || newest.userId || 'Member';
+
+    setNotifications((prev) => {
+      const existingIds = new Set(prev.map((n) => n.id));
+      const newEntries = newlyArrived
+        .filter((r) => !existingIds.has(`req-${r.id}`))
+        .map((r) => {
+          const mName =
+            managedUsers.find((u) => u.id === r.userId)?.fullName || r.userId || 'Member';
+          return {
+            id: `req-${r.id}`,
+            kind: r.type,
+            title: `New ${r.type === 'withdraw' ? 'Withdrawal' : 'Deposit'} · RM ${Number(
+              r.amount || 0
+            ).toFixed(2)}`,
+            subtitle: `${mName} (${r.userId}) · ${r.method}`,
+            time: r.date || 'Just now',
+            unread: true,
+            targetId: r.id
+          };
+        });
+      return [...newEntries, ...prev].slice(0, 40);
+    });
+
+    showToast(
+      newlyArrived.length === 1
+        ? `New ${newest.type === 'withdraw' ? 'Withdrawal' : 'Deposit'} Alert: RM ${Number(
+            newest.amount || 0
+          ).toFixed(2)} from ${memberName}!`
+        : `${newlyArrived.length} new Deposit/Withdrawal requests received!`
+    );
+    playAlertChime();
   }, [pendingRequests, managedUsers, soundEnabled, showToast]);
+
+  // ID-based live alert for newly registered users arriving from any phone
+  useEffect(() => {
+    if (seenUserIdsRef.current === null) {
+      seenUserIdsRef.current = new Set(managedUsers.map((u) => u.id));
+      return;
+    }
+    const seen = seenUserIdsRef.current;
+    const newlyJoined = managedUsers.filter(
+      (u) =>
+        u?.id &&
+        !seen.has(u.id) &&
+        !(u.id === 'RGF-5647' && u.fullName === 'Royal Member' && !u.email)
+    );
+    if (newlyJoined.length === 0) return;
+
+    newlyJoined.forEach((u) => seen.add(u.id));
+    if (newlyJoined.length > 5) {
+      setNotifications((prev) =>
+        [
+          {
+            id: `cloud-batch-${Date.now()}`,
+            kind: 'user' as const,
+            title: `Synced ${newlyJoined.length} members from Cloud`,
+            subtitle: `All users loaded automatically across devices`,
+            time: 'Just now',
+            unread: false,
+            targetId: newlyJoined[0].id
+          },
+          ...prev
+        ].slice(0, 40)
+      );
+      return;
+    }
+
+    setNotifications((prev) => {
+      const existingIds = new Set(prev.map((n) => n.id));
+      const newEntries = newlyJoined
+        .filter((u) => !existingIds.has(`usr-${u.id}`))
+        .map((u) => ({
+          id: `usr-${u.id}`,
+          kind: 'user' as const,
+          title: `New User: ${u.fullName} (${u.id})`,
+          subtitle: `${u.phone || '+60'}${u.email ? ` · ${u.email}` : ''}`,
+          time: u.createdAt || 'Just now',
+          unread: true,
+          targetId: u.id
+        }));
+      return [...newEntries, ...prev].slice(0, 40);
+    });
+
+    const first = newlyJoined[0];
+    showToast(
+      newlyJoined.length === 1
+        ? `New User Registered: ${first.fullName} (${first.id})!`
+        : `${newlyJoined.length} new users registered!`
+    );
+    playAlertChime();
+  }, [managedUsers, soundEnabled, showToast]);
   const activePlan = tiers.find((t) => t.id === activePlanId) || null;
   const adminUrl = typeof window !== 'undefined' ? `${window.location.origin}/admin` : '/admin';
 
@@ -776,19 +918,159 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             >
               {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4 opacity-70" />}
             </button>
-            <button
-              type="button"
-              onClick={() => jumpToApprovalQueue('all')}
-              title="Open Deposit & Withdrawal Approvals"
-              className={`relative h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 transition ${
-                pendingRequests.length > 0
-                  ? 'bg-[#f59e0b] border-[#fbbf24] text-[#451a03] hover:bg-[#fbbf24]'
-                  : 'bg-[#0b381d] border-[#1f6a3b] text-emerald-100 hover:bg-[#0f4726]'
-              }`}
-            >
-              <Bell className={`w-4 h-4 ${pendingRequests.length > 0 ? 'animate-bounce' : ''}`} />
-              <span className="tabular-nums">{pendingRequests.length}</span>
-            </button>
+            <div className="relative" ref={notifContainerRef}>
+              {(() => {
+                const unreadFeedCount = notifications.filter((n) => n.unread).length;
+                const badgeCount = Math.max(pendingRequests.length, unreadFeedCount);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setNotifOpen((prev) => !prev)}
+                    title="Open Live Admin Notifications"
+                    className={`relative h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 transition ${
+                      badgeCount > 0
+                        ? 'bg-[#f59e0b] border-[#fbbf24] text-[#451a03] hover:bg-[#fbbf24]'
+                        : 'bg-[#0b381d] border-[#1f6a3b] text-emerald-100 hover:bg-[#0f4726]'
+                    }`}
+                  >
+                    <Bell className={`w-4 h-4 ${pendingRequests.length > 0 ? 'animate-bounce' : ''}`} />
+                    <span className="tabular-nums">{badgeCount}</span>
+                  </button>
+                );
+              })()}
+
+              {notifOpen && (
+                <div className="absolute right-0 mt-2 w-[310px] sm:w-[370px] bg-white text-[#132a1c] border border-[#cde0d1] rounded-2xl shadow-xl z-50 overflow-hidden">
+                  <div className="px-3.5 py-2.5 bg-[#f7f9f5] border-b border-[#e4ece6] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Bell className="w-4 h-4 text-[#15803d]" />
+                      <span className="text-xs font-extrabold text-[#132a1c]">
+                        Live Admin Notifications
+                      </span>
+                    </div>
+                    {notifications.some((n) => n.unread) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })))
+                        }
+                        className="text-[11px] font-bold text-[#15803d] hover:underline"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5 p-2.5 bg-[#fafcf9] border-b border-[#e4ece6] text-[10.5px] font-extrabold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifOpen(false);
+                        jumpToApprovalQueue('deposit');
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-[#ecfdf5] hover:bg-[#dcfce7] border border-[#86efac] text-[#14532d] text-center"
+                    >
+                      Deposits ({pendingDeposits.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifOpen(false);
+                        jumpToApprovalQueue('withdraw');
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-[#fffbeb] hover:bg-[#fef3c7] border border-[#fcd34d] text-[#92400e] text-center"
+                    >
+                      Withdraws ({pendingWithdraws.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifOpen(false);
+                        handleTabSelect('support');
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-[#eff6ff] hover:bg-[#dbeafe] border border-[#93c5fd] text-[#1e40af] text-center"
+                    >
+                      Chat ({totalUnreadSupport})
+                    </button>
+                  </div>
+
+                  <div className="max-h-72 overflow-y-auto divide-y divide-[#eef3ec]">
+                    {notifications.length === 0 ? (
+                      <div className="px-4 py-6 text-center text-xs text-[#5c7264]">
+                        No new alerts yet. New user signups, deposits, and withdrawals will appear here live.
+                      </div>
+                    ) : (
+                      notifications.map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => {
+                            setNotifications((prev) =>
+                              prev.map((item) =>
+                                item.id === n.id ? { ...item, unread: false } : item
+                              )
+                            );
+                            setNotifOpen(false);
+                            if (n.kind === 'user') {
+                              setSelectedUserId(n.targetId);
+                              setUserStatusFilter('all');
+                              setUserSearch(n.targetId);
+                              handleTabSelect('users');
+                            } else {
+                              jumpToApprovalQueue(n.kind);
+                            }
+                          }}
+                          className={`w-full text-left px-3.5 py-2.5 flex items-start gap-2.5 hover:bg-[#f0fdf4] transition ${
+                            n.unread ? 'bg-[#fffef5]' : 'bg-white'
+                          }`}
+                        >
+                          <div
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                              n.kind === 'user'
+                                ? 'bg-[#dbeafe] text-[#1d4ed8]'
+                                : n.kind === 'withdraw'
+                                ? 'bg-[#fef3c7] text-[#b45309]'
+                                : 'bg-[#dcfce7] text-[#15803d]'
+                            }`}
+                          >
+                            {n.kind === 'user' ? (
+                              <UserPlus className="w-3.5 h-3.5" />
+                            ) : (
+                              <ArrowDownUp className="w-3.5 h-3.5" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11.5px] font-extrabold text-[#132a1c] truncate">
+                                {n.title}
+                              </span>
+                              {n.unread && (
+                                <span className="w-2 h-2 rounded-full bg-[#f59e0b] shrink-0" />
+                              )}
+                            </div>
+                            <p className="text-[10.5px] text-[#4b6355] truncate">{n.subtitle}</p>
+                            <span className="text-[10px] text-[#6b7f72]">{n.time}</span>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="p-2 bg-[#f7f9f5] border-t border-[#e4ece6]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifOpen(false);
+                        jumpToApprovalQueue('all');
+                      }}
+                      className="w-full py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold transition"
+                    >
+                      Open Deposit &amp; Withdraw Queue ({pendingRequests.length}) →
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
             <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#0b381d] border border-[#1f6a3b] text-[11px] font-bold text-emerald-100">
               <span className="w-2 h-2 rounded-full bg-[#4ade80]" />
               Preview: {activeSessionUserId}
@@ -2981,18 +3263,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
 
               {!merchantAdminToken && (
-                <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-bold text-[#92400e]">
-                    Server Admin locked — unlock in Cloud &amp; Server Sync to sync live server users, restore old balances &amp; save edits to Cloud SQL.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleTabSelect('sync')}
-                    className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
-                  >
-                    Unlock Server DB →
-                  </button>
-                </div>
+                fbAdminEmail ? (
+                  <div className="bg-[#f0fdf4] border border-[#86efac] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-[#14532d]">
+                      Google Cloud Live Sync active ({fbAdminEmail}) — All new registrations, deposits, withdrawals &amp; edits sync across your devices automatically.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleTabSelect('sync')}
+                      className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
+                    >
+                      Cloud &amp; Server Sync →
+                    </button>
+                  </div>
+                ) : (
+                  <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-[#92400e]">
+                      Connect Google Cloud Sync or unlock Server Admin in Cloud &amp; Server Sync so all user registrations, deposits &amp; edits sync across every phone.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleTabSelect('sync')}
+                      className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
+                    >
+                      Open Cloud Sync →
+                    </button>
+                  </div>
+                )
               )}
 
               {/* Step 1: Status Filter + Search */}
@@ -3371,6 +3668,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               onClick={() => {
                                 setBanningUserId(u.id);
                                 setBanReasonInput('');
+                                setConfirmDeleteUserId(null);
                               }}
                               className="px-2.5 py-1.5 rounded-lg bg-[#fee2e2] text-[#b91c1c] text-[10.5px] font-bold inline-flex items-center justify-center gap-1"
                             >
@@ -3378,7 +3676,48 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               <span>Ban</span>
                             </button>
                           )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteUserId(u.id);
+                              setBanningUserId(null);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#fee2e2] border border-[#fca5a5] text-[#b91c1c] text-[10.5px] font-extrabold inline-flex items-center justify-center gap-1 transition"
+                            title="Delete user and all related data"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
                         </div>
+
+                        {confirmDeleteUserId === u.id && (
+                          <div className="bg-[#fef2f2] border border-[#f87171] rounded-xl p-2.5 space-y-2 text-[11px]">
+                            <p className="font-extrabold text-[#991b1b]">
+                              Delete {u.fullName} ({u.id}) &amp; all data (requests + chat)?
+                            </p>
+                            <div className="flex items-center gap-1.5 justify-end">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteUserId(null)}
+                                className="px-2.5 py-1 rounded-lg bg-white border border-[#d1d5db] text-[#374151] font-bold"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onAdminDeleteUser(u.id);
+                                  setConfirmDeleteUserId(null);
+                                }}
+                                className="px-3 py-1 rounded-lg bg-[#dc2626] hover:bg-[#b91c1c] text-white font-extrabold inline-flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Confirm Delete</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -3413,52 +3752,75 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </select>
               </div>
 
-              {selectedManagedUser && (
-                <div className="bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-3 space-y-1 text-xs tabular-nums">
-                  <div className="flex items-center justify-between">
-                    <span>
-                      Selected User:{' '}
-                      <strong className="text-[#14532d]">
-                        {selectedManagedUser.fullName} ({selectedManagedUser.id})
-                      </strong>
-                    </span>
-                    <span
-                      className={`text-[10px] font-extrabold uppercase ${
-                        selectedManagedUser.status === 'banned'
-                          ? 'text-[#dc2626]'
-                          : 'text-[#15803d]'
-                      }`}
-                    >
-                      {selectedManagedUser.status}
-                    </span>
-                  </div>
-                  <p>
-                    Wallet Balance: <strong>RM {selectedManagedUser.walletBalance.toFixed(2)}</strong>
-                  </p>
-                  <p>
-                    Session Plan / Deposit:{' '}
-                    <strong>
-                      {selectedManagedUser.id === activeSessionUserId
-                        ? `${activePlan ? activePlan.name : 'None'} · ${
-                            hasDeposited ? 'Verified' : 'Locked'
-                          }`
-                        : 'Switch Preview to edit session plan'}
-                    </strong>
-                  </p>
-                  {selectedManagedUser.id === activeSessionUserId && userProfile && (
+              {selectedManagedUser && (() => {
+                const selectedUserPlan = tiers.find((t) => t.id === selectedManagedUser.activePlanId);
+                const selectedBoundList =
+                  Array.isArray(selectedManagedUser.boundAccounts) &&
+                  selectedManagedUser.boundAccounts.length > 0
+                    ? selectedManagedUser.boundAccounts
+                    : selectedManagedUser.id === activeSessionUserId && userProfile
+                    ? userProfile.boundAccounts
+                    : [];
+                return (
+                  <div className="bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-3 space-y-1 text-xs tabular-nums">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Selected User:{' '}
+                        <strong className="text-[#14532d]">
+                          {selectedManagedUser.fullName} ({selectedManagedUser.id})
+                        </strong>
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`text-[10px] font-extrabold uppercase ${
+                            selectedManagedUser.status === 'banned'
+                              ? 'text-[#dc2626]'
+                              : 'text-[#15803d]'
+                          }`}
+                        >
+                          {selectedManagedUser.status}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setEditingUserId(selectedManagedUser.id)}
+                          className="px-2 py-0.5 rounded-md bg-[#14532d] text-white text-[10px] font-extrabold"
+                        >
+                          Edit A–Z / Accounts
+                        </button>
+                      </div>
+                    </div>
                     <p>
-                      Bound Accounts:{' '}
+                      Wallet Balance: <strong>RM {selectedManagedUser.walletBalance.toFixed(2)}</strong>
+                      {' · '}Phone: <strong className="font-mono">{selectedManagedUser.phone || '+60'}</strong>
+                    </p>
+                    <p>
+                      Active Plan:{' '}
                       <strong>
-                        {userProfile.boundAccounts.length > 0
-                          ? userProfile.boundAccounts
-                              .map((b) => `${b.gatewayName} (${b.accountNumber})`)
-                              .join(', ')
+                        {selectedManagedUser.id === activeSessionUserId
+                          ? `${activePlan ? activePlan.name : 'None'} · ${
+                              hasDeposited ? 'Verified' : 'Locked'
+                            }`
+                          : selectedUserPlan
+                          ? `${selectedUserPlan.levelCode || selectedUserPlan.name} (${selectedUserPlan.name})`
                           : 'None'}
                       </strong>
                     </p>
-                  )}
-                </div>
-              )}
+                    <p>
+                      Bound Payout Accounts:{' '}
+                      <strong>
+                        {selectedBoundList.length > 0
+                          ? selectedBoundList
+                              .map(
+                                (b) =>
+                                  `${b.bankName || b.gatewayName}: ${b.accountNumber} (${b.accountName})`
+                              )
+                              .join(' · ')
+                          : 'None'}
+                      </strong>
+                    </p>
+                  </div>
+                );
+              })()}
 
               <div className="space-y-2 text-xs">
                 <label className="font-bold text-[#3f5949] block">
@@ -3667,10 +4029,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
               </div>
 
-              {!merchantAdminToken && (
+              {!merchantAdminToken && !fbAdminEmail && (
                 <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-[#92400e]">
-                    Server Admin passcode not unlocked yet — unlock in Cloud &amp; Server Sync so approvals save directly to server.
+                    Connect Google Cloud Sync or unlock Server Admin in Cloud &amp; Server Sync so approvals save permanently.
                   </span>
                   <button
                     type="button"
@@ -3678,6 +4040,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
                   >
                     Open Cloud &amp; Server Sync →
+                  </button>
+                </div>
+              )}
+              {!merchantAdminToken && fbAdminEmail && (
+                <div className="bg-[#ecfdf5] border border-[#86efac] rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-[#14532d]">
+                    Google Cloud Live Sync ({fbAdminEmail}) is active — approvals &amp; rejections sync directly to Cloud.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleTabSelect('sync')}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-[#86efac] text-[#14532d] font-extrabold shrink-0"
+                  >
+                    Server Sync →
                   </button>
                 </div>
               )}
@@ -3689,7 +4065,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               managedUsers={managedUsers}
               onApproveRequest={onApproveRequest}
               onRejectRequest={onRejectRequest}
+              onDeleteRequest={onAdminDeleteRequest}
               serverUnlocked={Boolean(merchantAdminToken)}
+              cloudSynced={Boolean(fbAdminEmail)}
               onCopyText={(_text, label) => showToast(label)}
               controlledStatusFilter={queueStatusFilter}
               onStatusFilterChange={setQueueStatusFilter}
@@ -5715,6 +6093,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         user={editingUserId ? managedUsers.find((m) => m.id === editingUserId) || null : null}
         tiers={tiers}
         managementRanks={managementRanks}
+        requests={requests}
         isActiveSession={editingUserId === activeSessionUserId}
         onClose={() => setEditingUserId(null)}
         onSave={onAdminUpdateUserFull}
@@ -5728,6 +6107,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           onMarkSupportReadByAdmin(uid);
         }}
         onDeleteUser={onAdminDeleteUser}
+        onApproveRequest={onApproveRequest}
+        onRejectRequest={onRejectRequest}
+        onCopyText={(_text, label) => showToast(label)}
       />
     </div>
   );

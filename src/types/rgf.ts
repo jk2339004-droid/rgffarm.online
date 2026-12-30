@@ -325,6 +325,8 @@ export interface DepositWithdrawRequest {
   id: string;
   orderId?: string;
   userId: string;
+  userName?: string;
+  userPhone?: string;
   type: 'deposit' | 'withdraw';
   amount: number;
   method: string;

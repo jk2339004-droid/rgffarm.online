@@ -198,6 +198,26 @@ export async function deleteMemberSql(userId: string): Promise<void> {
   }
 }
 
+export async function deleteRequestsForUserSql(userId: string): Promise<void> {
+  if (!isSqlConfigured()) return;
+  try {
+    await db.delete(rgfRequests).where(eq(rgfRequests.userId, userId));
+  } catch (error) {
+    console.error('Database user requests delete failed:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function deleteRequestSql(reqId: string): Promise<void> {
+  if (!isSqlConfigured()) return;
+  try {
+    await db.delete(rgfRequests).where(eq(rgfRequests.id, reqId));
+  } catch (error) {
+    console.error('Database request delete failed:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
 export async function upsertRequestSql(r: SqlRequestRow): Promise<void> {
   if (!isSqlConfigured()) return;
   try {

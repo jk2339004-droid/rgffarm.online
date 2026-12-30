@@ -7,6 +7,7 @@ import {
   Copy,
   Phone,
   Search,
+  Trash2,
   X,
   XCircle,
   ZoomIn
@@ -18,7 +19,9 @@ interface AdminApprovalQueueCardProps {
   managedUsers: ManagedUser[];
   onApproveRequest: (id: string) => void;
   onRejectRequest: (id: string) => void;
+  onDeleteRequest?: (id: string) => void;
   serverUnlocked?: boolean;
+  cloudSynced?: boolean;
   onCopyText?: (text: string, label: string) => void;
   controlledStatusFilter?: 'pending' | 'approved' | 'rejected' | 'all';
   onStatusFilterChange?: (status: 'pending' | 'approved' | 'rejected' | 'all') => void;
@@ -31,7 +34,9 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
   managedUsers,
   onApproveRequest,
   onRejectRequest,
+  onDeleteRequest,
   serverUnlocked = true,
+  cloudSynced = false,
   onCopyText,
   controlledStatusFilter,
   onStatusFilterChange,
@@ -52,6 +57,7 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
   };
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [zoomReceipt, setZoomReceipt] = useState<string | null>(null);
+  const [confirmDeleteReqId, setConfirmDeleteReqId] = useState<string | null>(null);
 
   const userById = useMemo(() => {
     const map = new Map<string, ManagedUser>();
@@ -104,8 +110,8 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
         (r.orderId || '').toLowerCase().includes(q) ||
         (r.reference || '').toLowerCase().includes(q) ||
         (r.method || '').toLowerCase().includes(q) ||
-        (member?.fullName || '').toLowerCase().includes(q) ||
-        (member?.phone || '').toLowerCase().includes(q)
+        (member?.fullName || r.userName || '').toLowerCase().includes(q) ||
+        (member?.phone || r.userPhone || '').toLowerCase().includes(q)
       );
     });
   }, [filter, typeFilter, searchQuery, requests, userById]);
@@ -206,9 +212,9 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
         </div>
       </div>
 
-      {!serverUnlocked && counts.pending > 0 && (
+      {!serverUnlocked && !cloudSynced && counts.pending > 0 && (
         <div className="bg-[#fef2f2] border border-[#fca5a5] rounded-xl px-3 py-2 text-[11px] font-bold text-[#991b1b]">
-          Unlock Server Admin above first so approvals and rejections save permanently to the server and update user phones.
+          Connect Google Cloud Sync or unlock Server Admin in Cloud &amp; Server Sync so approvals save permanently and update user phones.
         </div>
       )}
 
@@ -309,12 +315,12 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
                     </div>
 
                     <div className="text-xs font-extrabold text-[#14532d] flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span>{member?.fullName || 'Member'}</span>
+                      <span>{member?.fullName || req.userName || 'Member'}</span>
                       <span className="font-mono text-[11px] text-[#3f5949]">({req.userId})</span>
-                      {member?.phone && (
+                      {(member?.phone || req.userPhone) && (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#5c7264]">
                           <Phone className="w-3 h-3" />
-                          {member.phone}
+                          {member?.phone || req.userPhone}
                         </span>
                       )}
                     </div>
@@ -361,26 +367,59 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
                 </div>
 
                 {/* Big Clear Action Buttons */}
-                {isPending && (
-                  <div className="flex sm:flex-col items-stretch gap-2 shrink-0 min-w-[160px]">
-                    <button
-                      type="button"
-                      onClick={() => onApproveRequest(req.id)}
-                      className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] border-b-[3px] border-[#052e16] active:border-b active:translate-y-[1px] text-white font-extrabold text-xs inline-flex items-center justify-center gap-1.5 shadow-xs transition"
-                    >
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      <span>{isDeposit ? 'Approve & Add RM' : 'Approve Payout'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRejectRequest(req.id)}
-                      className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white hover:bg-[#fef2f2] border border-[#fca5a5] text-[#b91c1c] font-extrabold text-xs inline-flex items-center justify-center gap-1.5 transition"
-                    >
-                      <XCircle className="w-4 h-4 shrink-0" />
-                      <span>Reject</span>
-                    </button>
-                  </div>
-                )}
+                <div className="flex sm:flex-col items-stretch gap-2 shrink-0 min-w-[160px]">
+                  {isPending && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onApproveRequest(req.id)}
+                        className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] border-b-[3px] border-[#052e16] active:border-b active:translate-y-[1px] text-white font-extrabold text-xs inline-flex items-center justify-center gap-1.5 shadow-xs transition"
+                      >
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>{isDeposit ? 'Approve & Add RM' : 'Approve Payout'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRejectRequest(req.id)}
+                        className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white hover:bg-[#fef2f2] border border-[#fca5a5] text-[#b91c1c] font-extrabold text-xs inline-flex items-center justify-center gap-1.5 transition"
+                      >
+                        <XCircle className="w-4 h-4 shrink-0" />
+                        <span>Reject</span>
+                      </button>
+                    </>
+                  )}
+                  {onDeleteRequest &&
+                    (confirmDeleteReqId === req.id ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDeleteRequest(req.id);
+                            setConfirmDeleteReqId(null);
+                          }}
+                          className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-[#dc2626] hover:bg-[#b91c1c] text-white font-extrabold text-[11px] transition"
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteReqId(null)}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#f1f5f9] text-[#334155] font-bold text-[11px]"
+                        >
+                          No
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteReqId(req.id)}
+                        className="min-h-[34px] px-3 py-1 rounded-xl bg-[#fef2f2] hover:bg-[#fee2e2] border border-[#fecaca] text-[#b91c1c] font-bold text-[11px] inline-flex items-center justify-center gap-1 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Delete Record</span>
+                      </button>
+                    ))}
+                </div>
               </div>
             );
           })}

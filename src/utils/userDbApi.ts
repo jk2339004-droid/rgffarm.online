@@ -655,6 +655,49 @@ export async function deleteAdminUserOnServer(
   }
 }
 
+export async function deleteAdminRequestOnServer(
+  adminToken: string | null,
+  reqId: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(`/api/admin/requests/${encodeURIComponent(reqId)}`, {
+      method: 'DELETE',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data?.ok), error: data?.error };
+  } catch {
+    return { ok: false, error: 'Server unreachable.' };
+  }
+}
+
+export async function fetchServerHealthStatus(): Promise<{
+  reachable: boolean;
+  sqlConfigured: boolean;
+  sqlHydrated: boolean;
+  usersCount: number;
+  requestsCount: number;
+}> {
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) {
+      return { reachable: false, sqlConfigured: false, sqlHydrated: false, usersCount: 0, requestsCount: 0 };
+    }
+    const data = await res.json().catch(() => ({}));
+    return {
+      reachable: Boolean(data?.ok),
+      sqlConfigured: Boolean(data?.sqlConfigured),
+      sqlHydrated: Boolean(data?.sqlHydrated),
+      usersCount: Number(data?.usersCount) || 0,
+      requestsCount: Number(data?.requestsCount) || 0
+    };
+  } catch {
+    return { reachable: false, sqlConfigured: false, sqlHydrated: false, usersCount: 0, requestsCount: 0 };
+  }
+}
+
 export async function resolveAdminRequestOnServer(
   adminToken: string | null,
   reqId: string,

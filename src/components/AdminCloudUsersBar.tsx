@@ -28,6 +28,7 @@ import {
   signOutFirebaseAdmin,
   subscribeFirebaseAdminAuth
 } from '../lib/firebase';
+import { fetchServerHealthStatus } from '../utils/userDbApi';
 
 interface AdminCloudUsersBarProps {
   managedUsers: ManagedUser[];
@@ -89,12 +90,37 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   const [cloudError, setCloudError] = useState<string>('');
   const [unauthorizedHost, setUnauthorizedHost] = useState<string>('');
   const [lastCloudInfo, setLastCloudInfo] = useState<string>('');
+  const [serverHealth, setServerHealth] = useState<{
+    checked: boolean;
+    reachable: boolean;
+    sqlConfigured: boolean;
+    sqlHydrated: boolean;
+  }>({ checked: false, reachable: false, sqlConfigured: false, sqlHydrated: false });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const unsub = subscribeFirebaseAdminAuth((u) => setFbUser(u));
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const checkHealth = async () => {
+      const h = await fetchServerHealthStatus();
+      if (!cancelled) {
+        setServerHealth({
+          checked: true,
+          reachable: h.reachable,
+          sqlConfigured: h.sqlConfigured,
+          sqlHydrated: h.sqlHydrated
+        });
+      }
+    };
+    void checkHealth();
+    return () => {
+      cancelled = true;
+    };
+  }, [merchantAdminToken, lastServerSyncAt]);
 
   const stats = useMemo(() => {
     const paidIds = new Set(tiers.filter((t) => t.minAmount > 0).map((t) => t.id));
@@ -262,15 +288,45 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+          <span
+            className={`px-2.5 py-1 rounded-lg inline-flex items-center gap-1 ${
+              fbUser ? 'bg-[#e0f2fe] text-[#0369a1]' : 'bg-[#f1f5f9] text-[#475569]'
+            }`}
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            <span>{fbUser ? 'Cloud Firestore Connected' : 'Cloud Sign-In Needed'}</span>
+          </span>
+          {serverHealth.checked && (
+            <span
+              className={`px-2.5 py-1 rounded-lg inline-flex items-center gap-1 ${
+                serverHealth.reachable && serverHealth.sqlConfigured
+                  ? 'bg-[#dcfce7] text-[#15803d]'
+                  : serverHealth.reachable
+                  ? 'bg-[#fef3c7] text-[#92400e]'
+                  : 'bg-[#f1f5f9] text-[#475569]'
+              }`}
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>
+                {serverHealth.reachable && serverHealth.sqlConfigured
+                  ? serverHealth.sqlHydrated
+                    ? 'Cloud SQL Live'
+                    : 'Cloud SQL Configured'
+                  : serverHealth.reachable
+                  ? 'Server Live (File DB)'
+                  : 'Cloud-Only Mode'}
+              </span>
+            </span>
+          )}
           {merchantAdminToken ? (
             <span className="px-2.5 py-1 rounded-lg bg-[#dcfce7] text-[#15803d] inline-flex items-center gap-1">
               <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Live Database Linked ({serverUserCount ?? stats.total})</span>
+              <span>Admin Unlocked ({serverUserCount ?? stats.total})</span>
             </span>
           ) : (
             <span className="px-2.5 py-1 rounded-lg bg-[#fef3c7] text-[#92400e] inline-flex items-center gap-1">
               <AlertTriangle className="w-3.5 h-3.5" />
-              <span>Unlock Admin Session below to manage</span>
+              <span>Unlock Admin below</span>
             </span>
           )}
         </div>

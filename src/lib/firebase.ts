@@ -24,6 +24,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   type Firestore,
   type Unsubscribe
@@ -375,7 +376,25 @@ export async function upsertSingleRequestInFirestore(r: DepositWithdrawRequest):
   }
 }
 
-export async function deleteMemberInFirestore(memberId: string): Promise<void> {
+export async function deleteRequestInFirestore(requestId: string): Promise<void> {
+  if (!auth.currentUser?.uid) return;
+  const safeId = safeDocId(requestId).slice(0, 80);
+  try {
+    await deleteDoc(doc(db, 'cloudRequests', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `cloudRequests/${safeId}`);
+  }
+  try {
+    await deleteDoc(doc(db, 'publicPaymentRequests', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `publicPaymentRequests/${safeId}`);
+  }
+}
+
+export async function deleteMemberInFirestore(
+  memberId: string,
+  knownRequestIds: string[] = []
+): Promise<void> {
   if (!auth.currentUser?.uid) return;
   const safeId = safeDocId(memberId);
   try {
@@ -388,12 +407,52 @@ export async function deleteMemberInFirestore(memberId: string): Promise<void> {
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `publicRegistrations/${safeId}`);
   }
+
+  // Delete all known and cloud-indexed payment requests belonging to this user
+  const reqIdsToDelete = new Set<string>(
+    knownRequestIds.map((id) => safeDocId(id).slice(0, 80)).filter(Boolean)
+  );
+  try {
+    const cloudSnap = await getDocs(
+      query(collection(db, 'cloudRequests'), where('userId', '==', safeId), limit(200))
+    );
+    cloudSnap.forEach((d) => reqIdsToDelete.add(d.id));
+  } catch {
+    // non-fatal during cascade cleanup
+  }
+  try {
+    const pubSnap = await getDocs(
+      query(
+        collection(db, 'publicPaymentRequests'),
+        where('userId', '==', safeId.slice(0, 40)),
+        limit(200)
+      )
+    );
+    pubSnap.forEach((d) => reqIdsToDelete.add(d.id));
+  } catch {
+    // non-fatal during cascade cleanup
+  }
+
+  const ids = Array.from(reqIdsToDelete);
+  for (let i = 0; i < ids.length; i += 100) {
+    const slice = ids.slice(i, i + 100);
+    const batch = writeBatch(db);
+    for (const rid of slice) {
+      batch.delete(doc(db, 'cloudRequests', rid));
+      batch.delete(doc(db, 'publicPaymentRequests', rid));
+    }
+    try {
+      await batch.commit();
+    } catch {
+      // non-fatal if individual doc already deleted
+    }
+  }
 }
 
 export function subscribeAdminLiveInbox(
   callbacks: {
-    onMembers: (members: ManagedUser[]) => void;
-    onRequests: (reqs: DepositWithdrawRequest[]) => void;
+    onMembers: (members: ManagedUser[], source: 'publicRegistrations' | 'cloudMembers') => void;
+    onRequests: (reqs: DepositWithdrawRequest[], source: 'publicPaymentRequests' | 'cloudRequests') => void;
     onError?: (err: unknown) => void;
   }
 ): () => void {
@@ -404,7 +463,7 @@ export function subscribeAdminLiveInbox(
     const qPubRegs = query(
       collection(db, 'publicRegistrations'),
       orderBy('createdAt', 'desc'),
-      limit(500)
+      limit(1000)
     );
     unsubs.push(
       onSnapshot(
@@ -430,7 +489,7 @@ export function subscribeAdminLiveInbox(
               freeTaskUsed: false
             });
           });
-          if (members.length > 0) callbacks.onMembers(members);
+          if (members.length > 0) callbacks.onMembers(members, 'publicRegistrations');
         },
         (error) => {
           callbacks.onError?.(error);
@@ -450,7 +509,7 @@ export function subscribeAdminLiveInbox(
     const qPubReqs = query(
       collection(db, 'publicPaymentRequests'),
       orderBy('createdAt', 'desc'),
-      limit(500)
+      limit(1000)
     );
     unsubs.push(
       onSnapshot(
@@ -463,6 +522,8 @@ export function subscribeAdminLiveInbox(
               id: String(d.requestId || docSnap.id),
               orderId: d.orderId ? String(d.orderId) : undefined,
               userId: String(d.userId || ''),
+              userName: d.userName ? String(d.userName) : undefined,
+              userPhone: d.userPhone ? String(d.userPhone) : undefined,
               type: d.type === 'withdraw' ? 'withdraw' : 'deposit',
               amount: Number(d.amount) || 0,
               method: String(d.method || 'DuitNow QR'),
@@ -473,7 +534,7 @@ export function subscribeAdminLiveInbox(
               reference: d.reference ? String(d.reference) : undefined
             });
           });
-          if (reqs.length > 0) callbacks.onRequests(reqs);
+          if (reqs.length > 0) callbacks.onRequests(reqs, 'publicPaymentRequests');
         },
         (error) => {
           callbacks.onError?.(error);
@@ -493,7 +554,7 @@ export function subscribeAdminLiveInbox(
     const qMembers = query(
       collection(db, 'cloudMembers'),
       orderBy('createdAt', 'desc'),
-      limit(500)
+      limit(1000)
     );
     unsubs.push(
       onSnapshot(
@@ -520,7 +581,7 @@ export function subscribeAdminLiveInbox(
               realNameVerified: Boolean(d.realNameVerified)
             });
           });
-          if (members.length > 0) callbacks.onMembers(members);
+          if (members.length > 0) callbacks.onMembers(members, 'cloudMembers');
         },
         (error) => {
           callbacks.onError?.(error);
@@ -540,7 +601,7 @@ export function subscribeAdminLiveInbox(
     const qCloudReqs = query(
       collection(db, 'cloudRequests'),
       orderBy('createdAt', 'desc'),
-      limit(500)
+      limit(1000)
     );
     unsubs.push(
       onSnapshot(
@@ -562,7 +623,7 @@ export function subscribeAdminLiveInbox(
               reference: d.reference ? String(d.reference) : undefined
             });
           });
-          if (reqs.length > 0) callbacks.onRequests(reqs);
+          if (reqs.length > 0) callbacks.onRequests(reqs, 'cloudRequests');
         },
         (error) => {
           callbacks.onError?.(error);
@@ -661,7 +722,7 @@ export async function backupAllUsersToFirestore(
   }
 
   let requestCount = 0;
-  const recentReqs = requests.slice(0, 300);
+  const recentReqs = requests.slice(0, 800);
   for (let i = 0; i < recentReqs.length; i += chunkSize) {
     const slice = recentReqs.slice(i, i + chunkSize);
     const batch = writeBatch(db);
@@ -729,7 +790,7 @@ export async function restoreUsersFromFirestore(): Promise<{
   const membersMap = new Map<string, ManagedUser>();
   try {
     const snap = await getDocs(
-      query(collection(db, 'publicRegistrations'), orderBy('createdAt', 'desc'), limit(500))
+      query(collection(db, 'publicRegistrations'), orderBy('createdAt', 'desc'), limit(1000))
     );
     snap.forEach((docSnap) => {
       const d = docSnap.data();
@@ -757,7 +818,7 @@ export async function restoreUsersFromFirestore(): Promise<{
 
   try {
     const snap = await getDocs(
-      query(collection(db, 'cloudMembers'), orderBy('createdAt', 'desc'), limit(500))
+      query(collection(db, 'cloudMembers'), orderBy('createdAt', 'desc'), limit(1000))
     );
     snap.forEach((docSnap) => {
       const d = docSnap.data();
@@ -788,7 +849,7 @@ export async function restoreUsersFromFirestore(): Promise<{
   const reqsMap = new Map<string, DepositWithdrawRequest>();
   try {
     const snap = await getDocs(
-      query(collection(db, 'publicPaymentRequests'), orderBy('createdAt', 'desc'), limit(500))
+      query(collection(db, 'publicPaymentRequests'), orderBy('createdAt', 'desc'), limit(1000))
     );
     snap.forEach((docSnap) => {
       const d = docSnap.data();
@@ -797,6 +858,8 @@ export async function restoreUsersFromFirestore(): Promise<{
         id,
         orderId: d.orderId ? String(d.orderId) : undefined,
         userId: String(d.userId || ''),
+        userName: d.userName ? String(d.userName) : undefined,
+        userPhone: d.userPhone ? String(d.userPhone) : undefined,
         type: d.type === 'withdraw' ? 'withdraw' : 'deposit',
         amount: Number(d.amount) || 0,
         method: String(d.method || 'DuitNow QR'),
@@ -813,7 +876,7 @@ export async function restoreUsersFromFirestore(): Promise<{
 
   try {
     const snap = await getDocs(
-      query(collection(db, 'cloudRequests'), orderBy('createdAt', 'desc'), limit(500))
+      query(collection(db, 'cloudRequests'), orderBy('createdAt', 'desc'), limit(1000))
     );
     snap.forEach((docSnap) => {
       const d = docSnap.data();

@@ -9,6 +9,8 @@ import { createServer as createViteServer } from 'vite';
 import { isSqlConfigured } from './src/db/index.ts';
 import {
   deleteMemberSql,
+  deleteRequestSql,
+  deleteRequestsForUserSql,
   deleteSupportMessagesForUserSql,
   getOrCreateUser,
   hydrateAllFromSql,
@@ -1549,6 +1551,8 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       service: 'rgf-backend',
+      sqlConfigured: isSqlConfigured(),
+      sqlHydrated,
       usersCount: usersMap.size,
       requestsCount: requestsMap.size,
       serverNow: Date.now(),
@@ -2306,7 +2310,7 @@ async function startServer(): Promise<void> {
         if (existing.email) existingEmails.add(existing.email.toLowerCase());
       }
 
-      for (const item of rawUsers.slice(0, 20)) {
+      for (const item of rawUsers.slice(0, 150)) {
         const id = sanitizeText(item?.id, 40);
         if (!USER_ID_REGEX.test(id)) continue;
 
@@ -2396,7 +2400,7 @@ async function startServer(): Promise<void> {
         savedIds.push(id);
       }
 
-      for (const r of rawRequests.slice(0, 30)) {
+      for (const r of rawRequests.slice(0, 200)) {
         const id = sanitizeText(r?.id, 80);
         const userId = sanitizeText(r?.userId, 40);
         const amount = Number(r?.amount);
@@ -3084,6 +3088,27 @@ async function startServer(): Promise<void> {
       if (req.body?.clearLegacySnapshot === true) {
         delete u.legacySnapshot;
       }
+      if (typeof req.body?.realName === 'string') {
+        const cleanReal = sanitizeText(req.body.realName, 120);
+        u.realName = cleanReal || undefined;
+      }
+      if (typeof req.body?.realNameVerified === 'boolean') {
+        u.realNameVerified = req.body.realNameVerified;
+      }
+      if (Array.isArray(req.body?.boundAccounts)) {
+        u.boundAccounts = req.body.boundAccounts.slice(0, 10).map((b: Partial<StoredBoundAccount>) => ({
+          id: sanitizeText(b?.id, 64) || `ba-${Date.now()}`,
+          gatewayId: sanitizeText(b?.gatewayId, 64) || 'gw-duitnow',
+          gatewayName: sanitizeText(b?.gatewayName, 100) || 'DuitNow / Bank',
+          provider: ALLOWED_PROVIDERS.has((b?.provider || 'duitnow') as GatewayProvider)
+            ? (b!.provider as GatewayProvider)
+            : 'duitnow',
+          bankName: sanitizeText(b?.bankName, 80),
+          accountName: sanitizeText(b?.accountName, 100),
+          accountNumber: sanitizeText(b?.accountNumber, 64),
+          boundAt: sanitizeText(b?.boundAt, 64) || 'Admin Updated',
+        }));
+      }
       if (typeof req.body?.fundPassword === 'string') u.fundPassword = sanitizeText(req.body.fundPassword, 64);
       if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length >= 4) {
         const salt = crypto.randomBytes(16).toString('hex');
@@ -3103,16 +3128,80 @@ async function startServer(): Promise<void> {
   app.delete('/api/admin/users/:userId', requireAdminAuth, async (req, res) => {
     try {
       const userId = sanitizeText(req.params.userId, 40);
-      if (!usersMap.has(userId)) {
-        res.status(404).json({ ok: false, error: 'User not found.' });
+      if (!userId || !USER_ID_REGEX.test(userId)) {
+        res.status(400).json({ ok: false, error: 'Invalid user ID.' });
         return;
       }
-      await deleteMemberSql(userId);
+      if (!usersMap.has(userId)) {
+        // Still clean any orphaned requests/chats if present
+        await deleteRequestsForUserSql(userId);
+        await deleteSupportMessagesForUserSql(userId);
+        let removedOrphans = 0;
+        for (const [rid, r] of requestsMap.entries()) {
+          if (r.userId === userId) {
+            requestsMap.delete(rid);
+            removedOrphans += 1;
+          }
+        }
+        const beforeMsgs = supportMessagesList.length;
+        supportMessagesList = supportMessagesList.filter((m) => m.userId !== userId);
+        if (removedOrphans > 0) saveRequests();
+        if (supportMessagesList.length !== beforeMsgs) saveSupportMessages();
+        res.json({ ok: true, totalUsers: usersMap.size, deletedOrphans: removedOrphans });
+        return;
+      }
+
+      await Promise.all([
+        deleteMemberSql(userId),
+        deleteRequestsForUserSql(userId),
+        deleteSupportMessagesForUserSql(userId),
+      ]);
       usersMap.delete(userId);
+
+      let deletedRequests = 0;
+      for (const [rid, r] of requestsMap.entries()) {
+        if (r.userId === userId) {
+          requestsMap.delete(rid);
+          deletedRequests += 1;
+        }
+      }
+      const prevSupportLen = supportMessagesList.length;
+      supportMessagesList = supportMessagesList.filter((m) => m.userId !== userId);
+
+      let revokedSessions = 0;
+      for (const [hash, s] of userSessions.entries()) {
+        if (s.userId === userId) {
+          userSessions.delete(hash);
+          revokedSessions += 1;
+        }
+      }
+      userDailyProgressMap.delete(userId);
+
       saveUsers();
-      res.json({ ok: true, totalUsers: usersMap.size });
+      if (deletedRequests > 0) saveRequests();
+      if (supportMessagesList.length !== prevSupportLen) saveSupportMessages();
+      if (revokedSessions > 0) saveUserSessions();
+
+      res.json({ ok: true, totalUsers: usersMap.size, deletedRequests });
     } catch (err) {
       console.error('[Admin Delete User Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  app.delete('/api/admin/requests/:reqId', requireAdminAuth, async (req, res) => {
+    try {
+      const reqId = sanitizeText(req.params.reqId, 80);
+      if (!reqId || !ORDER_ID_REGEX.test(reqId)) {
+        res.status(400).json({ ok: false, error: 'Invalid request ID.' });
+        return;
+      }
+      await deleteRequestSql(reqId);
+      const existed = requestsMap.delete(reqId);
+      if (existed) saveRequests();
+      res.json({ ok: true, deleted: existed });
+    } catch (err) {
+      console.error('[Admin Delete Request Error]', err);
       res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
   });
