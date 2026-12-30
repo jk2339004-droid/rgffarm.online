@@ -9,15 +9,22 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
+  deleteField,
   doc,
+  getDoc,
   getDocFromServer,
   getDocs,
   getFirestore,
   limit,
+  onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
-  writeBatch
+  updateDoc,
+  writeBatch,
+  type Unsubscribe
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { DepositWithdrawRequest, ManagedUser } from '../types/rgf';
@@ -113,6 +120,443 @@ function safeDocId(raw: string): string {
     .replace(/[^a-zA-Z0-9_-]/g, '-')
     .replace(/-+/g, '-')
     .slice(0, 64) || `DOC-${Date.now()}`;
+}
+
+const FB_SYNC_CACHE_KEY = 'rgf_fb_synced_ids_v1';
+
+function readSyncedIdSet(): Set<string> {
+  try {
+    const raw = typeof window !== 'undefined' ? window.localStorage.getItem(FB_SYNC_CACHE_KEY) : null;
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function markIdSynced(key: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const set = readSyncedIdSet();
+    set.add(key);
+    const trimmed = Array.from(set).slice(-300);
+    window.localStorage.setItem(FB_SYNC_CACHE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function submitRegistrationToFirestore(
+  member: Pick<
+    ManagedUser,
+    'id' | 'fullName' | 'email' | 'phone' | 'activePlanId' | 'referralCode' | 'createdAt' | 'avatarLogo'
+  >,
+  source = 'web-app'
+): Promise<boolean> {
+  const memberId = safeDocId(member.id).slice(0, 40);
+  const rawName = String(member.fullName || '').trim();
+  const fullName = (rawName.length >= 2 ? rawName : 'Member').slice(0, 120);
+  if (memberId.length < 2) return false;
+
+  const cacheKey = `reg:${memberId}`;
+  if (readSyncedIdSet().has(cacheKey)) return true;
+
+  const payload: Record<string, unknown> = {
+    memberId,
+    fullName,
+    email: String(member.email || '').trim().slice(0, 160),
+    phone: String(member.phone || '+60').trim().slice(0, 40),
+    walletBalance: 0,
+    totalEarnings: 0,
+    status: 'active',
+    source: String(source || 'web-app').slice(0, 40),
+    createdAt: serverTimestamp()
+  };
+  if (member.activePlanId) payload.activePlanId = String(member.activePlanId).slice(0, 64);
+  if (member.referralCode) payload.referralCode = String(member.referralCode).slice(0, 64);
+  if (member.createdAt) payload.registeredDate = String(member.createdAt).slice(0, 64);
+  if (
+    member.avatarLogo &&
+    !String(member.avatarLogo).startsWith('data:') &&
+    String(member.avatarLogo).length <= 512
+  ) {
+    payload.avatarLogo = String(member.avatarLogo);
+  }
+
+  try {
+    await setDoc(doc(db, 'publicRegistrations', memberId), payload);
+    markIdSynced(cacheKey);
+    return true;
+  } catch {
+    // Already submitted or offline; skip quietly without blocking user flow
+    return false;
+  }
+}
+
+export async function submitPaymentRequestToFirestore(
+  reqItem: DepositWithdrawRequest,
+  userMeta?: { fullName?: string; phone?: string }
+): Promise<boolean> {
+  const requestId = safeDocId(reqItem.id).slice(0, 80);
+  const userId = safeDocId(reqItem.userId).slice(0, 40);
+  const amount = Number(reqItem.amount);
+  if (requestId.length < 4 || userId.length < 2 || !Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+    return false;
+  }
+
+  const cacheKey = `req:${requestId}`;
+  if (readSyncedIdSet().has(cacheKey)) return true;
+
+  const payload: Record<string, unknown> = {
+    requestId,
+    userId,
+    type: reqItem.type === 'withdraw' ? 'withdraw' : 'deposit',
+    amount: Number(amount.toFixed(2)),
+    method: String(reqItem.method || 'DuitNow QR').trim().slice(0, 100) || 'DuitNow QR',
+    status: 'pending',
+    hasReceipt: Boolean(reqItem.receiptImage),
+    createdAt: serverTimestamp()
+  };
+  if (reqItem.orderId) payload.orderId = String(reqItem.orderId).slice(0, 80);
+  if (userMeta?.fullName) payload.userName = String(userMeta.fullName).trim().slice(0, 120);
+  if (userMeta?.phone) payload.userPhone = String(userMeta.phone).trim().slice(0, 40);
+  if (reqItem.date) payload.dateLabel = String(reqItem.date).slice(0, 64);
+  if (reqItem.dateKey) payload.dateKey = String(reqItem.dateKey).slice(0, 20);
+  if (reqItem.reference) payload.reference = String(reqItem.reference).slice(0, 240);
+
+  try {
+    await setDoc(doc(db, 'publicPaymentRequests', requestId), payload);
+    markIdSynced(cacheKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveRequestInFirestore(
+  requestId: string,
+  status: 'approved' | 'rejected'
+): Promise<void> {
+  if (!auth.currentUser?.uid) return;
+  const safeId = safeDocId(requestId).slice(0, 80);
+  try {
+    const pubSnap = await getDoc(doc(db, 'publicPaymentRequests', safeId));
+    if (pubSnap.exists()) {
+      await updateDoc(doc(db, 'publicPaymentRequests', safeId), {
+        status,
+        updatedAt: serverTimestamp()
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `publicPaymentRequests/${safeId}`);
+  }
+  try {
+    const cloudSnap = await getDoc(doc(db, 'cloudRequests', safeId));
+    if (cloudSnap.exists()) {
+      await updateDoc(doc(db, 'cloudRequests', safeId), {
+        status,
+        updatedAt: serverTimestamp()
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `cloudRequests/${safeId}`);
+  }
+}
+
+export async function upsertSingleMemberInFirestore(m: ManagedUser): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const memberId = safeDocId(m.id);
+  const ref = doc(db, 'cloudMembers', memberId);
+
+  const mutableFields: Record<string, unknown> = {
+    fullName: (m.fullName || 'Member').slice(0, 120),
+    email: (m.email || '').slice(0, 160),
+    phone: (m.phone || '').slice(0, 40),
+    walletBalance: Math.max(0, Number(m.walletBalance) || 0),
+    totalEarnings: Math.max(0, Number(m.totalEarnings) || 0),
+    status: m.status === 'banned' ? 'banned' : 'active',
+    freeTaskUsed: Boolean(m.freeTaskUsed),
+    updatedAt: serverTimestamp()
+  };
+  if (m.activePlanId) mutableFields.activePlanId = m.activePlanId.slice(0, 64);
+  if (m.referralCode) mutableFields.referralCode = m.referralCode.slice(0, 64);
+  if (m.createdAt) mutableFields.registeredDate = String(m.createdAt).slice(0, 64);
+  if (typeof m.spinCredits === 'number') mutableFields.spinCredits = Math.max(0, m.spinCredits);
+  if (typeof m.totalSpinsUsed === 'number') mutableFields.totalSpinsUsed = Math.max(0, m.totalSpinsUsed);
+  if (m.realName) mutableFields.realName = m.realName.slice(0, 120);
+  if (typeof m.realNameVerified === 'boolean') mutableFields.realNameVerified = m.realNameVerified;
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const updatePayload: Record<string, unknown> = { ...mutableFields };
+      if (!m.activePlanId) updatePayload.activePlanId = deleteField();
+      await updateDoc(ref, updatePayload);
+    } else {
+      await setDoc(ref, {
+        memberId,
+        ...mutableFields,
+        ownerUid: uid,
+        createdAt: serverTimestamp()
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `cloudMembers/${memberId}`);
+  }
+}
+
+export async function upsertSingleRequestInFirestore(r: DepositWithdrawRequest): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const requestId = safeDocId(r.id).slice(0, 80);
+  const userId = safeDocId(r.userId).slice(0, 64);
+  const amount = Number(r.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) return;
+
+  const ref = doc(db, 'cloudRequests', requestId);
+  const mutableFields: Record<string, unknown> = {
+    userId,
+    type: r.type === 'withdraw' ? 'withdraw' : 'deposit',
+    amount,
+    method: (r.method || 'DuitNow QR').slice(0, 100),
+    status: r.status === 'approved' || r.status === 'rejected' ? r.status : 'pending',
+    updatedAt: serverTimestamp()
+  };
+  if (r.orderId) mutableFields.orderId = String(r.orderId).slice(0, 80);
+  if (r.date) mutableFields.dateLabel = String(r.date).slice(0, 64);
+  if (r.reference) mutableFields.reference = String(r.reference).slice(0, 200);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, mutableFields);
+    } else {
+      await setDoc(ref, {
+        requestId,
+        ...mutableFields,
+        ownerUid: uid,
+        createdAt: serverTimestamp()
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `cloudRequests/${requestId}`);
+  }
+}
+
+export async function deleteMemberInFirestore(memberId: string): Promise<void> {
+  if (!auth.currentUser?.uid) return;
+  const safeId = safeDocId(memberId);
+  try {
+    await deleteDoc(doc(db, 'cloudMembers', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `cloudMembers/${safeId}`);
+  }
+  try {
+    await deleteDoc(doc(db, 'publicRegistrations', safeId.slice(0, 40)));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `publicRegistrations/${safeId}`);
+  }
+}
+
+export function subscribeAdminLiveInbox(
+  callbacks: {
+    onMembers: (members: ManagedUser[]) => void;
+    onRequests: (reqs: DepositWithdrawRequest[]) => void;
+    onError?: (err: unknown) => void;
+  }
+): () => void {
+  if (!auth.currentUser?.uid) return () => {};
+  const unsubs: Unsubscribe[] = [];
+
+  try {
+    const qPubRegs = query(
+      collection(db, 'publicRegistrations'),
+      orderBy('createdAt', 'desc'),
+      limit(500)
+    );
+    unsubs.push(
+      onSnapshot(
+        qPubRegs,
+        (snap) => {
+          const members: ManagedUser[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            members.push({
+              id: String(d.memberId || docSnap.id),
+              fullName: String(d.fullName || 'Member'),
+              email: String(d.email || ''),
+              phone: String(d.phone || '+60'),
+              walletBalance: 0,
+              totalEarnings: 0,
+              activePlanId: d.activePlanId ? String(d.activePlanId) : null,
+              status: 'active',
+              createdAt: String(d.registeredDate || 'Cloud Registered'),
+              referralCode: d.referralCode ? String(d.referralCode) : undefined,
+              avatarLogo: d.avatarLogo ? String(d.avatarLogo) : undefined,
+              spinCredits: 0,
+              totalSpinsUsed: 0,
+              freeTaskUsed: false
+            });
+          });
+          if (members.length > 0) callbacks.onMembers(members);
+        },
+        (error) => {
+          callbacks.onError?.(error);
+          try {
+            handleFirestoreError(error, OperationType.LIST, 'publicRegistrations');
+          } catch {
+            // logged cleanly
+          }
+        }
+      )
+    );
+  } catch (err) {
+    callbacks.onError?.(err);
+  }
+
+  try {
+    const qPubReqs = query(
+      collection(db, 'publicPaymentRequests'),
+      orderBy('createdAt', 'desc'),
+      limit(500)
+    );
+    unsubs.push(
+      onSnapshot(
+        qPubReqs,
+        (snap) => {
+          const reqs: DepositWithdrawRequest[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            reqs.push({
+              id: String(d.requestId || docSnap.id),
+              orderId: d.orderId ? String(d.orderId) : undefined,
+              userId: String(d.userId || ''),
+              type: d.type === 'withdraw' ? 'withdraw' : 'deposit',
+              amount: Number(d.amount) || 0,
+              method: String(d.method || 'DuitNow QR'),
+              status:
+                d.status === 'approved' || d.status === 'rejected' ? d.status : 'pending',
+              date: String(d.dateLabel || ''),
+              dateKey: d.dateKey ? String(d.dateKey) : undefined,
+              reference: d.reference ? String(d.reference) : undefined
+            });
+          });
+          if (reqs.length > 0) callbacks.onRequests(reqs);
+        },
+        (error) => {
+          callbacks.onError?.(error);
+          try {
+            handleFirestoreError(error, OperationType.LIST, 'publicPaymentRequests');
+          } catch {
+            // logged cleanly
+          }
+        }
+      )
+    );
+  } catch (err) {
+    callbacks.onError?.(err);
+  }
+
+  try {
+    const qMembers = query(
+      collection(db, 'cloudMembers'),
+      orderBy('createdAt', 'desc'),
+      limit(500)
+    );
+    unsubs.push(
+      onSnapshot(
+        qMembers,
+        (snap) => {
+          const members: ManagedUser[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            members.push({
+              id: String(d.memberId || docSnap.id),
+              fullName: String(d.fullName || 'Member'),
+              email: String(d.email || ''),
+              phone: String(d.phone || '+60'),
+              walletBalance: Number(d.walletBalance) || 0,
+              totalEarnings: Number(d.totalEarnings) || 0,
+              activePlanId: d.activePlanId ? String(d.activePlanId) : null,
+              status: d.status === 'banned' ? 'banned' : 'active',
+              createdAt: String(d.registeredDate || 'Cloud Backup'),
+              referralCode: d.referralCode ? String(d.referralCode) : undefined,
+              spinCredits: typeof d.spinCredits === 'number' ? d.spinCredits : 0,
+              totalSpinsUsed: typeof d.totalSpinsUsed === 'number' ? d.totalSpinsUsed : 0,
+              freeTaskUsed: Boolean(d.freeTaskUsed),
+              realName: d.realName ? String(d.realName) : undefined,
+              realNameVerified: Boolean(d.realNameVerified)
+            });
+          });
+          if (members.length > 0) callbacks.onMembers(members);
+        },
+        (error) => {
+          callbacks.onError?.(error);
+          try {
+            handleFirestoreError(error, OperationType.LIST, 'cloudMembers');
+          } catch {
+            // logged cleanly
+          }
+        }
+      )
+    );
+  } catch (err) {
+    callbacks.onError?.(err);
+  }
+
+  try {
+    const qCloudReqs = query(
+      collection(db, 'cloudRequests'),
+      orderBy('createdAt', 'desc'),
+      limit(500)
+    );
+    unsubs.push(
+      onSnapshot(
+        qCloudReqs,
+        (snap) => {
+          const reqs: DepositWithdrawRequest[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            reqs.push({
+              id: String(d.requestId || docSnap.id),
+              orderId: d.orderId ? String(d.orderId) : undefined,
+              userId: String(d.userId || ''),
+              type: d.type === 'withdraw' ? 'withdraw' : 'deposit',
+              amount: Number(d.amount) || 0,
+              method: String(d.method || 'DuitNow QR'),
+              status:
+                d.status === 'approved' || d.status === 'rejected' ? d.status : 'pending',
+              date: String(d.dateLabel || ''),
+              reference: d.reference ? String(d.reference) : undefined
+            });
+          });
+          if (reqs.length > 0) callbacks.onRequests(reqs);
+        },
+        (error) => {
+          callbacks.onError?.(error);
+          try {
+            handleFirestoreError(error, OperationType.LIST, 'cloudRequests');
+          } catch {
+            // logged cleanly
+          }
+        }
+      )
+    );
+  } catch (err) {
+    callbacks.onError?.(err);
+  }
+
+  return () => {
+    for (const u of unsubs) {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    }
+  };
 }
 
 export async function backupAllUsersToFirestore(
@@ -252,13 +696,45 @@ export async function restoreUsersFromFirestore(): Promise<{
     throw new Error('Sign in with Google Admin first to restore from Firebase Cloud.');
   }
 
-  const members: ManagedUser[] = [];
+  const membersMap = new Map<string, ManagedUser>();
   try {
-    const snap = await getDocs(query(collection(db, 'cloudMembers'), limit(500)));
+    const snap = await getDocs(
+      query(collection(db, 'publicRegistrations'), orderBy('createdAt', 'desc'), limit(500))
+    );
     snap.forEach((docSnap) => {
       const d = docSnap.data();
-      members.push({
-        id: String(d.memberId || docSnap.id),
+      const id = String(d.memberId || docSnap.id);
+      membersMap.set(id, {
+        id,
+        fullName: String(d.fullName || 'Member'),
+        email: String(d.email || ''),
+        phone: String(d.phone || '+60'),
+        walletBalance: 0,
+        totalEarnings: 0,
+        activePlanId: d.activePlanId ? String(d.activePlanId) : null,
+        status: 'active',
+        createdAt: String(d.registeredDate || 'Cloud Registered'),
+        referralCode: d.referralCode ? String(d.referralCode) : undefined,
+        avatarLogo: d.avatarLogo ? String(d.avatarLogo) : undefined,
+        spinCredits: 0,
+        totalSpinsUsed: 0,
+        freeTaskUsed: false
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'publicRegistrations');
+  }
+
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'cloudMembers'), orderBy('createdAt', 'desc'), limit(500))
+    );
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const id = String(d.memberId || docSnap.id);
+      membersMap.set(id, {
+        ...(membersMap.get(id) || {}),
+        id,
         fullName: String(d.fullName || 'Member'),
         email: String(d.email || ''),
         phone: String(d.phone || '+60'),
@@ -279,13 +755,42 @@ export async function restoreUsersFromFirestore(): Promise<{
     handleFirestoreError(error, OperationType.LIST, 'cloudMembers');
   }
 
-  const requests: DepositWithdrawRequest[] = [];
+  const reqsMap = new Map<string, DepositWithdrawRequest>();
   try {
-    const snap = await getDocs(query(collection(db, 'cloudRequests'), limit(500)));
+    const snap = await getDocs(
+      query(collection(db, 'publicPaymentRequests'), orderBy('createdAt', 'desc'), limit(500))
+    );
     snap.forEach((docSnap) => {
       const d = docSnap.data();
-      requests.push({
-        id: String(d.requestId || docSnap.id),
+      const id = String(d.requestId || docSnap.id);
+      reqsMap.set(id, {
+        id,
+        orderId: d.orderId ? String(d.orderId) : undefined,
+        userId: String(d.userId || ''),
+        type: d.type === 'withdraw' ? 'withdraw' : 'deposit',
+        amount: Number(d.amount) || 0,
+        method: String(d.method || 'DuitNow QR'),
+        status:
+          d.status === 'approved' || d.status === 'rejected' ? d.status : 'pending',
+        date: String(d.dateLabel || ''),
+        dateKey: d.dateKey ? String(d.dateKey) : undefined,
+        reference: d.reference ? String(d.reference) : undefined
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'publicPaymentRequests');
+  }
+
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'cloudRequests'), orderBy('createdAt', 'desc'), limit(500))
+    );
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const id = String(d.requestId || docSnap.id);
+      reqsMap.set(id, {
+        ...(reqsMap.get(id) || {}),
+        id,
         orderId: d.orderId ? String(d.orderId) : undefined,
         userId: String(d.userId || ''),
         type: d.type === 'withdraw' ? 'withdraw' : 'deposit',
@@ -301,5 +806,8 @@ export async function restoreUsersFromFirestore(): Promise<{
     handleFirestoreError(error, OperationType.LIST, 'cloudRequests');
   }
 
-  return { members, requests };
+  return {
+    members: Array.from(membersMap.values()),
+    requests: Array.from(reqsMap.values())
+  };
 }

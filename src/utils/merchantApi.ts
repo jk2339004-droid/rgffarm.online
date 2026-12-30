@@ -141,7 +141,7 @@ export async function fetchMerchantAdminStatus(
 ): Promise<MerchantAdminStatus | null> {
   try {
     const headers: Record<string, string> = { 'X-Requested-With': 'RGF-Admin' };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/payments/admin/status', {
       headers,
       credentials: 'same-origin',
@@ -207,7 +207,7 @@ export async function changeMerchantAdminPassword(
       'Content-Type': 'application/json',
       'X-Requested-With': 'RGF-Admin',
     };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/payments/admin/change-password', {
       method: 'POST',
       credentials: 'same-origin',
@@ -224,7 +224,7 @@ export async function changeMerchantAdminPassword(
 export async function logoutMerchantAdmin(token?: string | null): Promise<void> {
   try {
     const headers: Record<string, string> = { 'X-Requested-With': 'RGF-Admin' };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     await fetch('/api/payments/admin/logout', {
       method: 'POST',
       credentials: 'same-origin',
@@ -240,7 +240,7 @@ export async function fetchAdminServerOrders(
 ): Promise<{ ok: boolean; orders?: ServerMerchantOrder[]; error?: string }> {
   try {
     const headers: Record<string, string> = { 'X-Requested-With': 'RGF-Admin' };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/payments/orders', {
       headers,
       credentials: 'same-origin',
@@ -257,7 +257,7 @@ export async function approveAdminServerOrder(
 ): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string }> {
   try {
     const headers: Record<string, string> = { 'X-Requested-With': 'RGF-Admin' };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     const res = await fetch(
       `/api/payments/admin/orders/${encodeURIComponent(orderId)}/approve`,
       {
@@ -278,7 +278,7 @@ export async function rejectAdminServerOrder(
 ): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string }> {
   try {
     const headers: Record<string, string> = { 'X-Requested-With': 'RGF-Admin' };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     const res = await fetch(
       `/api/payments/admin/orders/${encodeURIComponent(orderId)}/reject`,
       {

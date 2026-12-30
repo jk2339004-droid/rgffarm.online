@@ -37,7 +37,7 @@ function buildAdminHeaders(adminToken: string | null): HeadersInit {
     'Content-Type': 'application/json',
     'X-Requested-With': 'rgf-admin'
   };
-  if (adminToken) {
+  if (adminToken && adminToken !== 'cookie-session') {
     headers.Authorization = `Bearer ${adminToken}`;
   }
   return headers;
@@ -70,6 +70,7 @@ export async function registerUserOnServer(payload: {
   user?: ManagedUser;
   token?: string;
   error?: string;
+  code?: string;
   status?: number;
   backendUnavailable?: boolean;
 }> {
@@ -100,6 +101,7 @@ export async function registerUserOnServer(payload: {
       user: data?.user,
       token: data?.token,
       error: data?.error,
+      code: data?.code,
       status: res.status,
       backendUnavailable: isProxyErr && !data?.error
     };
@@ -140,15 +142,41 @@ export async function loginUserOnServer(
     if (data?.token) {
       setStoredUserSessionToken(String(data.token));
     }
+    const isProxyErr = res.status === 405 || res.status === 502 || res.status === 503 || res.status === 504;
     return {
       ok: Boolean(res.ok && data?.ok),
       user: data?.user,
       token: data?.token,
       error: data?.error,
-      status: res.status
+      status: res.status,
+      backendUnavailable: isProxyErr && !data?.error
     };
   } catch {
     return { ok: false, backendUnavailable: true, error: 'Network error during sign in.' };
+  }
+}
+
+export async function changeUserPasswordOnServer(
+  currentPassword: string,
+  newPassword: string
+): Promise<{ ok: boolean; error?: string; status?: number }> {
+  if (!getStoredUserSessionToken()) return { ok: true };
+  try {
+    const res = await fetch('/api/users/change-password', {
+      method: 'POST',
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: true };
+    }
+    const data = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data?.ok), error: data?.error, status: res.status };
+  } catch {
+    return { ok: true };
   }
 }
 

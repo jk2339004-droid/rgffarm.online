@@ -76,8 +76,25 @@ import {
   safeStorageSetString,
   safeStorageRemove
 } from './utils/safeRuntime';
-import { logoutMerchantAdmin } from './utils/merchantApi';
 import {
+  claimMerchantAdminPassword,
+  fetchMerchantAdminStatus,
+  loginMerchantAdmin,
+  logoutMerchantAdmin
+} from './utils/merchantApi';
+import {
+  deleteMemberInFirestore,
+  resolveRequestInFirestore,
+  signInFirebaseAdminWithGoogle,
+  submitPaymentRequestToFirestore,
+  submitRegistrationToFirestore,
+  subscribeAdminLiveInbox,
+  subscribeFirebaseAdminAuth,
+  upsertSingleMemberInFirestore,
+  upsertSingleRequestInFirestore
+} from './lib/firebase';
+import {
+  changeUserPasswordOnServer,
   clearAdminSupportChatOnServer,
   deleteAdminUserOnServer,
   fetchAdminAppContent,
@@ -172,6 +189,7 @@ import { getClosedDayStatus, getMalaysiaDateKey, hasWithdrawnToday } from './uti
 
 const STORAGE_KEY = 'rgf_royal_goat_farm_state_v2';
 const ADMIN_UI_OPEN_KEY = 'rgf_admin_ui_open_v1';
+const ADMIN_SERVER_TOKEN_KEY = 'rgf_admin_server_token_v1';
 const SYNC_CHANNEL_NAME = 'rgf_live_support_sync';
 
 function isAdminDomainRoute(): boolean {
@@ -212,6 +230,28 @@ function formatValidDate(ts: number): string {
     month: 'short',
     year: 'numeric'
   });
+}
+
+function normalizePhoneDigits(raw: string): string {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('60') && digits.length >= 10) return digits.slice(2);
+  if (digits.startsWith('0') && digits.length >= 9) return digits.slice(1);
+  return digits;
+}
+
+function phoneNumbersMatch(a: string, b: string): boolean {
+  const rawA = String(a || '').replace(/[^0-9]/g, '');
+  const rawB = String(b || '').replace(/[^0-9]/g, '');
+  if (rawA.length < 6 || rawB.length < 6) return false;
+  if (rawA === rawB) return true;
+  const normA = normalizePhoneDigits(rawA);
+  const normB = normalizePhoneDigits(rawB);
+  return Boolean(normA.length >= 6 && normA === normB);
+}
+
+function normalizeMemberIdInput(raw: string): string {
+  return String(raw || '').trim().replace(/\s+/g, '-').toLowerCase();
 }
 
 function getPlanValidityDays(tier: InvestmentTier): number {
@@ -830,8 +870,16 @@ export default function App() {
   const [adminPasscodeInput, setAdminPasscodeInput] = useState<string>('');
   const [showLoginPass, setShowLoginPass] = useState<boolean>(false);
   const [adminLoginError, setAdminLoginError] = useState<string>('');
-  // Memory-only Bearer token for backend merchant payment admin actions (never stored in localStorage)
-  const [merchantAdminToken, setMerchantAdminToken] = useState<string | null>(null);
+  // Memory & sessionStorage Bearer token for backend merchant payment admin actions
+  const [merchantAdminToken, setMerchantAdminToken] = useState<string | null>(() => {
+    try {
+      return typeof window !== 'undefined' ? sessionStorage.getItem(ADMIN_SERVER_TOKEN_KEY) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [fbAdminEmail, setFbAdminEmail] = useState<string | null>(null);
+  const [fbSyncConnecting, setFbSyncConnecting] = useState<boolean>(false);
   const [serverUserIds, setServerUserIds] = useState<string[]>([]);
   const [serverUserCount, setServerUserCount] = useState<number | null>(null);
   const [serverSyncing, setServerSyncing] = useState<boolean>(false);
@@ -1456,6 +1504,19 @@ export default function App() {
         setServerUserIds((prev) => Array.from(new Set([...res.userIds!, ...prev])));
       }
     });
+
+    // Also push locally stored users & pending requests to Firebase Live Inbox so
+    // users on static preview links or offline/different domains still appear in Admin!
+    for (const u of realLocalUsers.slice(0, 50)) {
+      void submitRegistrationToFirestore(u, 'local-auto-sync');
+    }
+    for (const reqItem of pendingLocalRequests.slice(0, 50)) {
+      const owner = realLocalUsers.find((u) => u.id === reqItem.userId);
+      void submitPaymentRequestToFirestore(reqItem, {
+        fullName: owner?.fullName,
+        phone: owner?.phone
+      });
+    }
   }, [
     adminOpen,
     managedUsers,
@@ -1815,6 +1876,149 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [adminOpen, merchantAdminToken, handleRefreshServerUsers]);
 
+  // Verify/restore existing Server Admin cookie session on mount/reload when adminOpen is true
+  useEffect(() => {
+    if (!adminOpen) return;
+    let cancelled = false;
+    const syncCookieStatus = async () => {
+      const st = await fetchMerchantAdminStatus(merchantAdminToken);
+      if (cancelled || !st) return;
+      if (st.authenticated && !merchantAdminToken) {
+        setMerchantAdminToken('cookie-session');
+      } else if (!st.authenticated && merchantAdminToken === 'cookie-session') {
+        setMerchantAdminToken(null);
+      }
+    };
+    void syncCookieStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, [adminOpen, merchantAdminToken]);
+
+  // Track Firebase Admin Google Sign-In state for live multi-device inbox
+  useEffect(() => {
+    const unsub = subscribeFirebaseAdminAuth((u) => {
+      setFbAdminEmail(u ? u.email || u.displayName || 'Admin Connected' : null);
+    });
+    return () => unsub();
+  }, []);
+
+  const handleConnectFirebaseAdmin = React.useCallback(async () => {
+    setFbSyncConnecting(true);
+    try {
+      const u = await signInFirebaseAdminWithGoogle();
+      showToast(`Google Cloud Live Sync connected (${u.email || 'Admin'})!`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('popup-closed-by-user')) {
+        showToast('Google Sign-In popup closed. Tap Connect again to enable live sync.');
+      } else {
+        showToast('Sign in with Admin Google account (jk2339004@gmail.com) to sync live.');
+      }
+    } finally {
+      setFbSyncConnecting(false);
+    }
+  }, []);
+
+  const merchantAdminTokenRef = React.useRef<string | null>(merchantAdminToken);
+  const serverUserIdsRef = React.useRef<string[]>(serverUserIds);
+  useEffect(() => {
+    merchantAdminTokenRef.current = merchantAdminToken;
+  }, [merchantAdminToken]);
+  useEffect(() => {
+    serverUserIdsRef.current = serverUserIds;
+  }, [serverUserIds]);
+
+  // Subscribe to Firebase Firestore live inbox when Admin is signed into Google Cloud
+  useEffect(() => {
+    if (!adminOpen || !fbAdminEmail) return;
+    const unsub = subscribeAdminLiveInbox({
+      onMembers: (cloudMembers) => {
+        if (!Array.isArray(cloudMembers) || cloudMembers.length === 0) return;
+        setManagedUsers((prev) => {
+          const map = new Map<string, ManagedUser>();
+          for (const u of prev) {
+            if (u?.id) map.set(u.id, u);
+          }
+          for (const cm of cloudMembers) {
+            if (!cm?.id) continue;
+            const existing = map.get(cm.id);
+            if (!existing) {
+              map.set(cm.id, cm);
+            } else {
+              // Additive merge: never overwrite existing non-zero wallet/plan with 0 from publicRegistrations
+              map.set(cm.id, {
+                ...existing,
+                fullName: existing.fullName && existing.fullName !== 'Member' ? existing.fullName : cm.fullName,
+                email: existing.email || cm.email,
+                phone: existing.phone && existing.phone !== '+60' ? existing.phone : cm.phone,
+                walletBalance: Math.max(Number(existing.walletBalance) || 0, Number(cm.walletBalance) || 0),
+                totalEarnings: Math.max(Number(existing.totalEarnings) || 0, Number(cm.totalEarnings) || 0),
+                activePlanId: existing.activePlanId || cm.activePlanId || null,
+                referralCode: existing.referralCode || cm.referralCode,
+                avatarLogo: existing.avatarLogo || cm.avatarLogo,
+                realName: existing.realName || cm.realName,
+                realNameVerified: existing.realNameVerified || cm.realNameVerified
+              });
+            }
+          }
+          return Array.from(map.values());
+        });
+        const tok = merchantAdminTokenRef.current;
+        if (tok) {
+          const knownIds = serverUserIdsRef.current;
+          const missingOnServer = cloudMembers.filter((cm) => !knownIds.includes(cm.id));
+          if (missingOnServer.length > 0) {
+            void importAdminUsersToServer(tok, missingOnServer, []).then(() => {
+              setServerUserIds((prev) =>
+                Array.from(new Set([...prev, ...missingOnServer.map((m) => m.id)]))
+              );
+            });
+          }
+        }
+      },
+      onRequests: (cloudReqs) => {
+        if (!Array.isArray(cloudReqs) || cloudReqs.length === 0) return;
+        setRequests((prev) => {
+          const map = new Map<string, DepositWithdrawRequest>();
+          for (const r of prev) {
+            if (r?.id) map.set(r.id, r);
+          }
+          for (const cr of cloudReqs) {
+            if (!cr?.id) continue;
+            const existing = map.get(cr.id);
+            if (!existing) {
+              map.set(cr.id, cr);
+            } else {
+              // Keep resolved status if either side is already approved/rejected
+              const resolvedStatus =
+                existing.status !== 'pending'
+                  ? existing.status
+                  : cr.status !== 'pending'
+                  ? cr.status
+                  : 'pending';
+              map.set(cr.id, {
+                ...existing,
+                ...cr,
+                status: resolvedStatus,
+                receiptImage: existing.receiptImage || cr.receiptImage
+              });
+            }
+          }
+          return Array.from(map.values());
+        });
+        const tok = merchantAdminTokenRef.current;
+        if (tok) {
+          void importAdminUsersToServer(tok, [], cloudReqs);
+        }
+      },
+      onError: () => {
+        showToast('Cloud permission notice: Ensure you signed in with jk2339004@gmail.com.');
+      }
+    });
+    return () => unsub();
+  }, [adminOpen, fbAdminEmail]);
+
   // Cross-tab real-time sync for Live Support Chat & Admin actions
   useEffect(() => {
     let channel: BroadcastChannel | null = null;
@@ -2170,17 +2374,78 @@ export default function App() {
 
   const handleDownloadAppClick = async () => {
     if (isInstalled) {
-      showToast('RGF Royal Goat Farm PWA is already installed on your device!');
+      showToast('RGF Royal Goat Farm App is already installed on your device!');
       return;
     }
     if (isInstallable) {
       const outcome = await triggerPwaInstall();
       if (outcome === 'accepted') {
-        showToast('Installing RGF Royal Goat Farm PWA app!');
+        showToast('Installing RGF Royal Goat Farm App!');
         return;
       }
     }
     setActiveModal('download');
+  };
+
+  const handleCopyAppLink = async () => {
+    const shareUrl =
+      typeof window !== 'undefined' ? window.location.origin : 'https://rgf-royal-goat-farm.app';
+    try {
+      await navigator.clipboard?.writeText(shareUrl);
+      showToast('App link copied! Paste in Chrome (Android) or Safari (iPhone) to install.');
+    } catch {
+      showToast(`Open in browser: ${shareUrl}`);
+    }
+  };
+
+  const handleDownloadAppLauncher = () => {
+    if (typeof window === 'undefined') return;
+    const appOrigin = window.location.origin;
+    const brandName = siteConfig.brandName || 'RGF Royal Goat Farm';
+    const iconUrl = `${appOrigin}/pwa-192x192.png`;
+    const safeLauncherHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#14532d" />
+  <title>${brandName.replace(/[<>&"]/g, '')} App</title>
+  <link rel="icon" href="${iconUrl}" />
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#14532d;color:#fff;font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:24px}
+    .card{max-width:340px;width:100%;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.22);border-radius:24px;padding:28px 20px}
+    img{width:76px;height:76px;border-radius:20px;border:2px solid #86efac;object-fit:cover;margin-bottom:14px}
+    h1{font-size:18px;margin:0 0 8px}
+    p{font-size:13px;opacity:.9;margin:0 0 18px;line-height:1.45}
+    a{display:inline-block;background:#fff;color:#14532d;text-decoration:none;font-weight:800;font-size:14px;padding:12px 22px;border-radius:14px}
+  </style>
+  <script>setTimeout(function(){window.location.replace(${JSON.stringify(appOrigin + '/?install=1')});},250);</script>
+</head>
+<body>
+  <div class="card">
+    <img src="${iconUrl}" alt="RGF App" />
+    <h1>${brandName.replace(/[<>&"]/g, '')}</h1>
+    <p>Opening Official Web App...</p>
+    <a href="${appOrigin}/?install=1">Launch App Now</a>
+  </div>
+</body>
+</html>`;
+    try {
+      const blob = new Blob([safeLauncherHtml], { type: 'text/html;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = 'RGF-Royal-Goat-Farm-App.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+      showToast('App Launcher downloaded! Open RGF-Royal-Goat-Farm-App.html from Downloads.');
+    } catch {
+      showToast('Tap your browser menu (⋮) -> Install App to add to Home Screen.');
+    }
   };
 
   const showToast = (msg: string) => {
@@ -2937,21 +3202,29 @@ export default function App() {
     showToast('Profile & email settings saved!');
   };
 
-  const handleChangeLoginPassword = (e: React.FormEvent) => {
+  const handleChangeLoginPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (currentLoginPass !== userProfile.loginPassword) {
       showToast('Current login password is incorrect.');
       return;
     }
-    if (newLoginPass.trim().length < 6) {
-      showToast('New login password must be at least 6 characters.');
+    if (newLoginPass.trim().length < 4) {
+      showToast('New login password must be at least 4 characters.');
       return;
     }
     if (newLoginPass !== confirmLoginPass) {
       showToast('New login passwords do not match.');
       return;
     }
+    const srvPassRes = await changeUserPasswordOnServer(currentLoginPass, newLoginPass);
+    if (!srvPassRes.ok) {
+      showToast(srvPassRes.error || 'Could not update password on server.');
+      return;
+    }
     setUserProfile((prev) => ({ ...prev, loginPassword: newLoginPass }));
+    setManagedUsers((prev) =>
+      prev.map((u) => (u.id === userProfile.memberId ? { ...u, loginPassword: newLoginPass } : u))
+    );
     setCurrentLoginPass('');
     setNewLoginPass('');
     setConfirmLoginPass('');
@@ -3198,7 +3471,7 @@ export default function App() {
       return;
     }
 
-    const reqId = `REQ-${Date.now()}`;
+    const reqId = `REQ-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
     const payoutRef = `${activeBoundAcc?.bankName || methodLabel} · ${holderName} · ${accountNum}`;
     const newWithdrawReq: DepositWithdrawRequest = {
       id: reqId,
@@ -3215,6 +3488,10 @@ export default function App() {
     const nextWithdrawReqs = [newWithdrawReq, ...requests];
     setRequests(nextWithdrawReqs);
     void saveRequestToServer(newWithdrawReq);
+    void submitPaymentRequestToFirestore(newWithdrawReq, {
+      fullName: userProfile.fullName,
+      phone: userProfile.phone
+    });
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
@@ -3263,7 +3540,7 @@ export default function App() {
       hour: '2-digit',
       minute: '2-digit'
     });
-    const reqId = `REQ-${Date.now()}`;
+    const reqId = `REQ-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
     const mustWaitApproval = mode === 'pending' || siteConfig.requireDepositApproval;
 
     if (mustWaitApproval) {
@@ -3282,6 +3559,10 @@ export default function App() {
       const nextReqs = [nextReq, ...requests];
       setRequests(nextReqs);
       void saveRequestToServer(nextReq);
+      void submitPaymentRequestToFirestore(nextReq, {
+        fullName: userProfile.fullName,
+        phone: userProfile.phone
+      });
       setTransactions((prev) => [
         {
           id: reqId,
@@ -3501,16 +3782,20 @@ export default function App() {
     if (req.type === 'deposit' && req.orderId) {
       void approveAdminServerOrder(merchantAdminToken, req.orderId);
     }
+    void resolveRequestInFirestore(reqId, 'approved');
+    if (fbAdminEmail) {
+      void upsertSingleRequestInFirestore({ ...req, status: 'approved' }).catch(() => {});
+    }
     if (merchantAdminToken) {
       void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'approved').then((res) => {
         if (res.ok) {
           void handleRefreshServerUsers(true);
-        } else {
+        } else if (!fbAdminEmail) {
           showToast(res.error || 'Warning: Server sync failed. Refresh & retry approval.');
         }
       });
-    } else {
-      showToast('Unlock Server Admin passcode first inside Users & Finance so approvals sync to user phones!');
+    } else if (!fbAdminEmail) {
+      showToast('Connect Google Cloud Sync or Server Admin so approvals sync to user phones!');
     }
 
     const nextReqs = requests.map((r) =>
@@ -3529,6 +3814,10 @@ export default function App() {
         updatedBal = Number((walletBalance + req.amount).toFixed(2));
         setWalletBalance(updatedBal);
         setHasDeposited(true);
+        const target = managedUsers.find((u) => u.id === req.userId);
+        if (fbAdminEmail && target) {
+          void upsertSingleMemberInFirestore({ ...target, walletBalance: updatedBal }).catch(() => {});
+        }
       } else {
         const target = managedUsers.find((u) => u.id === req.userId);
         updatedBal = target ? Number((target.walletBalance + req.amount).toFixed(2)) : undefined;
@@ -3539,6 +3828,9 @@ export default function App() {
               : u
           )
         );
+        if (fbAdminEmail && target && updatedBal !== undefined) {
+          void upsertSingleMemberInFirestore({ ...target, walletBalance: updatedBal }).catch(() => {});
+        }
       }
       try {
         if (typeof BroadcastChannel !== 'undefined') {
@@ -3568,16 +3860,20 @@ export default function App() {
     if (req.type === 'deposit' && req.orderId) {
       void rejectAdminServerOrder(merchantAdminToken, req.orderId);
     }
+    void resolveRequestInFirestore(reqId, 'rejected');
+    if (fbAdminEmail) {
+      void upsertSingleRequestInFirestore({ ...req, status: 'rejected' }).catch(() => {});
+    }
     if (merchantAdminToken) {
       void resolveAdminRequestOnServer(merchantAdminToken, reqId, 'rejected').then((res) => {
         if (res.ok) {
           void handleRefreshServerUsers(true);
-        } else {
+        } else if (!fbAdminEmail) {
           showToast(res.error || 'Warning: Server sync failed. Refresh & retry rejection.');
         }
       });
-    } else {
-      showToast('Unlock Server Admin passcode first inside Users & Finance so rejections sync to user phones!');
+    } else if (!fbAdminEmail) {
+      showToast('Connect Google Cloud Sync or Server Admin so rejections sync to user phones!');
     }
 
     const nextReqs = requests.map((r) =>
@@ -3590,8 +3886,14 @@ export default function App() {
 
     if (req.type === 'withdraw') {
       if (req.userId === userProfile.memberId && !activeUserDeleted) {
-        setWalletBalance((prev) => Number((prev + req.amount).toFixed(2)));
+        const refundedBal = Number((walletBalance + req.amount).toFixed(2));
+        setWalletBalance(refundedBal);
+        const target = managedUsers.find((u) => u.id === req.userId);
+        if (fbAdminEmail && target) {
+          void upsertSingleMemberInFirestore({ ...target, walletBalance: refundedBal }).catch(() => {});
+        }
       } else {
+        const target = managedUsers.find((u) => u.id === req.userId);
         setManagedUsers((prev) =>
           prev.map((u) =>
             u.id === req.userId
@@ -3599,6 +3901,12 @@ export default function App() {
               : u
           )
         );
+        if (fbAdminEmail && target) {
+          void upsertSingleMemberInFirestore({
+            ...target,
+            walletBalance: Number((target.walletBalance + req.amount).toFixed(2))
+          }).catch(() => {});
+        }
       }
     }
     try {
@@ -3667,7 +3975,11 @@ export default function App() {
         if (merchantAdminToken) {
           void patchAdminUserOnServer(merchantAdminToken, uid, { walletBalance: nextBalance });
         }
-        return { ...u, walletBalance: nextBalance };
+        const updatedUser = { ...u, walletBalance: nextBalance };
+        if (fbAdminEmail) {
+          void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+        }
+        return updatedUser;
       })
     );
     showToast(
@@ -3693,11 +4005,15 @@ export default function App() {
             banReason: nextBanReason || ''
           });
         }
-        return {
+        const updatedUser = {
           ...u,
           status: nextStatus,
           banReason: nextBanReason
         };
+        if (fbAdminEmail) {
+          void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+        }
+        return updatedUser;
       })
     );
     showToast(
@@ -3712,6 +4028,9 @@ export default function App() {
     if (merchantAdminToken) {
       void deleteAdminUserOnServer(merchantAdminToken, userId);
       setServerUserIds((prev) => prev.filter((id) => id !== userId));
+    }
+    if (fbAdminEmail) {
+      void deleteMemberInFirestore(userId).catch(() => {});
     }
     setSupportMessages((prev) => {
       const next = prev.filter((m) => (m.userId || userProfile.memberId) !== userId);
@@ -3770,6 +4089,9 @@ export default function App() {
         }
       });
     }
+    if (fbAdminEmail) {
+      void upsertSingleMemberInFirestore(newUser).catch(() => {});
+    }
     const welcomeMsg: SupportChatMessage = {
       id: `msg-${Date.now()}`,
       userId: newId,
@@ -3792,7 +4114,7 @@ export default function App() {
     setManagedUsers((prev) =>
       prev.map((u) => {
         if (u.id !== userId) return u;
-        return {
+        const updatedUser: ManagedUser = {
           ...u,
           fullName: patch.fullName,
           email: patch.email,
@@ -3811,6 +4133,10 @@ export default function App() {
           spinCredits: patch.spinCredits,
           totalSpinsUsed: patch.totalSpinsUsed
         };
+        if (fbAdminEmail) {
+          void upsertSingleMemberInFirestore(updatedUser).catch(() => {});
+        }
+        return updatedUser;
       })
     );
 
@@ -4597,13 +4923,51 @@ export default function App() {
     }
   };
 
-  const handleUnlockAdmin = (e: React.FormEvent) => {
+  const handleUnlockAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const emailMatches =
-      adminEmailInput.trim().toLowerCase() === siteConfig.adminEmail.trim().toLowerCase();
-    const passMatches = adminPasscodeInput.trim() === siteConfig.adminPasscode;
+    const enteredEmail = adminEmailInput.trim().toLowerCase();
+    const enteredPass = adminPasscodeInput.trim();
+    const emailMatches = enteredEmail === siteConfig.adminEmail.trim().toLowerCase();
+    const localPassMatches = enteredPass === siteConfig.adminPasscode;
 
-    if (emailMatches && passMatches) {
+    if (!emailMatches) {
+      setAdminLoginError('Invalid admin email or password.');
+      return;
+    }
+
+    // Also authenticate against backend Server Admin session automatically so live users/requests load immediately
+    let resolvedServerToken: string | null = null;
+    let serverAuthSucceeded = false;
+    const st = await fetchMerchantAdminStatus();
+    if (st) {
+      if (!st.claimed && enteredPass.length >= 4 && localPassMatches) {
+        const claimRes = await claimMerchantAdminPassword(enteredPass);
+        if (claimRes.ok && claimRes.token) {
+          resolvedServerToken = claimRes.token;
+          serverAuthSucceeded = true;
+        }
+      } else if (enteredPass.length >= 4) {
+        const loginRes = await loginMerchantAdmin(enteredPass);
+        if (loginRes.ok && loginRes.token) {
+          resolvedServerToken = loginRes.token;
+          serverAuthSucceeded = true;
+        }
+      }
+      if (!resolvedServerToken && st.authenticated && localPassMatches) {
+        resolvedServerToken = 'cookie-session';
+        serverAuthSucceeded = true;
+      }
+    }
+
+    if (localPassMatches || serverAuthSucceeded) {
+      if (resolvedServerToken) {
+        setMerchantAdminToken(resolvedServerToken);
+        try {
+          sessionStorage.setItem(ADMIN_SERVER_TOKEN_KEY, resolvedServerToken);
+        } catch {
+          // ignore storage errors
+        }
+      }
       safeStorageSetString(ADMIN_UI_OPEN_KEY, '1');
       setAdminOpen(true);
       setShowAdminLoginModal(false);
@@ -4654,32 +5018,52 @@ export default function App() {
     setFreeTaskUsed(Boolean(target.freeTaskUsed));
     setIsAuthenticated(true);
     setScreen('home');
+    void submitRegistrationToFirestore(target, 'login-sync');
   };
 
   const handleUserLogin = async (identifier: string, password: string): Promise<string | null> => {
-    const cleanId = identifier.trim().toLowerCase();
-    // 1. Check authoritative persistent server DB first (works across all phones & browsers!)
-    const srvRes = await loginUserOnServer(identifier.trim(), password);
-    if (srvRes.ok && srvRes.user) {
-      setManagedUsers((prev) => mergeServerAndLocalUsers([srvRes.user!], prev));
-      setServerUserIds((prev) => (prev.includes(srvRes.user!.id) ? prev : [srvRes.user!.id, ...prev]));
-      applyAuthenticatedMember(srvRes.user);
-      showToast(`Welcome back, ${srvRes.user.fullName} (${srvRes.user.id})!`);
-      return null;
-    }
-    if (srvRes.status === 401 || srvRes.status === 403 || srvRes.status === 429) {
-      return srvRes.error || 'Incorrect password. Please try again.';
+    const rawIdentifier = identifier.trim();
+    const cleanId = rawIdentifier.toLowerCase();
+    const normId = normalizeMemberIdInput(rawIdentifier);
+    if (!rawIdentifier || !password) {
+      return 'Please enter your Member ID / Phone / Email and password.';
     }
 
-    // 2. Fallback for legacy local-only browser accounts (and auto-migrate them to server DB!)
+    // 1. Check authoritative persistent server DB first (works across all phones & browsers!)
+    const srvRes = await loginUserOnServer(rawIdentifier, password);
+    if (srvRes.ok && srvRes.user) {
+      const mergedUser: ManagedUser = {
+        ...srvRes.user,
+        loginPassword: password
+      };
+      setManagedUsers((prev) => mergeServerAndLocalUsers([mergedUser], prev));
+      setServerUserIds((prev) => (prev.includes(mergedUser.id) ? prev : [mergedUser.id, ...prev]));
+      applyAuthenticatedMember(mergedUser);
+      showToast(`Welcome back, ${mergedUser.fullName} (${mergedUser.id})!`);
+      return null;
+    }
+    if (
+      srvRes.status === 400 ||
+      srvRes.status === 401 ||
+      srvRes.status === 403 ||
+      srvRes.status === 429
+    ) {
+      return srvRes.error || 'Incorrect password. Please try again.';
+    }
+    if (srvRes.status === 500) {
+      return srvRes.error || 'Server error during sign in. Please try again.';
+    }
+
+    // 2. Fallback for local-only / demo / offline preview accounts (only when 404 on server or backendUnavailable)
     const target = managedUsers.find(
       (u) =>
         u.id.toLowerCase() === cleanId ||
-        (u.phone && u.phone.replace(/\s+/g, '').toLowerCase() === cleanId.replace(/\s+/g, '')) ||
-        (u.email && u.email.toLowerCase() === cleanId)
+        u.id.toLowerCase() === normId ||
+        (u.email && u.email.toLowerCase() === cleanId) ||
+        (u.phone && phoneNumbersMatch(u.phone, rawIdentifier))
     );
     if (!target) {
-      return 'Account not found. Please check your ID / phone or create a new account.';
+      return 'Account not found. Please check your Member ID / Phone / Email or create a new account.';
     }
     const expectedPass = target.loginPassword || '123456';
     if (password !== expectedPass) {
@@ -4688,22 +5072,30 @@ export default function App() {
     if (target.status === 'banned') {
       return target.banReason || 'Account restricted. Please contact Live Support.';
     }
-    // Auto-save legacy browser user to server DB so they never disappear again
-    void registerUserOnServer({
-      id: target.id,
-      fullName: target.fullName,
-      phone: target.phone || '+60',
-      email: target.email || '',
-      password: expectedPass,
-      fundPassword: target.fundPassword || '',
-      referralCode: target.referralCode || '',
-      avatarLogo: target.avatarLogo || LOGOS.darkGreenGold,
-      createdAt: target.createdAt
-    }).then((migRes) => {
-      if (migRes.ok) {
+
+    // Auto-save legacy/demo browser user to server DB so they get a live server session token right away
+    if (!srvRes.backendUnavailable) {
+      const migRes = await registerUserOnServer({
+        id: target.id,
+        fullName: target.fullName,
+        phone: target.phone || '+60',
+        email: target.email || '',
+        password: expectedPass,
+        fundPassword: target.fundPassword || '',
+        referralCode: target.referralCode || '',
+        avatarLogo: target.avatarLogo || LOGOS.darkGreenGold,
+        createdAt: target.createdAt
+      });
+      if (migRes.ok && migRes.user) {
+        const syncedUser: ManagedUser = { ...migRes.user, loginPassword: expectedPass };
+        setManagedUsers((prev) => mergeServerAndLocalUsers([syncedUser], prev));
         setServerUserIds((prev) => (prev.includes(target.id) ? prev : [target.id, ...prev]));
+        applyAuthenticatedMember(syncedUser);
+        showToast(`Welcome back, ${syncedUser.fullName} (${syncedUser.id})!`);
+        return null;
       }
-    });
+    }
+
     applyAuthenticatedMember(target);
     showToast(`Welcome back, ${target.fullName} (${target.id})!`);
     return null;
@@ -4737,14 +5129,18 @@ export default function App() {
     const cleanPhone = payload.phone.trim();
     const cleanEmail = payload.email.trim();
     const cleanPass = payload.password;
+    const phoneDigitsCount = cleanPhone.replace(/[^0-9]/g, '').length;
 
     if (cleanName.length < 2) {
-      return 'Please enter your full name.';
+      return 'Please enter your full name (min 2 characters).';
     }
-    if (cleanPhone.replace(/[^0-9]/g, '').length < 6 && !cleanEmail) {
+    if (phoneDigitsCount < 6 && !cleanEmail) {
       return 'Please enter a valid phone number or email address.';
     }
-    if (cleanPass.length < 4) {
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return 'Please enter a valid email address (or leave Email empty).';
+    }
+    if (cleanPass.length < 4 || cleanPass.length > 128) {
       return 'Password must be at least 4 characters.';
     }
 
@@ -4754,9 +5150,10 @@ export default function App() {
       year: 'numeric'
     });
 
+    let activeId = payload.memberId.trim();
     // Save immediately to persistent server DB so Admin on any device sees this user!
-    const srvRes = await registerUserOnServer({
-      id: payload.memberId,
+    let srvRes = await registerUserOnServer({
+      id: activeId,
       fullName: cleanName,
       phone: cleanPhone || '+60',
       email: cleanEmail,
@@ -4766,6 +5163,22 @@ export default function App() {
       avatarLogo: payload.avatarLogo || LOGOS.darkGreenGold,
       createdAt
     });
+
+    // If auto-generated ID happened to exist on server, automatically pick a fresh ID and retry once
+    if (!srvRes.ok && srvRes.code === 'ID_EXISTS') {
+      activeId = `RGF-${Math.floor(1000 + Math.random() * 9000)}`;
+      srvRes = await registerUserOnServer({
+        id: activeId,
+        fullName: cleanName,
+        phone: cleanPhone || '+60',
+        email: cleanEmail,
+        password: cleanPass,
+        fundPassword: payload.fundPassword.trim(),
+        referralCode: payload.referralCode.trim(),
+        avatarLogo: payload.avatarLogo || LOGOS.darkGreenGold,
+        createdAt
+      });
+    }
 
     let savedUser: ManagedUser;
     let savedToServer = false;
@@ -4783,18 +5196,23 @@ export default function App() {
       // Static preview link or brief proxy outage: allow account creation locally so user is never blocked.
       // It will auto-sync to the live server DB via /api/users/migrate-legacy once the backend is reachable.
       const emailLower = cleanEmail.toLowerCase();
-      const dupId = managedUsers.some((u) => u.id.toLowerCase() === payload.memberId.toLowerCase());
-      if (dupId) {
-        return 'Member ID is already registered. Tap New ID or Sign In.';
+      if (managedUsers.some((u) => u.id.toLowerCase() === activeId.toLowerCase())) {
+        activeId = `RGF-${String(Date.now()).slice(-4)}`;
       }
       if (
         emailLower &&
         managedUsers.some((u) => u.email && u.email.toLowerCase() === emailLower)
       ) {
-        return 'This email is already registered. Please Sign In.';
+        return 'This email is already registered. Please Sign In or leave Email empty.';
+      }
+      if (
+        phoneDigitsCount >= 8 &&
+        managedUsers.some((u) => u.phone && phoneNumbersMatch(u.phone, cleanPhone))
+      ) {
+        return 'This phone number is already registered. Please Sign In.';
       }
       savedUser = {
-        id: payload.memberId,
+        id: activeId,
         fullName: cleanName,
         phone: cleanPhone || '+60',
         email: cleanEmail,
@@ -4816,11 +5234,14 @@ export default function App() {
     } else {
       return (
         srvRes.error ||
-        'Could not save your account to the server right now. Please try again.'
+        'Could not save your account right now. Please check your details and try again.'
       );
     }
 
     const newUser = savedUser;
+
+    // Push registration to Firebase Firestore public inbox so Admin sees every new user across all links!
+    void submitRegistrationToFirestore(newUser, savedToServer ? 'server+cloud' : 'preview-cloud');
 
     setManagedUsers((prev) => [newUser, ...prev.filter((u) => u.id !== newUser.id)]);
     if (savedToServer) {
@@ -4857,7 +5278,7 @@ export default function App() {
     showToast(
       savedToServer
         ? `Account saved! Welcome ${cleanName} (${newUser.id}).`
-        : `Account created! Welcome ${cleanName} (${newUser.id}). Auto-syncing with server...`
+        : `Account created! Welcome ${cleanName} (${newUser.id}).`
     );
     return null;
   };
@@ -4970,6 +5391,11 @@ export default function App() {
           scope="Admin Control Center"
           onExitScope={() => {
             safeStorageRemove(ADMIN_UI_OPEN_KEY);
+            try {
+              sessionStorage.removeItem(ADMIN_SERVER_TOKEN_KEY);
+            } catch {
+              // ignore
+            }
             void logoutMerchantAdmin(merchantAdminToken);
             setMerchantAdminToken(null);
             setAdminOpen(false);
@@ -5046,6 +5472,9 @@ export default function App() {
           onRestoreCloudData={(members, cloudReqs) =>
             void handleRestoreCloudData(members, cloudReqs)
           }
+          fbAdminEmail={fbAdminEmail}
+          fbSyncConnecting={fbSyncConnecting}
+          onConnectFirebaseAdmin={() => void handleConnectFirebaseAdmin()}
           onSaveSiteControls={(nextCfg, silent) => void handleSaveSiteControls(nextCfg, silent)}
           siteControlsSaving={siteControlsSaving}
           siteControlsSyncedAt={siteControlsSyncedAt}
@@ -5094,6 +5523,11 @@ export default function App() {
           }}
           onClose={() => {
             safeStorageRemove(ADMIN_UI_OPEN_KEY);
+            try {
+              sessionStorage.removeItem(ADMIN_SERVER_TOKEN_KEY);
+            } catch {
+              // ignore
+            }
             void logoutMerchantAdmin(merchantAdminToken);
             setMerchantAdminToken(null);
             setAdminOpen(false);
@@ -5261,15 +5695,35 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5 text-left space-y-1.5 text-[11.5px] text-[#3f5949]">
+                <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5 text-left space-y-2 text-[11.5px] text-[#3f5949]">
                   <p className="font-extrabold text-[#14532d]">
-                    Install from your browser menu
+                    Direct App Download &amp; Browser Install
                   </p>
                   <p>
-                    Your browser already holds the install button: tap <strong>Install (⊕)</strong> in the address bar or menu <strong>⋮ → Install app</strong>.
+                    Tap <strong>Download App Launcher</strong> below to save the RGF shortcut directly to your phone Downloads, or tap menu <strong>⋮ → Install app</strong> in Chrome/Edge.
                   </p>
                 </div>
               )}
+
+              {/* Always-working Direct Download & Copy Link Actions (never leaves user stuck!) */}
+              <div className="grid grid-cols-1 gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={handleDownloadAppLauncher}
+                  className="w-full min-h-[46px] bg-[#14532d] hover:bg-[#166534] text-white font-extrabold text-xs py-3 px-4 rounded-2xl inline-flex items-center justify-center gap-2 shadow-sm transition"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>Download App Launcher File (.html)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyAppLink()}
+                  className="w-full min-h-[40px] bg-white hover:bg-[#eef7f0] border border-[#cde0d1] text-[#14532d] font-bold text-[11.5px] py-2 px-3 rounded-xl inline-flex items-center justify-center gap-1.5 transition"
+                >
+                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                  <span>Copy App Link (Open in Chrome / Safari)</span>
+                </button>
+              </div>
 
               {/* In-App Browser Notice */}
               {isInAppBrowser && (

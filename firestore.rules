@@ -115,6 +115,67 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidPublicRegistration(data, docId) {
+      return data.keys().hasAll([
+          'memberId', 'fullName', 'email', 'phone',
+          'walletBalance', 'totalEarnings', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'memberId', 'fullName', 'email', 'phone',
+          'walletBalance', 'totalEarnings', 'activePlanId',
+          'status', 'referralCode', 'registeredDate',
+          'avatarLogo', 'source', 'createdAt'
+        ])
+        && data.memberId is string && data.memberId == docId
+        && data.memberId.size() >= 2 && data.memberId.size() <= 40
+        && data.memberId.matches('^[A-Za-z0-9_\\-]+$')
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() <= 160
+        && data.phone is string && data.phone.size() <= 40
+        && data.walletBalance is number && data.walletBalance == 0
+        && data.totalEarnings is number && data.totalEarnings == 0
+        && (!('activePlanId' in data) || (data.activePlanId is string && data.activePlanId.size() <= 64))
+        && data.status is string && data.status == 'active'
+        && (!('referralCode' in data) || (data.referralCode is string && data.referralCode.size() <= 64))
+        && (!('registeredDate' in data) || (data.registeredDate is string && data.registeredDate.size() <= 64))
+        && (!('avatarLogo' in data) || (data.avatarLogo is string && data.avatarLogo.size() <= 512))
+        && (!('source' in data) || (data.source is string && data.source.size() <= 40))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPublicPaymentRequest(data, docId, expectedStatus) {
+      return data.keys().hasAll([
+          'requestId', 'userId', 'type', 'amount', 'method', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'requestId', 'orderId', 'userId', 'userName', 'userPhone',
+          'type', 'amount', 'method', 'status', 'dateLabel',
+          'dateKey', 'reference', 'hasReceipt', 'createdAt', 'updatedAt'
+        ])
+        && data.requestId is string && data.requestId == docId
+        && data.requestId.size() >= 4 && data.requestId.size() <= 80
+        && data.requestId.matches('^[A-Za-z0-9_\\-]+$')
+        && (!('orderId' in data) || (data.orderId is string && data.orderId.size() <= 80))
+        && data.userId is string && data.userId.size() >= 2 && data.userId.size() <= 40
+        && data.userId.matches('^[A-Za-z0-9_\\-]+$')
+        && (!('userName' in data) || (data.userName is string && data.userName.size() <= 120))
+        && (!('userPhone' in data) || (data.userPhone is string && data.userPhone.size() <= 40))
+        && data.type is string && data.type in ['deposit', 'withdraw']
+        && data.amount is number && data.amount > 0 && data.amount <= 1000000
+        && data.method is string && data.method.size() >= 1 && data.method.size() <= 100
+        && data.status is string && (
+          expectedStatus == 'pending'
+            ? data.status == 'pending'
+            : data.status in ['pending', 'approved', 'rejected']
+        )
+        && (!('dateLabel' in data) || (data.dateLabel is string && data.dateLabel.size() <= 64))
+        && (!('dateKey' in data) || (data.dateKey is string && data.dateKey.size() <= 20))
+        && (!('reference' in data) || (data.reference is string && data.reference.size() <= 240))
+        && (!('hasReceipt' in data) || data.hasReceipt is bool)
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
     // Admins collection (only verified bootstrapped admin can manage roles)
     match /admins/{adminUid} {
       allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isBootstrappedAdmin());
@@ -177,6 +238,35 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isAdmin() && isValidId(backupId);
+    }
+
+    // Public Registration Drop-Box (Create-only with strict schema, zero public reads)
+    match /publicRegistrations/{memberId} {
+      allow get: if isAdmin() && isValidId(memberId);
+      allow list: if isAdmin();
+      allow create: if isValidId(memberId)
+        && !exists(/databases/$(database)/documents/publicRegistrations/$(memberId))
+        && isValidPublicRegistration(incoming(), memberId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(memberId);
+    }
+
+    // Public Deposit & Withdrawal Drop-Box (Pending-only create, Admin-only read/approve)
+    match /publicPaymentRequests/{requestId} {
+      allow get: if isAdmin() && isValidId(requestId);
+      allow list: if isAdmin();
+      allow create: if isValidId(requestId)
+        && !exists(/databases/$(database)/documents/publicPaymentRequests/$(requestId))
+        && isValidPublicPaymentRequest(incoming(), requestId, 'pending')
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin() && isValidId(requestId)
+        && isValidPublicPaymentRequest(incoming(), requestId, 'any')
+        && incoming().createdAt == existing().createdAt
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(requestId);
     }
   }
 }

@@ -180,6 +180,9 @@ interface AdminPanelProps {
   onRefreshServerUsers?: () => void;
   onRescueLocalUsers?: () => void;
   onRestoreCloudData?: (members: ManagedUser[], cloudReqs: DepositWithdrawRequest[]) => void;
+  fbAdminEmail?: string | null;
+  fbSyncConnecting?: boolean;
+  onConnectFirebaseAdmin?: () => void;
   onSaveSiteControls?: (nextCfg?: SiteConfig, silent?: boolean) => void;
   siteControlsSaving?: boolean;
   siteControlsSyncedAt?: string | null;
@@ -252,6 +255,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onRefreshServerUsers,
   onRescueLocalUsers,
   onRestoreCloudData,
+  fbAdminEmail = null,
+  fbSyncConnecting = false,
+  onConnectFirebaseAdmin,
   onSaveSiteControls,
   siteControlsSaving = false,
   siteControlsSyncedAt = null,
@@ -838,10 +844,53 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {currentTabMeta.desc}
               </span>
             </div>
-            <span className="text-[11px] font-semibold text-[#5c7264]">
-              Active Preview User: <strong className="text-[#14532d]">{activeSessionUserId}</strong>
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {fbAdminEmail ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#dcfce7] border border-[#86efac] text-[10.5px] font-extrabold text-[#14532d]">
+                  <span className="w-2 h-2 rounded-full bg-[#16a34a]" />
+                  <span>Live Cloud Sync: {fbAdminEmail}</span>
+                </span>
+              ) : (
+                onConnectFirebaseAdmin && (
+                  <button
+                    type="button"
+                    disabled={fbSyncConnecting}
+                    onClick={onConnectFirebaseAdmin}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-[10.5px] font-extrabold shadow-xs transition"
+                  >
+                    <LogIn className="w-3 h-3" />
+                    <span>{fbSyncConnecting ? 'Connecting...' : 'Connect Cloud Sync (Google)'}</span>
+                  </button>
+                )
+              )}
+              <span className="text-[11px] font-semibold text-[#5c7264]">
+                Active Preview User: <strong className="text-[#14532d]">{activeSessionUserId}</strong>
+              </span>
+            </div>
           </div>
+
+          {/* Live Multi-Device Cloud Inbox Prompt (only shown when Google Cloud Sync is not signed in) */}
+          {!fbAdminEmail && onConnectFirebaseAdmin && (
+            <div className="bg-[#f0f9ff] border border-[#7dd3fc] rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs">
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-[#0c4a6e]">
+                  Enable Live Multi-Device Sync (New Users, Deposits &amp; Withdrawals)
+                </p>
+                <p className="text-[11px] text-[#0369a1] mt-0.5">
+                  Sign in once with your Admin Google account (<strong>jk2339004@gmail.com</strong>) so every registration, deposit, and withdrawal from any user phone or preview link appears here in real time.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={fbSyncConnecting}
+                onClick={onConnectFirebaseAdmin}
+                className="min-h-[38px] px-3.5 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 shadow-xs transition"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>{fbSyncConnecting ? 'Signing In...' : 'Connect Google Cloud Sync'}</span>
+              </button>
+            </div>
+          )}
 
           {/* Responsive Live KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

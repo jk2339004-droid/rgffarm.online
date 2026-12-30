@@ -121,6 +121,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     e.preventDefault();
     if (submitting) return;
     setErrorMsg('');
+    if (regName.trim().length < 2) {
+      setErrorMsg('Please enter your full name (min 2 characters).');
+      return;
+    }
+    const phoneDigits = regPhone.replace(/[^0-9]/g, '').length;
+    if (phoneDigits < 6 && !regEmail.trim()) {
+      setErrorMsg('Please enter a valid phone number or email address.');
+      return;
+    }
+    if (regPassword.length < 4) {
+      setErrorMsg('Login password must be at least 4 characters.');
+      return;
+    }
     if (regPassword !== regConfirmPassword) {
       setErrorMsg('Password and Confirm Password do not match.');
       return;
@@ -359,8 +372,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
             {/* Error Banner */}
             {errorMsg && (
-              <div className="bg-[#fef2f2] border border-[#fecaca] text-[#991b1b] text-xs font-bold px-3.5 py-2.5 rounded-xl">
-                {errorMsg}
+              <div className="bg-[#fef2f2] border border-[#fecaca] text-[#991b1b] text-xs font-bold px-3.5 py-2.5 rounded-xl space-y-2">
+                <p>{errorMsg}</p>
+                {authTab === 'register' && errorMsg.toLowerCase().includes('sign in') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextId =
+                        regEmail.trim() ||
+                        (regPhone.replace(/[^0-9]/g, '').length >= 8 ? regPhone.trim() : identifier);
+                      if (nextId) setIdentifier(nextId);
+                      setAuthTab('login');
+                      setErrorMsg('');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#991b1b] text-white text-[11px] font-extrabold hover:bg-[#7f1d1d]"
+                  >
+                    <span>Switch to Sign In</span>
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             )}
 
@@ -510,7 +540,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       id="auth-reg-name"
                       type="text"
                       value={regName}
-                      onChange={(e) => setRegName(e.target.value)}
+                      onChange={(e) => {
+                        setRegName(e.target.value);
+                        setErrorMsg('');
+                      }}
                       placeholder="e.g. Ahmad Razak"
                       required
                       className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl border border-[#cde0d1] bg-[#f7faf7] font-bold text-[#132a1c] outline-none focus:border-[#16a34a]"
@@ -529,7 +562,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         id="auth-reg-phone"
                         type="text"
                         value={regPhone}
-                        onChange={(e) => setRegPhone(e.target.value)}
+                        onChange={(e) => {
+                          setRegPhone(e.target.value);
+                          setErrorMsg('');
+                        }}
                         placeholder="+60 12-345 6789"
                         required
                         className="w-full min-h-[44px] pl-9 pr-3 py-2 rounded-xl border border-[#cde0d1] bg-[#f7faf7] font-bold text-[#132a1c] outline-none focus:border-[#16a34a]"
@@ -546,7 +582,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         id="auth-reg-email"
                         type="email"
                         value={regEmail}
-                        onChange={(e) => setRegEmail(e.target.value)}
+                        onChange={(e) => {
+                          setRegEmail(e.target.value);
+                          setErrorMsg('');
+                        }}
                         placeholder="you@example.com"
                         className="w-full min-h-[44px] pl-9 pr-3 py-2 rounded-xl border border-[#cde0d1] bg-[#f7faf7] font-bold text-[#132a1c] outline-none focus:border-[#16a34a]"
                       />
@@ -565,7 +604,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         id="auth-reg-pass"
                         type={showRegPass ? 'text' : 'password'}
                         value={regPassword}
-                        onChange={(e) => setRegPassword(e.target.value)}
+                        onChange={(e) => {
+                          setRegPassword(e.target.value);
+                          setErrorMsg('');
+                        }}
                         placeholder="Min 4 chars"
                         required
                         className="w-full min-h-[44px] pl-9 pr-9 py-2 rounded-xl border border-[#cde0d1] bg-[#f7faf7] font-bold text-[#132a1c] outline-none focus:border-[#16a34a]"

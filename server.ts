@@ -819,6 +819,33 @@ function verifyUserPassword(u: StoredUser, candidate: string): boolean {
   }
 }
 
+function normalizePhoneDigits(raw: string): string {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  // Normalize Malaysian local/international phone variants: 01x..., 601x..., 1x...
+  if (digits.startsWith('60') && digits.length >= 10) {
+    return digits.slice(2);
+  }
+  if (digits.startsWith('0') && digits.length >= 9) {
+    return digits.slice(1);
+  }
+  return digits;
+}
+
+function phoneNumbersMatch(a: string, b: string): boolean {
+  const rawA = String(a || '').replace(/[^0-9]/g, '');
+  const rawB = String(b || '').replace(/[^0-9]/g, '');
+  if (rawA.length < 6 || rawB.length < 6) return false;
+  if (rawA === rawB) return true;
+  const normA = normalizePhoneDigits(rawA);
+  const normB = normalizePhoneDigits(rawB);
+  return Boolean(normA.length >= 6 && normA === normB);
+}
+
+function normalizeMemberIdInput(raw: string): string {
+  return String(raw || '').trim().replace(/\s+/g, '-').toLowerCase();
+}
+
 interface PublicSiteControls {
   maintenanceMode: boolean;
   maintenanceMessage: string;
@@ -1680,78 +1707,116 @@ async function startServer(): Promise<void> {
 
   // ---------------- Persistent User Registration / Login / Sync Routes ----------------
   app.post('/api/users/register', (req, res) => {
-    if (!checkRateLimit('user_register', getClientIp(req), 30, 10 * 60_000)) {
-      res.status(429).json({ ok: false, error: 'Too many registrations. Please wait a moment.' });
-      return;
-    }
-    const id = sanitizeText(req.body?.id, 40);
-    const fullName = sanitizeText(req.body?.fullName, 120);
-    const phone = sanitizeText(req.body?.phone, 40) || '+60';
-    const email = sanitizeText(req.body?.email, 160);
-    const password = String(req.body?.password || '');
-    const fundPassword = sanitizeText(req.body?.fundPassword, 64);
-    const referralCode = sanitizeText(req.body?.referralCode, 64);
-    const avatarLogo = sanitizeText(req.body?.avatarLogo, 512);
-    const createdAt =
-      sanitizeText(req.body?.createdAt, 64) ||
-      new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-
-    if (!USER_ID_REGEX.test(id)) {
-      res.status(400).json({ ok: false, error: 'Invalid Member ID format.' });
-      return;
-    }
-    if (fullName.length < 2) {
-      res.status(400).json({ ok: false, error: 'Please enter your full name.' });
-      return;
-    }
-    if (password.length < 4 || password.length > 128) {
-      res.status(400).json({ ok: false, error: 'Password must be at least 4 characters.' });
-      return;
-    }
-
-    const emailLower = email.toLowerCase();
-    for (const u of usersMap.values()) {
-      if (u.id.toLowerCase() === id.toLowerCase()) {
-        res.status(409).json({ ok: false, error: 'Member ID is already registered. Tap New ID or Sign In.' });
+    try {
+      if (!checkRateLimit('user_register', getClientIp(req), 60, 10 * 60_000)) {
+        res.status(429).json({ ok: false, error: 'Too many registrations. Please wait a moment.' });
         return;
       }
-      if (emailLower && u.email && u.email.toLowerCase() === emailLower) {
-        res.status(409).json({ ok: false, error: 'This email is already registered. Please Sign In.' });
+      if (siteControls && siteControls.allowRegistrations === false) {
+        res.status(403).json({
+          ok: false,
+          error: 'New member registrations are temporarily paused by Admin. Please check back shortly.',
+        });
         return;
       }
+      const id = sanitizeText(req.body?.id, 40);
+      const fullName = sanitizeText(req.body?.fullName, 120);
+      const rawPhone = sanitizeText(req.body?.phone, 40);
+      const phone = rawPhone || '+60';
+      const email = sanitizeText(req.body?.email, 160);
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const fundPassword = sanitizeText(req.body?.fundPassword, 64);
+      const referralCode = sanitizeText(req.body?.referralCode, 64);
+      const avatarLogo = sanitizeText(req.body?.avatarLogo, 512);
+      const createdAt =
+        sanitizeText(req.body?.createdAt, 64) ||
+        new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+
+      if (!USER_ID_REGEX.test(id)) {
+        res.status(400).json({ ok: false, error: 'Invalid Member ID format. Tap New ID to refresh.' });
+        return;
+      }
+      if (fullName.length < 2) {
+        res.status(400).json({ ok: false, error: 'Please enter your full name (min 2 characters).' });
+        return;
+      }
+      const phoneDigitCount = phone.replace(/[^0-9]/g, '').length;
+      if (phoneDigitCount < 6 && !email) {
+        res.status(400).json({ ok: false, error: 'Please enter a valid phone number or email address.' });
+        return;
+      }
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ ok: false, error: 'Please enter a valid email address (or leave it empty).' });
+        return;
+      }
+      if (password.length < 4 || password.length > 128) {
+        res.status(400).json({ ok: false, error: 'Password must be between 4 and 128 characters.' });
+        return;
+      }
+
+      const emailLower = email.toLowerCase();
+      for (const u of usersMap.values()) {
+        if (u.id.toLowerCase() === id.toLowerCase()) {
+          res.status(409).json({
+            ok: false,
+            code: 'ID_EXISTS',
+            error: 'Member ID is already registered. Tap New ID or Sign In.',
+          });
+          return;
+        }
+        if (emailLower && u.email && u.email.toLowerCase() === emailLower) {
+          res.status(409).json({
+            ok: false,
+            code: 'EMAIL_EXISTS',
+            error: 'This email is already registered. Please Sign In or leave Email empty.',
+          });
+          return;
+        }
+        if (phoneDigitCount >= 8 && u.phone && phoneNumbersMatch(u.phone, phone)) {
+          res.status(409).json({
+            ok: false,
+            code: 'PHONE_EXISTS',
+            error: 'This phone number is already registered. Please Sign In.',
+          });
+          return;
+        }
+      }
+
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPasswordScrypt(password, salt);
+      const now = Date.now();
+      const stored: StoredUser = {
+        id,
+        fullName,
+        email,
+        phone,
+        walletBalance: 0,
+        totalEarnings: 0,
+        activePlanId: null,
+        status: 'active',
+        createdAt,
+        registeredAtMs: now,
+        updatedAtMs: now,
+        passwordSalt: salt,
+        passwordHash: hash,
+        fundPassword,
+        avatarLogo,
+        referralCode,
+        boundAccounts: [],
+        spinCredits: 0,
+        totalSpinsUsed: 0,
+        paidSpinPlanIdsClaimed: [],
+        freeTaskUsed: false,
+      };
+
+      usersMap.set(id, stored);
+      saveUsers();
+      const token = createUserSession(res, id);
+      res.status(201).json({ ok: true, user: publicUser(stored), token });
+    } catch (err) {
+      console.error('[RGF Register Error]', err);
+      res.status(500).json({ ok: false, error: 'Server could not create your account right now. Please try again.' });
     }
-
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hash = hashPasswordScrypt(password, salt);
-    const now = Date.now();
-    const stored: StoredUser = {
-      id,
-      fullName,
-      email,
-      phone,
-      walletBalance: 0,
-      totalEarnings: 0,
-      activePlanId: null,
-      status: 'active',
-      createdAt,
-      registeredAtMs: now,
-      updatedAtMs: now,
-      passwordSalt: salt,
-      passwordHash: hash,
-      fundPassword,
-      avatarLogo,
-      referralCode,
-      boundAccounts: [],
-      spinCredits: 0,
-      totalSpinsUsed: 0,
-      paidSpinPlanIdsClaimed: [],
-      freeTaskUsed: false,
-    };
-
-    usersMap.set(id, stored);
-    saveUsers();
-    const token = createUserSession(res, id);
-    res.status(201).json({ ok: true, user: publicUser(stored), token });
   });
 
   // Add-only, cookie-free automatic migration for returning users who have legacy accounts
@@ -1901,48 +1966,84 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/users/login', (req, res) => {
-    const ip = getClientIp(req);
-    if (!checkRateLimit('user_login', ip, 25, 10 * 60_000)) {
-      res.status(429).json({ ok: false, error: 'Too many login attempts. Please wait a minute.' });
-      return;
-    }
-    const identifier = sanitizeText(req.body?.identifier, 160).toLowerCase();
-    const identifierDigits = identifier.replace(/\s+/g, '');
-    const password = String(req.body?.password || '');
-
-    if (!identifier || !password) {
-      res.status(400).json({ ok: false, error: 'Member ID / Phone / Email and password required.' });
-      return;
-    }
-
-    let found: StoredUser | null = null;
-    for (const u of usersMap.values()) {
-      if (
-        u.id.toLowerCase() === identifier ||
-        (u.email && u.email.toLowerCase() === identifier) ||
-        (u.phone && u.phone.replace(/\s+/g, '').toLowerCase() === identifierDigits)
-      ) {
-        found = u;
-        break;
+    try {
+      const ip = getClientIp(req);
+      if (!checkRateLimit('user_login', ip, 80, 10 * 60_000)) {
+        res.status(429).json({ ok: false, error: 'Too many login attempts. Please wait a minute.' });
+        return;
       }
-    }
+      const rawIdentifier = sanitizeText(req.body?.identifier, 160);
+      const identifier = rawIdentifier.toLowerCase();
+      const identifierNormalizedId = normalizeMemberIdInput(rawIdentifier);
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (!found) {
-      res.status(404).json({ ok: false, error: 'Account not found on server.' });
-      return;
-    }
-    if (!verifyUserPassword(found, password)) {
-      res.status(401).json({ ok: false, error: 'Incorrect password. Please try again.' });
-      return;
-    }
-    if (found.status === 'banned') {
-      res.status(403).json({ ok: false, error: found.banReason || 'Account restricted. Please contact Live Support.' });
-      return;
-    }
+      if (!identifier || !password) {
+        res.status(400).json({ ok: false, error: 'Member ID / Phone / Email and password required.' });
+        return;
+      }
 
-    clearRateLimit('user_login', ip);
-    const token = createUserSession(res, found.id);
-    res.json({ ok: true, user: publicUser(found), token });
+      let found: StoredUser | null = null;
+      for (const u of usersMap.values()) {
+        if (
+          u.id.toLowerCase() === identifier ||
+          u.id.toLowerCase() === identifierNormalizedId ||
+          (u.email && u.email.toLowerCase() === identifier) ||
+          (u.phone && phoneNumbersMatch(u.phone, rawIdentifier))
+        ) {
+          found = u;
+          break;
+        }
+      }
+
+      if (!found) {
+        res.status(404).json({ ok: false, error: 'Account not found on server.' });
+        return;
+      }
+      if (!verifyUserPassword(found, password)) {
+        res.status(401).json({ ok: false, error: 'Incorrect password. Please try again.' });
+        return;
+      }
+      if (found.status === 'banned') {
+        res.status(403).json({ ok: false, error: found.banReason || 'Account restricted. Please contact Live Support.' });
+        return;
+      }
+
+      clearRateLimit('user_login', ip);
+      const token = createUserSession(res, found.id);
+      res.json({ ok: true, user: publicUser(found), token });
+    } catch (err) {
+      console.error('[RGF Login Error]', err);
+      res.status(500).json({ ok: false, error: 'Server error during sign in. Please try again.' });
+    }
+  });
+
+  app.post('/api/users/change-password', (req, res) => {
+    const sessionUserId = extractUserSessionUserId(req);
+    if (!sessionUserId) {
+      res.status(401).json({ ok: false, error: 'Please sign in again to change your password.' });
+      return;
+    }
+    const u = usersMap.get(sessionUserId);
+    if (!u) {
+      res.status(404).json({ ok: false, error: 'User account not found.' });
+      return;
+    }
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    if (!verifyUserPassword(u, currentPassword)) {
+      res.status(401).json({ ok: false, error: 'Current login password is incorrect.' });
+      return;
+    }
+    if (newPassword.length < 4 || newPassword.length > 128) {
+      res.status(400).json({ ok: false, error: 'New password must be between 4 and 128 characters.' });
+      return;
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    u.passwordSalt = salt;
+    u.passwordHash = hashPasswordScrypt(newPassword, salt);
+    u.updatedAtMs = Date.now();
+    saveUsers();
+    res.json({ ok: true });
   });
 
   // Public read-only feature controls & rules (never exposes adminEmail/adminPasscode)
