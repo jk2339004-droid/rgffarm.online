@@ -110,12 +110,20 @@ export async function registerUserOnServer(payload: {
   }
 }
 
+export interface UserDailyProgressPayload {
+  dateKey: string;
+  earned: number;
+  roundsDone: number;
+}
+
 export async function loginUserOnServer(
   identifier: string,
   password: string
 ): Promise<{
   ok: boolean;
   user?: ManagedUser;
+  requests?: DepositWithdrawRequest[];
+  dailyProgress?: UserDailyProgressPayload;
   token?: string;
   error?: string;
   status?: number;
@@ -146,6 +154,8 @@ export async function loginUserOnServer(
     return {
       ok: Boolean(res.ok && data?.ok),
       user: data?.user,
+      requests: Array.isArray(data?.requests) ? data.requests : [],
+      dailyProgress: data?.dailyProgress,
       token: data?.token,
       error: data?.error,
       status: res.status,
@@ -265,6 +275,7 @@ export async function fetchMyServerAccount(): Promise<{
   ok: boolean;
   user?: ManagedUser;
   requests?: DepositWithdrawRequest[];
+  dailyProgress?: UserDailyProgressPayload;
   status?: number;
 }> {
   if (!getStoredUserSessionToken()) return { ok: false };
@@ -281,10 +292,116 @@ export async function fetchMyServerAccount(): Promise<{
     return {
       ok: true,
       user: data.user,
-      requests: Array.isArray(data.requests) ? data.requests : []
+      requests: Array.isArray(data.requests) ? data.requests : [],
+      dailyProgress: data.dailyProgress
     };
   } catch {
     return { ok: false };
+  }
+}
+
+export async function activatePlanOnServer(tierId: string): Promise<{
+  ok: boolean;
+  user?: ManagedUser;
+  closeReturnAmount?: number;
+  spinsAwarded?: number;
+  dailyProgress?: UserDailyProgressPayload;
+  error?: string;
+  backendUnavailable?: boolean;
+}> {
+  if (!getStoredUserSessionToken()) return { ok: false, backendUnavailable: true };
+  try {
+    const res = await fetch('/api/users/plan/activate', {
+      method: 'POST',
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify({ tierId })
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, backendUnavailable: true };
+    }
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      user: data?.user,
+      closeReturnAmount: data?.closeReturnAmount,
+      spinsAwarded: data?.spinsAwarded,
+      dailyProgress: data?.dailyProgress,
+      error: data?.error
+    };
+  } catch {
+    return { ok: false, backendUnavailable: true };
+  }
+}
+
+export async function completeTaskOnServer(payload: {
+  amount?: number;
+  mode?: 'task' | 'claim';
+}): Promise<{
+  ok: boolean;
+  credited?: number;
+  user?: ManagedUser;
+  dailyProgress?: UserDailyProgressPayload;
+  error?: string;
+  backendUnavailable?: boolean;
+}> {
+  if (!getStoredUserSessionToken()) return { ok: false, backendUnavailable: true };
+  try {
+    const res = await fetch('/api/users/tasks/complete', {
+      method: 'POST',
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify(payload)
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, backendUnavailable: true };
+    }
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      credited: data?.credited,
+      user: data?.user,
+      dailyProgress: data?.dailyProgress,
+      error: data?.error
+    };
+  } catch {
+    return { ok: false, backendUnavailable: true };
+  }
+}
+
+export async function spinWheelOnServer(requestedPrize?: number): Promise<{
+  ok: boolean;
+  bonus?: number;
+  user?: ManagedUser;
+  error?: string;
+  backendUnavailable?: boolean;
+}> {
+  if (!getStoredUserSessionToken()) return { ok: false, backendUnavailable: true };
+  try {
+    const res = await fetch('/api/users/spin', {
+      method: 'POST',
+      headers: buildUserHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify({ requestedPrize })
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, backendUnavailable: true };
+    }
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      bonus: data?.bonus,
+      user: data?.user,
+      error: data?.error
+    };
+  } catch {
+    return { ok: false, backendUnavailable: true };
   }
 }
 

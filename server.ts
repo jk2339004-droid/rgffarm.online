@@ -1153,6 +1153,85 @@ function saveAppContent(): void {
   }
 }
 
+interface ServerTierRule {
+  id: string;
+  name: string;
+  minAmount: number;
+  maxRounds: number;
+  taskReward: number;
+  durationDays?: number;
+  closeReturnBonus?: number;
+  enabled?: boolean;
+  locked?: boolean;
+}
+
+const DEFAULT_SERVER_TIERS: ServerTierRule[] = [
+  { id: 'intern', name: 'Intern · Starter Goat Care', minAmount: 0, maxRounds: 1, taskReward: 1.0, durationDays: 1, enabled: true, locked: false },
+  { id: 'r1', name: 'R1 · Goat Cultivator Herd', minAmount: 150, maxRounds: 5, taskReward: 1.0, durationDays: 365, enabled: true, locked: false },
+  { id: 'r2', name: 'R2 · Royal Dairy Herd', minAmount: 450, maxRounds: 10, taskReward: 1.5, durationDays: 365, enabled: true, locked: false },
+  { id: 'r3', name: 'R3 · Royal Goat Estate', minAmount: 1350, maxRounds: 20, taskReward: 2.25, durationDays: 365, enabled: true, locked: false },
+  { id: 'r4', name: 'R4 · Crowned Milk Estate', minAmount: 4480, maxRounds: 40, taskReward: 4.0, durationDays: 365, enabled: true, locked: true },
+  { id: 'r5', name: 'R5 · Sovereign Herd Reserve', minAmount: 11800, maxRounds: 60, taskReward: 7.0, durationDays: 365, enabled: true, locked: true },
+  { id: 'r6', name: 'R6 · Imperial Goat Sanctuary', minAmount: 28000, maxRounds: 80, taskReward: 12.5, durationDays: 365, enabled: true, locked: true },
+  { id: 'b1', name: 'B1 · Alpine Breeding Pair', minAmount: 300, maxRounds: 8, taskReward: 1.5, durationDays: 365, enabled: true, locked: false },
+  { id: 'b2', name: 'B2 · Boer Pedigree Stud', minAmount: 900, maxRounds: 15, taskReward: 2.4, durationDays: 365, enabled: true, locked: false },
+  { id: 'b3', name: 'B3 · Royal Breeding Ranch', minAmount: 2700, maxRounds: 25, taskReward: 4.5, durationDays: 365, enabled: true, locked: false },
+];
+
+interface UserDailyProgress {
+  dateKey: string;
+  earned: number;
+  roundsDone: number;
+}
+
+const userDailyProgressMap = new Map<string, UserDailyProgress>();
+
+function getMalaysiaDateKeyServer(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kuala_Lumpur',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function getUserDailyProgress(userId: string): UserDailyProgress {
+  const today = getMalaysiaDateKeyServer();
+  const existing = userDailyProgressMap.get(userId);
+  if (!existing || existing.dateKey !== today) {
+    return { dateKey: today, earned: 0, roundsDone: 0 };
+  }
+  return existing;
+}
+
+function serializeDailyProgressMap(): Record<string, UserDailyProgress> {
+  const today = getMalaysiaDateKeyServer();
+  const out: Record<string, UserDailyProgress> = {};
+  for (const [uid, prog] of userDailyProgressMap.entries()) {
+    if (prog && prog.dateKey === today) {
+      out[uid] = prog;
+    } else {
+      userDailyProgressMap.delete(uid);
+    }
+  }
+  return out;
+}
+
+function findServerTier(tierId: string | null | undefined): ServerTierRule | null {
+  if (!tierId) return null;
+  const list =
+    appContent && Array.isArray(appContent.tiers) && appContent.tiers.length > 0
+      ? (appContent.tiers as unknown as ServerTierRule[])
+      : DEFAULT_SERVER_TIERS;
+  const found = list.find((t) => t && t.id === tierId);
+  if (found) return found;
+  return DEFAULT_SERVER_TIERS.find((t) => t.id === tierId) || null;
+}
+
 loadOrders();
 loadAdminSessions();
 loadUsers();
@@ -1358,6 +1437,22 @@ async function ensureSqlHydrated(): Promise<void> {
       }
     } else if (userSessions.size > 0) {
       await saveStoreKvSql('user_sessions', buildValidUserSessionsRecord());
+    }
+
+    const kvDailyProgress = sqlData.kv['user_daily_progress'];
+    if (kvDailyProgress && typeof kvDailyProgress === 'object') {
+      const today = getMalaysiaDateKeyServer();
+      for (const [uid, entry] of Object.entries(
+        kvDailyProgress as Record<string, Partial<UserDailyProgress>>
+      )) {
+        if (entry && entry.dateKey === today) {
+          userDailyProgressMap.set(uid, {
+            dateKey: today,
+            earned: Math.max(0, Number(entry.earned) || 0),
+            roundsDone: Math.max(0, Math.floor(Number(entry.roundsDone) || 0)),
+          });
+        }
+      }
     }
 
     if (usersChanged) saveUsers();
@@ -2383,7 +2478,17 @@ async function startServer(): Promise<void> {
       clearRateLimit('user_login', ip);
       const token = createUserSession(res, found.id);
       await saveUserSessionsToSql();
-      res.json({ ok: true, user: publicUser(found), token });
+      const myRequests = Array.from(requestsMap.values())
+        .filter((r) => r.userId === found.id)
+        .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+        .slice(0, 50);
+      res.json({
+        ok: true,
+        user: publicUser(found),
+        requests: myRequests,
+        dailyProgress: getUserDailyProgress(found.id),
+        token,
+      });
     } catch (err) {
       console.error('[RGF Login Error]', err);
       res.status(500).json({ ok: false, error: 'Server error during sign in. Please try again.' });
@@ -2459,7 +2564,13 @@ async function startServer(): Promise<void> {
       .filter((r) => r.userId === sessionUserId)
       .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
       .slice(0, 50);
-    res.json({ ok: true, user: publicUser(u), requests: myRequests, serverNow: Date.now() });
+    res.json({
+      ok: true,
+      user: publicUser(u),
+      requests: myRequests,
+      dailyProgress: getUserDailyProgress(sessionUserId),
+      serverNow: Date.now(),
+    });
   });
 
   app.post('/api/users/sync', async (req, res) => {
@@ -2544,15 +2655,45 @@ async function startServer(): Promise<void> {
       }
       const existing = requestsMap.get(id);
       if (existing) {
-        res.json({ ok: true, request: existing });
+        const owner = usersMap.get(existing.userId);
+        res.json({ ok: true, request: existing, walletBalance: owner?.walletBalance });
         return;
       }
+
+      const cleanAmount = Number(amount.toFixed(2));
+      let updatedWalletBalance: number | undefined;
+      if (type === 'withdraw') {
+        const sessionUserId = extractUserSessionUserId(req);
+        if (!sessionUserId) {
+          res.status(401).json({ ok: false, error: 'Please sign in again before submitting a withdrawal.' });
+          return;
+        }
+        if (sessionUserId !== userId) {
+          res.status(403).json({ ok: false, error: 'Withdrawal request must match your signed-in account.' });
+          return;
+        }
+        const owner = usersMap.get(userId);
+        if (!owner) {
+          res.status(404).json({ ok: false, error: 'User account not found.' });
+          return;
+        }
+        if (owner.walletBalance + 0.001 < cleanAmount) {
+          res.status(400).json({ ok: false, error: 'Insufficient wallet balance for withdrawal.' });
+          return;
+        }
+        owner.walletBalance = Math.max(0, Number((owner.walletBalance - cleanAmount).toFixed(2)));
+        owner.updatedAtMs = Date.now();
+        updatedWalletBalance = owner.walletBalance;
+        await upsertMemberSql(owner);
+        saveUsers();
+      }
+
       const item: StoredRequestItem = {
         id,
         orderId: sanitizeText(req.body?.orderId, 80) || undefined,
         userId,
         type,
-        amount: Number(amount.toFixed(2)),
+        amount: cleanAmount,
         method: sanitizeText(req.body?.method, 100) || 'DuitNow QR',
         status: 'pending',
         date: sanitizeText(req.body?.date, 64),
@@ -2564,9 +2705,239 @@ async function startServer(): Promise<void> {
       await upsertRequestSql(item);
       requestsMap.set(id, item);
       saveRequests();
-      res.status(201).json({ ok: true, request: item });
+      res.status(201).json({ ok: true, request: item, walletBalance: updatedWalletBalance });
     } catch (err) {
       console.error('[Create Request Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  // Authoritative plan activation / upgrade persisted straight to Cloud SQL
+  app.post('/api/users/plan/activate', async (req, res) => {
+    try {
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'Please sign in to activate a plan.' });
+        return;
+      }
+      const u = usersMap.get(sessionUserId);
+      if (!u) {
+        res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      const tierId = sanitizeText(req.body?.tierId, 64);
+      const tier = findServerTier(tierId);
+      if (!tier || tier.enabled === false) {
+        res.status(404).json({ ok: false, error: 'Selected plan is not available.' });
+        return;
+      }
+      if (tier.locked) {
+        res.status(403).json({ ok: false, error: `${tier.name} is currently locked by Admin.` });
+        return;
+      }
+
+      const oldPlan = findServerTier(u.activePlanId);
+      const tierMin = Math.max(0, Number(tier.minAmount) || 0);
+      if (tierMin === 0) {
+        if (u.freeTaskUsed) {
+          res.status(409).json({ ok: false, error: 'Free Intern plan is one-time only and already used.' });
+          return;
+        }
+        if (oldPlan && Number(oldPlan.minAmount) > 0) {
+          res.status(400).json({ ok: false, error: 'Paid members cannot downgrade to the free trial plan.' });
+          return;
+        }
+      }
+
+      const isSwitchingPlan = Boolean(oldPlan && oldPlan.id !== tier.id);
+      const prog = getUserDailyProgress(sessionUserId);
+      const oldDailyCap = oldPlan
+        ? Number(((Number(oldPlan.maxRounds) || 0) * (Number(oldPlan.taskReward) || 0)).toFixed(2))
+        : 0;
+      const oldUnclaimedProfit =
+        oldPlan && Number(oldPlan.minAmount) > 0
+          ? Math.max(0, Number((oldDailyCap - prog.earned).toFixed(2)))
+          : 0;
+
+      let closeReturnAmount = 0;
+      if (isSwitchingPlan && oldPlan && (Number(oldPlan.minAmount) > 0 || Number(oldPlan.closeReturnBonus || 0) > 0)) {
+        if (typeof oldPlan.closeReturnBonus === 'number' && oldPlan.closeReturnBonus > 0) {
+          closeReturnAmount = Number(oldPlan.closeReturnBonus.toFixed(2));
+        } else {
+          const rawPct = Number(appContent?.publicCms?.planCloseReturnPercent);
+          const pct = Number.isFinite(rawPct) && rawPct >= 0 ? rawPct : 100;
+          closeReturnAmount = Number(Math.max(0, (Number(oldPlan.minAmount) * pct) / 100 + oldUnclaimedProfit).toFixed(2));
+        }
+      }
+      const isAutoReturn = siteControls ? siteControls.planCloseAutoReturnEnabled !== false : true;
+      const autoCredit = closeReturnAmount > 0 && isAutoReturn ? closeReturnAmount : 0;
+
+      if (u.walletBalance + autoCredit + 0.001 < tierMin) {
+        res.status(400).json({ ok: false, error: 'Insufficient wallet balance for this plan.' });
+        return;
+      }
+
+      u.walletBalance = Math.max(0, Number((u.walletBalance + autoCredit - tierMin).toFixed(2)));
+      if (autoCredit > 0) {
+        u.totalEarnings = Number((u.totalEarnings + autoCredit).toFixed(2));
+      }
+      u.activePlanId = tier.id;
+
+      const claimed = Array.isArray(u.paidSpinPlanIdsClaimed) ? [...u.paidSpinPlanIdsClaimed] : [];
+      const spinAllowed = siteControls ? siteControls.dailySpinEnabled !== false : true;
+      let spinsAwarded = 0;
+      if (tierMin > 0 && spinAllowed && !claimed.includes(tier.id)) {
+        spinsAwarded = 1;
+        u.spinCredits = Math.max(0, (Number(u.spinCredits) || 0) + 1);
+        claimed.push(tier.id);
+        u.paidSpinPlanIdsClaimed = claimed;
+      }
+
+      u.updatedAtMs = Date.now();
+      const today = getMalaysiaDateKeyServer();
+      userDailyProgressMap.set(sessionUserId, { dateKey: today, earned: 0, roundsDone: 0 });
+      await upsertMemberSql(u);
+      await saveStoreKvSql('user_daily_progress', serializeDailyProgressMap());
+      saveUsers();
+
+      res.json({
+        ok: true,
+        user: publicUser(u),
+        closeReturnAmount,
+        spinsAwarded,
+        dailyProgress: { dateKey: today, earned: 0, roundsDone: 0 },
+      });
+    } catch (err) {
+      console.error('[Activate Plan Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  // Authoritative daily task / feeding reward persisted straight to Cloud SQL
+  app.post('/api/users/tasks/complete', async (req, res) => {
+    try {
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'Please sign in to complete tasks.' });
+        return;
+      }
+      const u = usersMap.get(sessionUserId);
+      if (!u) {
+        res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      const activePlan = findServerTier(u.activePlanId);
+      const isPaidPlan = Boolean(activePlan && Number(activePlan.minAmount) > 0);
+      const today = getMalaysiaDateKeyServer();
+      const prog = getUserDailyProgress(sessionUserId);
+
+      if (!isPaidPlan) {
+        if (u.freeTaskUsed) {
+          res.status(409).json({ ok: false, error: 'Free task is one-time only and already used.' });
+          return;
+        }
+        const freePlan = findServerTier(u.activePlanId || 'intern');
+        const freeReward = freePlan ? Math.min(5, Math.max(0, Number(freePlan.taskReward) || 1.0)) : 1.0;
+        const credited = Number(freeReward.toFixed(2));
+        u.freeTaskUsed = true;
+        if (credited > 0) {
+          u.walletBalance = Number((u.walletBalance + credited).toFixed(2));
+          u.totalEarnings = Number((u.totalEarnings + credited).toFixed(2));
+        }
+        u.updatedAtMs = Date.now();
+        const nextProg: UserDailyProgress = { dateKey: today, earned: credited, roundsDone: 1 };
+        userDailyProgressMap.set(sessionUserId, nextProg);
+        await upsertMemberSql(u);
+        await saveStoreKvSql('user_daily_progress', serializeDailyProgressMap());
+        saveUsers();
+        res.json({ ok: true, credited, user: publicUser(u), dailyProgress: nextProg });
+        return;
+      }
+
+      const dailyCap = Number(((Number(activePlan!.maxRounds) || 1) * (Number(activePlan!.taskReward) || 0)).toFixed(2));
+      const remaining = Math.max(0, Number((dailyCap - prog.earned).toFixed(2)));
+      const mode = req.body?.mode === 'claim' ? 'claim' : 'task';
+      const requestedAmt = Number(req.body?.amount);
+      const rawReward =
+        mode === 'claim'
+          ? remaining
+          : Number.isFinite(requestedAmt) && requestedAmt > 0
+          ? Math.min(remaining, requestedAmt)
+          : Math.min(remaining, Number(activePlan!.taskReward) || 0);
+      const credited = Number(Math.max(0, rawReward).toFixed(2));
+
+      if (credited > 0) {
+        u.walletBalance = Number((u.walletBalance + credited).toFixed(2));
+        u.totalEarnings = Number((u.totalEarnings + credited).toFixed(2));
+      }
+      u.updatedAtMs = Date.now();
+      const nextProg: UserDailyProgress = {
+        dateKey: today,
+        earned: Number(Math.min(dailyCap, prog.earned + credited).toFixed(2)),
+        roundsDone: Math.min(Number(activePlan!.maxRounds) || 100, prog.roundsDone + 1),
+      };
+      userDailyProgressMap.set(sessionUserId, nextProg);
+      await upsertMemberSql(u);
+      await saveStoreKvSql('user_daily_progress', serializeDailyProgressMap());
+      saveUsers();
+
+      res.json({ ok: true, credited, user: publicUser(u), dailyProgress: nextProg });
+    } catch (err) {
+      console.error('[Complete Task Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  // Authoritative paid-plan bonus spin persisted straight to Cloud SQL
+  app.post('/api/users/spin', async (req, res) => {
+    try {
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'Please sign in to spin.' });
+        return;
+      }
+      const u = usersMap.get(sessionUserId);
+      if (!u) {
+        res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      if (siteControls && siteControls.dailySpinEnabled === false) {
+        res.status(403).json({ ok: false, error: 'Bonus Spin is currently paused by Admin.' });
+        return;
+      }
+      const activePlan = findServerTier(u.activePlanId);
+      if (!activePlan || Number(activePlan.minAmount) <= 0) {
+        res.status(403).json({ ok: false, error: 'Buy a paid plan (R1–R3) to unlock Bonus Spin.' });
+        return;
+      }
+      if ((Number(u.spinCredits) || 0) <= 0) {
+        res.status(409).json({ ok: false, error: 'No spin ticket left.' });
+        return;
+      }
+
+      const rawPrizes = appContent?.publicCms?.dailySpinRealPrizes;
+      const realPrizes =
+        Array.isArray(rawPrizes) && rawPrizes.length > 0 && rawPrizes.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)
+          ? (rawPrizes as number[])
+          : [1, 2, 3, 4, 5];
+      const requested = Number(req.body?.requestedPrize);
+      const matched =
+        Number.isFinite(requested) && requested >= 0
+          ? realPrizes.find((p) => Math.abs(p - requested) < 0.01)
+          : undefined;
+      const bonus = Number((matched ?? realPrizes[0] ?? 1).toFixed(2));
+
+      u.spinCredits = Math.max(0, (Number(u.spinCredits) || 0) - 1);
+      u.totalSpinsUsed = Math.max(0, (Number(u.totalSpinsUsed) || 0) + 1);
+      u.walletBalance = Number((u.walletBalance + bonus).toFixed(2));
+      u.totalEarnings = Number((u.totalEarnings + bonus).toFixed(2));
+      u.updatedAtMs = Date.now();
+      await upsertMemberSql(u);
+      saveUsers();
+
+      res.json({ ok: true, bonus, user: publicUser(u) });
+    } catch (err) {
+      console.error('[Spin Wheel Error]', err);
       res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
   });

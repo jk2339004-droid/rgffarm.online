@@ -19,13 +19,13 @@
     "boundAccounts": [
       {
         "id": "BND-1797873199031",
-        "gatewayId": "gw-tng",
-        "gatewayName": "Touch 'n Go eWallet",
-        "provider": "tng",
+        "boundAt": "21 Dec 2026",
         "bankName": "Touch 'n Go eWallet",
+        "provider": "tng",
+        "gatewayId": "gw-tng",
         "accountName": "touchandgo",
-        "accountNumber": "777788899",
-        "boundAt": "21 Dec 2026"
+        "gatewayName": "Touch 'n Go eWallet",
+        "accountNumber": "777788899"
       }
     ],
     "spinCredits": 0,
@@ -34,11 +34,13 @@
     "freeTaskUsed": true,
     "realName": "touchandgo",
     "realNameVerified": true,
+    "validReferralsCount": 0,
+    "teamSizeCount": 0,
     "legacySnapshot": {
-      "walletBalance": 16.03,
-      "totalEarnings": 26.03,
+      "capturedAt": "30 Dec 2026, 01:55",
       "activePlanId": null,
-      "capturedAt": "30 Dec 2026, 01:55"
+      "totalEarnings": 26.03,
+      "walletBalance": 16.03
     }
   },
   {
@@ -64,11 +66,13 @@
     "paidSpinPlanIdsClaimed": [],
     "freeTaskUsed": false,
     "realNameVerified": false,
+    "validReferralsCount": 0,
+    "teamSizeCount": 0,
     "legacySnapshot": {
-      "walletBalance": 600,
-      "totalEarnings": 0,
+      "capturedAt": "30 Dec 2026, 01:55",
       "activePlanId": null,
-      "capturedAt": "30 Dec 2026, 01:55"
+      "totalEarnings": 0,
+      "walletBalance": 600
     }
   }
 ]

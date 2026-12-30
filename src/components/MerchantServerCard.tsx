@@ -266,13 +266,13 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
             <div>
               <p className="font-extrabold text-[#132a1c]">
                 {isClaimMode
-                  ? 'First-Run Setup: Create Your Server Admin Password'
+                  ? 'First-Time Setup: Set Any Server Admin Password'
                   : 'Unlock Server Database & Payment Orders'}
               </p>
               <p className="text-[11px] text-[#5c7264] mt-0.5">
                 {isClaimMode
-                  ? 'First time only: choose your own password (4+ chars) and tap Set & Unlock. You can change it anytime later.'
-                  : 'Enter your Server Admin passcode to sync all registered users and approve/reject live orders.'}
+                  ? 'No preset passcode needed yet — enter any 4+ character passcode you choose (e.g. your /admin passcode) and tap Set & Unlock. You can change it anytime later.'
+                  : 'Enter the Server Admin passcode you set (or re-login once at /admin) to sync all users and approve/reject live orders.'}
               </p>
             </div>
           </div>

@@ -94,8 +94,10 @@ import {
   upsertSingleRequestInFirestore
 } from './lib/firebase';
 import {
+  activatePlanOnServer,
   changeUserPasswordOnServer,
   clearAdminSupportChatOnServer,
+  completeTaskOnServer,
   deleteAdminUserOnServer,
   fetchAdminAppContent,
   fetchAdminSupportMessagesFromServer,
@@ -120,9 +122,11 @@ import {
   sendAdminSupportMessageToServer,
   sendUserSupportMessageToServer,
   setStoredUserSessionToken,
+  spinWheelOnServer,
   submitModeratorAppOnServer,
   syncUserProfileToServer,
-  type PublicSiteControlsPayload
+  type PublicSiteControlsPayload,
+  type UserDailyProgressPayload
 } from './utils/userDbApi';
 import {
   ThemeModeId,
@@ -1246,7 +1250,7 @@ export default function App() {
     async (nextCfg?: SiteConfig, silent = false) => {
       if (!merchantAdminToken) {
         if (!silent) {
-          showToast('Saved locally. Unlock Server Admin inside Users & Finance to push to all phones.');
+          showToast('Saved locally. Unlock Server Admin inside Cloud & Server Sync to push to all phones.');
         }
         return;
       }
@@ -1672,6 +1676,41 @@ export default function App() {
     []
   );
 
+  // Prevent background polling from overwriting in-flight balance/plan mutations
+  const mutationInFlightUntilRef = React.useRef<number>(0);
+
+  const mergeServerRequestsIntoTransactions = React.useCallback(
+    (srvReqs: DepositWithdrawRequest[], existingTxs: WalletTransaction[]): WalletTransaction[] => {
+      const next = [...existingTxs];
+      const indexById = new Map<string, number>();
+      next.forEach((tx, idx) => indexById.set(tx.id, idx));
+      for (const sr of srvReqs) {
+        const mappedStatus: 'Approved' | 'Rejected' | 'Pending' =
+          sr.status === 'approved' ? 'Approved' : sr.status === 'rejected' ? 'Rejected' : 'Pending';
+        const mappedType: WalletTransaction['type'] = sr.type === 'withdraw' ? 'Withdraw' : 'Recharge';
+        const existingIdx = indexById.get(sr.id);
+        if (existingIdx !== undefined) {
+          if (next[existingIdx].status !== mappedStatus) {
+            next[existingIdx] = { ...next[existingIdx], status: mappedStatus };
+          }
+        } else {
+          next.push({
+            id: sr.id,
+            type: mappedType,
+            amount: Number(sr.amount) || 0,
+            method: sr.method || (sr.type === 'withdraw' ? 'Withdrawal' : 'Deposit'),
+            date: sr.date || 'Recent',
+            status: mappedStatus,
+            reference: sr.reference
+          });
+          indexById.set(sr.id, next.length - 1);
+        }
+      }
+      return next;
+    },
+    []
+  );
+
   // Live authoritative sync of signed-in member's balance, plan, status & approved/rejected requests
   const knownReqStatusRef = React.useRef<Map<string, string>>(new Map());
   useEffect(() => {
@@ -1694,27 +1733,38 @@ export default function App() {
 
       setManagedUsers((prev) => mergeServerAndLocalUsers([srv], prev));
 
-      if (typeof srv.walletBalance === 'number' && Number.isFinite(srv.walletBalance)) {
-        setWalletBalance((prev) => {
-          if (Math.abs(srv.walletBalance - prev) > 0.005) {
-            if (srv.walletBalance > prev) setHasDeposited(true);
-            return srv.walletBalance;
-          }
-          return prev;
-        });
-      }
-      if (typeof srv.totalEarnings === 'number' && Number.isFinite(srv.totalEarnings)) {
-        setTotalEarnings((prev) => (srv.totalEarnings > prev ? srv.totalEarnings : prev));
-      }
-      if (srv.activePlanId !== undefined && srv.activePlanId !== null) {
-        setActivePlanId((prev) => (prev !== srv.activePlanId ? srv.activePlanId : prev));
-        setHasDeposited(true);
-      }
-      if (typeof srv.spinCredits === 'number' && Number.isFinite(srv.spinCredits)) {
-        setSpinCredits((prev) => (prev !== srv.spinCredits ? srv.spinCredits! : prev));
-      }
-      if (Array.isArray(srv.paidSpinPlanIdsClaimed) && srv.paidSpinPlanIdsClaimed.length > 0) {
-        setPaidSpinPlanIdsClaimed(srv.paidSpinPlanIdsClaimed);
+      const skipNumericOverwrite = Date.now() < mutationInFlightUntilRef.current;
+      if (!skipNumericOverwrite) {
+        if (typeof srv.walletBalance === 'number' && Number.isFinite(srv.walletBalance)) {
+          setWalletBalance((prev) => {
+            if (Math.abs(srv.walletBalance - prev) > 0.005) {
+              if (srv.walletBalance > prev) setHasDeposited(true);
+              return srv.walletBalance;
+            }
+            return prev;
+          });
+        }
+        if (typeof srv.totalEarnings === 'number' && Number.isFinite(srv.totalEarnings)) {
+          setTotalEarnings((prev) => (srv.totalEarnings > prev ? srv.totalEarnings : prev));
+        }
+        if (srv.activePlanId !== undefined && srv.activePlanId !== null) {
+          setActivePlanId((prev) => (prev !== srv.activePlanId ? srv.activePlanId : prev));
+          setHasDeposited(true);
+        }
+        if (typeof srv.spinCredits === 'number' && Number.isFinite(srv.spinCredits)) {
+          setSpinCredits((prev) => (prev !== srv.spinCredits ? srv.spinCredits! : prev));
+        }
+        if (Array.isArray(srv.paidSpinPlanIdsClaimed) && srv.paidSpinPlanIdsClaimed.length > 0) {
+          setPaidSpinPlanIdsClaimed(srv.paidSpinPlanIdsClaimed);
+        }
+        if (res.dailyProgress && res.dailyProgress.dateKey === getTodayDateKey()) {
+          setTodayTaskIncome((prev) =>
+            res.dailyProgress!.earned > prev ? res.dailyProgress!.earned : prev
+          );
+          setFeedingRoundsDone((prev) =>
+            res.dailyProgress!.roundsDone > prev ? res.dailyProgress!.roundsDone : prev
+          );
+        }
       }
 
       const srvReqs = res.requests || [];
@@ -1742,15 +1792,7 @@ export default function App() {
           }
         }
         knownReqStatusRef.current = statusMap;
-        setTransactions((prev) =>
-          prev.map((tx) => {
-            const st = statusMap.get(tx.id);
-            if (!st) return tx;
-            const nextStatus: 'Approved' | 'Rejected' | 'Pending' =
-              st === 'approved' ? 'Approved' : st === 'rejected' ? 'Rejected' : 'Pending';
-            return tx.status === nextStatus ? tx : { ...tx, status: nextStatus };
-          })
-        );
+        setTransactions((prev) => mergeServerRequestsIntoTransactions(srvReqs, prev));
       }
     };
 
@@ -1765,7 +1807,14 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [isAuthenticated, activeUserDeleted, adminOpen, mergeServerAndLocalRequests, mergeServerAndLocalUsers]);
+  }, [
+    isAuthenticated,
+    activeUserDeleted,
+    adminOpen,
+    mergeServerAndLocalRequests,
+    mergeServerAndLocalUsers,
+    mergeServerRequestsIntoTransactions
+  ]);
 
   const handleRefreshServerUsers = React.useCallback(
     async (silent = false) => {
@@ -1805,7 +1854,7 @@ export default function App() {
 
   const handleRescueLocalUsers = React.useCallback(async () => {
     if (!merchantAdminToken) {
-      showToast('Unlock Server Admin passcode first inside Users & Finance.');
+      showToast('Unlock Server Admin passcode first inside Cloud & Server Sync.');
       return;
     }
     setServerSyncing(true);
@@ -2740,11 +2789,19 @@ export default function App() {
         setEarningsClaimedToday(true);
       }
       if (safeCredit > 0) {
+        mutationInFlightUntilRef.current = Date.now() + 6000;
         setWalletBalance((prev) => Number((prev + safeCredit).toFixed(2)));
         setTotalEarnings((prev) => Number((prev + safeCredit).toFixed(2)));
         setTodayTaskIncome((prev) => {
           const next = Number((prev + safeCredit).toFixed(2));
           return activePlan ? Math.min(dailyReturnAmount, next) : next;
+        });
+        void completeTaskOnServer({ amount: safeCredit, mode: 'task' }).then((srvTask) => {
+          if (srvTask.ok && srvTask.user) {
+            setWalletBalance(srvTask.user.walletBalance);
+            setTotalEarnings(srvTask.user.totalEarnings);
+            setFreeTaskUsed(Boolean(srvTask.user.freeTaskUsed));
+          }
         });
         setWorkRecords((prev) => [
           {
@@ -2830,11 +2887,19 @@ export default function App() {
     );
 
     if (effectiveCredit > 0) {
+      mutationInFlightUntilRef.current = Date.now() + 6000;
       setWalletBalance((prev) => Number((prev + effectiveCredit).toFixed(2)));
       setTotalEarnings((prev) => Number((prev + effectiveCredit).toFixed(2)));
       setTodayTaskIncome((prev) => {
         const next = Number((prev + effectiveCredit).toFixed(2));
         return activePlan ? Math.min(dailyReturnAmount, next) : next;
+      });
+      void completeTaskOnServer({ amount: effectiveCredit, mode: 'task' }).then((srvTask) => {
+        if (srvTask.ok && srvTask.user) {
+          setWalletBalance(srvTask.user.walletBalance);
+          setTotalEarnings(srvTask.user.totalEarnings);
+          setFreeTaskUsed(Boolean(srvTask.user.freeTaskUsed));
+        }
       });
       setTransactions((prev) => [
         {
@@ -2892,9 +2957,17 @@ export default function App() {
       setFeedingRoundsDone(1);
     }
     setEarningsClaimedToday(true);
+    mutationInFlightUntilRef.current = Date.now() + 6000;
     setWalletBalance((prev) => Number((prev + remainingYield).toFixed(2)));
     setTotalEarnings((prev) => Number((prev + remainingYield).toFixed(2)));
     setTodayTaskIncome(dailyReturnAmount);
+    void completeTaskOnServer({ amount: remainingYield, mode: 'claim' }).then((srvTask) => {
+      if (srvTask.ok && srvTask.user) {
+        setWalletBalance(srvTask.user.walletBalance);
+        setTotalEarnings(srvTask.user.totalEarnings);
+        setFreeTaskUsed(Boolean(srvTask.user.freeTaskUsed));
+      }
+    });
     setTransactions((prev) => [
       {
         id: String(Date.now()),
@@ -2959,6 +3032,7 @@ export default function App() {
     const bonus = Number((matchedPrize ?? realPrizes[0] ?? 1).toFixed(2));
 
     const spinNumber = totalSpinsUsed + 1;
+    mutationInFlightUntilRef.current = Date.now() + 6000;
     setLastSpinAt(now);
     setCheckedInToday(true);
     setCheckInStreak((s) => s + 1);
@@ -2967,6 +3041,14 @@ export default function App() {
     setLastLuckBonus(bonus);
     setWalletBalance((prev) => Number((prev + bonus).toFixed(2)));
     setTotalEarnings((prev) => Number((prev + bonus).toFixed(2)));
+    void spinWheelOnServer(bonus).then((srvSpin) => {
+      if (srvSpin.ok && srvSpin.user) {
+        setWalletBalance(srvSpin.user.walletBalance);
+        setTotalEarnings(srvSpin.user.totalEarnings);
+        if (typeof srvSpin.user.spinCredits === 'number') setSpinCredits(srvSpin.user.spinCredits);
+        if (typeof srvSpin.user.totalSpinsUsed === 'number') setTotalSpinsUsed(srvSpin.user.totalSpinsUsed);
+      }
+    });
     setTransactions((prev) => [
       {
         id: String(now),
@@ -3036,6 +3118,7 @@ export default function App() {
     });
 
     setSelectedTierId(tier.id);
+    mutationInFlightUntilRef.current = Date.now() + 6000;
 
     const balanceDelta =
       (closeReturnAmount > 0 && isAutoReturn ? closeReturnAmount : 0) - tier.minAmount;
@@ -3074,6 +3157,26 @@ export default function App() {
         prev.includes(tier.id) ? prev : [...prev, tier.id]
       );
     }
+
+    void activatePlanOnServer(tier.id).then(async (srvPlan) => {
+      if (srvPlan.ok && srvPlan.user) {
+        setWalletBalance(srvPlan.user.walletBalance);
+        setTotalEarnings(srvPlan.user.totalEarnings);
+        setActivePlanId(srvPlan.user.activePlanId);
+        if (typeof srvPlan.user.spinCredits === 'number') setSpinCredits(srvPlan.user.spinCredits);
+        if (Array.isArray(srvPlan.user.paidSpinPlanIdsClaimed)) {
+          setPaidSpinPlanIdsClaimed(srvPlan.user.paidSpinPlanIdsClaimed);
+        }
+      } else if (!srvPlan.backendUnavailable) {
+        const fresh = await fetchMyServerAccount();
+        if (fresh.ok && fresh.user) {
+          setWalletBalance(fresh.user.walletBalance);
+          setTotalEarnings(fresh.user.totalEarnings);
+          setActivePlanId(fresh.user.activePlanId);
+        }
+        if (srvPlan.error) showToast(srvPlan.error);
+      }
+    });
 
     const newTxList: WalletTransaction[] = [
       {
@@ -3492,6 +3595,7 @@ export default function App() {
       dateKey: getMalaysiaDateKey(),
       reference: payoutRef
     };
+    mutationInFlightUntilRef.current = Date.now() + 6000;
     setWalletBalance((prev) => Math.max(0, Number((prev - val).toFixed(2))));
     const nextWithdrawReqs = [newWithdrawReq, ...requests];
     setRequests(nextWithdrawReqs);
@@ -4715,6 +4819,22 @@ export default function App() {
           };
         })
       );
+      if (merchantAdminToken) {
+        const targetUser = managedUsers.find((u) => u.id === targetApp.userId);
+        if (targetUser) {
+          void patchAdminUserOnServer(merchantAdminToken, targetApp.userId, {
+            managementRole: targetApp.targetRankTitle,
+            walletBalance:
+              cleanBonus > 0
+                ? Number((targetUser.walletBalance + cleanBonus).toFixed(2))
+                : targetUser.walletBalance,
+            totalEarnings:
+              cleanBonus > 0
+                ? Number((targetUser.totalEarnings + cleanBonus).toFixed(2))
+                : targetUser.totalEarnings
+          });
+        }
+      }
       if (cleanBonus > 0 && targetApp.userId === userProfile.memberId && !activeUserDeleted) {
         setWalletBalance((prev) => Number((prev + cleanBonus).toFixed(2)));
         setTotalEarnings((prev) => Number((prev + cleanBonus).toFixed(2)));
@@ -4800,6 +4920,15 @@ export default function App() {
               : u
           )
         );
+        if (merchantAdminToken) {
+          const targetUser = managedUsers.find((u) => u.id === target.userId);
+          if (targetUser) {
+            void patchAdminUserOnServer(merchantAdminToken, target.userId, {
+              walletBalance: Number((targetUser.walletBalance + finalAmount).toFixed(2)),
+              totalEarnings: Number((targetUser.totalEarnings + finalAmount).toFixed(2))
+            });
+          }
+        }
         if (target.userId === userProfile.memberId && !activeUserDeleted) {
           setWalletBalance((prev) => Number((prev + finalAmount).toFixed(2)));
           setTotalEarnings((prev) => Number((prev + finalAmount).toFixed(2)));
@@ -4875,6 +5004,12 @@ export default function App() {
           : u
       )
     );
+    if (merchantAdminToken) {
+      void patchAdminUserOnServer(merchantAdminToken, userId, {
+        walletBalance: Number((targetUser.walletBalance + cleanAmount).toFixed(2)),
+        totalEarnings: Number((targetUser.totalEarnings + cleanAmount).toFixed(2))
+      });
+    }
 
     if (userId === userProfile.memberId && !activeUserDeleted) {
       setWalletBalance((prev) => Number((prev + cleanAmount).toFixed(2)));
@@ -4988,7 +5123,16 @@ export default function App() {
   };
 
   // ==================== USER LOGIN, QUICK REGISTER & LOGOUT ====================
-  const applyAuthenticatedMember = (target: ManagedUser) => {
+  const applyAuthenticatedMember = (
+    target: ManagedUser,
+    options?: {
+      serverRequests?: DepositWithdrawRequest[];
+      dailyProgress?: UserDailyProgressPayload;
+      resetWorkspace?: boolean;
+    }
+  ) => {
+    const isSwitchingAccount = userProfile.memberId !== target.id;
+    const shouldReset = Boolean(options?.resetWorkspace || isSwitchingAccount);
     setActiveUserDeleted(false);
     setUserProfile({
       memberId: target.id,
@@ -5024,6 +5168,45 @@ export default function App() {
     setPaidSpinPlanIdsClaimed(claimedAuth);
     freeTaskLockedRef.current = Boolean(target.freeTaskUsed);
     setFreeTaskUsed(Boolean(target.freeTaskUsed));
+
+    if (shouldReset) {
+      setLivestockValue(targetPlanObj?.minAmount || 0);
+      if (targetPlanObj) {
+        const nowTs = Date.now();
+        setPlanActivatedAt(nowTs);
+        setPlanExpiresAt(nowTs + getPlanValidityDays(targetPlanObj) * 86400000);
+      } else {
+        setPlanActivatedAt(null);
+        setPlanExpiresAt(null);
+      }
+      setWorkRecords([]);
+      setRanchTasks(DEFAULT_RANCH_TASKS);
+      setCheckedInToday(false);
+      setLastSpinAt(null);
+      if (options?.dailyProgress && options.dailyProgress.dateKey === getTodayDateKey()) {
+        setTodayTaskIncome(options.dailyProgress.earned);
+        setFeedingRoundsDone(options.dailyProgress.roundsDone);
+      } else {
+        setTodayTaskIncome(0);
+        setFeedingRoundsDone(0);
+      }
+      setEarningsClaimedToday(false);
+      const sourceReqs = Array.isArray(options?.serverRequests)
+        ? options!.serverRequests!
+        : requests.filter((r) => r.userId === target.id);
+      if (Array.isArray(options?.serverRequests) && options!.serverRequests!.length > 0) {
+        setRequests((prev) => mergeServerAndLocalRequests(options!.serverRequests!, prev));
+        const stMap = new Map<string, string>();
+        for (const sr of options!.serverRequests!) {
+          stMap.set(sr.id, sr.status);
+        }
+        knownReqStatusRef.current = stMap;
+      } else {
+        knownReqStatusRef.current = new Map();
+      }
+      setTransactions(mergeServerRequestsIntoTransactions(sourceReqs, []));
+    }
+
     setIsAuthenticated(true);
     setScreen('home');
     void submitRegistrationToFirestore(target, 'login-sync');
@@ -5044,9 +5227,23 @@ export default function App() {
         ...srvRes.user,
         loginPassword: password
       };
+      const localPendingForUser = requests.filter(
+        (r) => r && r.userId === mergedUser.id && r.status === 'pending'
+      );
+      for (const reqItem of localPendingForUser.slice(0, 15)) {
+        void saveRequestToServer(reqItem);
+      }
+      const combinedReqs = mergeServerAndLocalRequests(
+        srvRes.requests || [],
+        localPendingForUser
+      );
       setManagedUsers((prev) => mergeServerAndLocalUsers([mergedUser], prev));
       setServerUserIds((prev) => (prev.includes(mergedUser.id) ? prev : [mergedUser.id, ...prev]));
-      applyAuthenticatedMember(mergedUser);
+      applyAuthenticatedMember(mergedUser, {
+        serverRequests: combinedReqs,
+        dailyProgress: srvRes.dailyProgress,
+        resetWorkspace: true
+      });
       showToast(`Welcome back, ${mergedUser.fullName} (${mergedUser.id})!`);
       return null;
     }
@@ -5081,8 +5278,28 @@ export default function App() {
       return target.banReason || 'Account restricted. Please contact Live Support.';
     }
 
-    // Auto-save legacy/demo browser user to server DB so they get a live server session token right away
+    // Auto-save legacy/demo browser user + old balance snapshot + pending requests to SQL DB right away
     if (!srvRes.backendUnavailable) {
+      if (legacyMigrationPromiseRef.current) {
+        await legacyMigrationPromiseRef.current.catch(() => undefined);
+      }
+      const localPendingForTarget = requests.filter(
+        (r) => r && r.userId === target.id && r.status === 'pending'
+      );
+      await migrateLegacyPhoneDataToServer([target], localPendingForTarget);
+      const retryLogin = await loginUserOnServer(target.id, expectedPass);
+      if (retryLogin.ok && retryLogin.user) {
+        const syncedUser: ManagedUser = { ...retryLogin.user, loginPassword: expectedPass };
+        setManagedUsers((prev) => mergeServerAndLocalUsers([syncedUser], prev));
+        setServerUserIds((prev) => (prev.includes(target.id) ? prev : [target.id, ...prev]));
+        applyAuthenticatedMember(syncedUser, {
+          serverRequests: retryLogin.requests || localPendingForTarget,
+          dailyProgress: retryLogin.dailyProgress,
+          resetWorkspace: true
+        });
+        showToast(`Welcome back, ${syncedUser.fullName} (${syncedUser.id})!`);
+        return null;
+      }
       const migRes = await registerUserOnServer({
         id: target.id,
         fullName: target.fullName,
@@ -5098,13 +5315,16 @@ export default function App() {
         const syncedUser: ManagedUser = { ...migRes.user, loginPassword: expectedPass };
         setManagedUsers((prev) => mergeServerAndLocalUsers([syncedUser], prev));
         setServerUserIds((prev) => (prev.includes(target.id) ? prev : [target.id, ...prev]));
-        applyAuthenticatedMember(syncedUser);
+        applyAuthenticatedMember(syncedUser, {
+          serverRequests: localPendingForTarget,
+          resetWorkspace: true
+        });
         showToast(`Welcome back, ${syncedUser.fullName} (${syncedUser.id})!`);
         return null;
       }
     }
 
-    applyAuthenticatedMember(target);
+    applyAuthenticatedMember(target, { resetWorkspace: true });
     showToast(`Welcome back, ${target.fullName} (${target.id})!`);
     return null;
   };
@@ -5115,7 +5335,7 @@ export default function App() {
     if (target.status === 'banned') {
       return target.banReason || 'Account restricted. Please contact Live Support.';
     }
-    applyAuthenticatedMember(target);
+    applyAuthenticatedMember(target, { resetWorkspace: true });
     showToast(`Signed in as ${target.fullName} (${target.id})!`);
     return null;
   };
@@ -5293,6 +5513,25 @@ export default function App() {
 
   const handleUserLogout = () => {
     setStoredUserSessionToken(null);
+    knownReqStatusRef.current = new Map();
+    setWalletBalance(0);
+    setTotalEarnings(0);
+    setActivePlanId(null);
+    setPlanActivatedAt(null);
+    setPlanExpiresAt(null);
+    setLivestockValue(0);
+    setHasDeposited(false);
+    setTodayTaskIncome(0);
+    setFeedingRoundsDone(0);
+    setEarningsClaimedToday(false);
+    setWorkRecords([]);
+    setTransactions([]);
+    setSpinCredits(0);
+    setTotalSpinsUsed(0);
+    setPaidSpinPlanIdsClaimed([]);
+    setFreeTaskUsed(false);
+    freeTaskLockedRef.current = false;
+    setRanchTasks(DEFAULT_RANCH_TASKS);
     setIsAuthenticated(false);
     setScreen('home');
     showToast('Signed out cleanly. Sign in anytime with your Member ID or Phone.');

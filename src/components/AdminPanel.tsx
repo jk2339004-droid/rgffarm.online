@@ -1065,7 +1065,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         ? siteControlsSyncedAt
                           ? `Live synced to all phones · ${siteControlsSyncedAt}`
                           : 'Connected — every switch auto-syncs to all phones'
-                        : 'Unlock Server Admin in Users & Finance to push changes to all phones'}
+                        : 'Unlock Server Admin in Cloud & Server Sync to push changes to all phones'}
                     </p>
                   </div>
                 </div>
@@ -1252,7 +1252,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       Launch Security Alert: Default Admin Passcode (1234) is Still Active!
                     </strong>
                     <p className="text-[11px] opacity-90 mt-0.5">
-                      Before sharing your site publicly with real users, change the /admin passcode below and your Server Admin passcode inside Users &amp; Finance.
+                      Before sharing your site publicly with real users, change the /admin passcode below and your Server Admin passcode inside Cloud &amp; Server Sync.
                     </p>
                   </div>
                 </div>
@@ -1328,7 +1328,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-2 bg-[#f7f9f5] border border-[#dce6de] rounded-xl px-3 py-2.5 text-xs">
                 <p className="text-[11px] text-[#4b6355]">
-                  Password changes auto-save for <strong className="font-mono">/admin</strong> login. To change Server DB password or run Firebase Cloud Backup, open <strong>Users &amp; Finance</strong>.
+                  Password changes auto-save for <strong className="font-mono">/admin</strong> login. To change Server DB password or run Firebase Cloud Backup, open <strong>Cloud &amp; Server Sync</strong>.
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -2979,6 +2979,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </button>
                 </div>
               </div>
+
+              {!merchantAdminToken && (
+                <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[#92400e]">
+                    Server Admin locked — unlock in Cloud &amp; Server Sync to sync live server users, restore old balances &amp; save edits to Cloud SQL.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleTabSelect('sync')}
+                    className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
+                  >
+                    Unlock Server DB →
+                  </button>
+                </div>
+              )}
 
               {/* Step 1: Status Filter + Search */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
