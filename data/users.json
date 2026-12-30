@@ -1,1 +1,74 @@
-[]
+[
+  {
+    "id": "RGF-6260",
+    "fullName": "jishankkk",
+    "email": "frlenacerjishan@gmail.com",
+    "phone": "+601164143799",
+    "walletBalance": 0,
+    "totalEarnings": 0,
+    "activePlanId": null,
+    "status": "active",
+    "createdAt": "18 Dec 2026",
+    "registeredAtMs": 1798595742431,
+    "updatedAtMs": 1798595742431,
+    "passwordSalt": "ecbf38496a97e50a5a6a6652b639d4aa",
+    "passwordHash": "d45c90ca78a13a0f1de94c3d8c2fa047d08a27a6ed570427766e306a7ca21b511b87da2253e744f10eac42a65b55c69ec69da765e31fa851dd3b658bd906e4af",
+    "fundPassword": "12345678",
+    "avatarLogo": "/assets/aistudio/WhatsApp_Image_2026-12-15_at_6.41.51_PM__2__667aa5dc.jpeg",
+    "referralCode": "RGF-GOAT-5647",
+    "boundAccounts": [
+      {
+        "id": "BND-1797873199031",
+        "gatewayId": "gw-tng",
+        "gatewayName": "Touch 'n Go eWallet",
+        "provider": "tng",
+        "bankName": "Touch 'n Go eWallet",
+        "accountName": "touchandgo",
+        "accountNumber": "777788899",
+        "boundAt": "21 Dec 2026"
+      }
+    ],
+    "spinCredits": 0,
+    "totalSpinsUsed": 0,
+    "paidSpinPlanIdsClaimed": [],
+    "freeTaskUsed": true,
+    "realName": "touchandgo",
+    "realNameVerified": true,
+    "legacySnapshot": {
+      "walletBalance": 16.03,
+      "totalEarnings": 26.03,
+      "activePlanId": null,
+      "capturedAt": "30 Dec 2026, 01:55"
+    }
+  },
+  {
+    "id": "RGF-2873",
+    "fullName": "jkkhan",
+    "email": "jk2339004@gmail.com",
+    "phone": "+601164143795",
+    "walletBalance": 0,
+    "totalEarnings": 0,
+    "activePlanId": null,
+    "status": "active",
+    "createdAt": "18 Dec 2026",
+    "registeredAtMs": 1798595742431,
+    "updatedAtMs": 1798595742431,
+    "passwordSalt": "8e361f3cfd817a52610097daa8af9b60",
+    "passwordHash": "f3506b47733b6b4d6d22eb39a2055f0a492e7bdbdd485c52dfbdda26f195f5ba982ba4da819145972b23a62c169e4d9efd45999065cf58f79cd72dfca57937cd",
+    "fundPassword": "",
+    "avatarLogo": "/assets/aistudio/WhatsApp_Image_2026-12-15_at_6.41.51_PM__2__667aa5dc.jpeg",
+    "referralCode": "RGF-GOAT-5647",
+    "boundAccounts": [],
+    "spinCredits": 0,
+    "totalSpinsUsed": 0,
+    "paidSpinPlanIdsClaimed": [],
+    "freeTaskUsed": false,
+    "realNameVerified": false,
+    "legacySnapshot": {
+      "walletBalance": 600,
+      "totalEarnings": 0,
+      "activePlanId": null,
+      "capturedAt": "30 Dec 2026, 01:55"
+    }
+  }
+]

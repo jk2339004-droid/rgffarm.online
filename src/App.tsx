@@ -4767,24 +4767,66 @@ export default function App() {
       createdAt
     });
 
-    if (!srvRes.ok || !srvRes.user) {
+    let savedUser: ManagedUser;
+    let savedToServer = false;
+
+    if (srvRes.ok && srvRes.user) {
+      savedUser = {
+        ...srvRes.user,
+        loginPassword: cleanPass,
+        boundAccounts: [],
+        paidSpinPlanIdsClaimed: [],
+        freeTaskUsed: false
+      };
+      savedToServer = true;
+    } else if (srvRes.backendUnavailable) {
+      // Static preview link or brief proxy outage: allow account creation locally so user is never blocked.
+      // It will auto-sync to the live server DB via /api/users/migrate-legacy once the backend is reachable.
+      const emailLower = cleanEmail.toLowerCase();
+      const dupId = managedUsers.some((u) => u.id.toLowerCase() === payload.memberId.toLowerCase());
+      if (dupId) {
+        return 'Member ID is already registered. Tap New ID or Sign In.';
+      }
+      if (
+        emailLower &&
+        managedUsers.some((u) => u.email && u.email.toLowerCase() === emailLower)
+      ) {
+        return 'This email is already registered. Please Sign In.';
+      }
+      savedUser = {
+        id: payload.memberId,
+        fullName: cleanName,
+        phone: cleanPhone || '+60',
+        email: cleanEmail,
+        walletBalance: 0,
+        totalEarnings: 0,
+        activePlanId: null,
+        status: 'active',
+        createdAt,
+        loginPassword: cleanPass,
+        fundPassword: payload.fundPassword.trim(),
+        referralCode: payload.referralCode.trim(),
+        avatarLogo: payload.avatarLogo || LOGOS.darkGreenGold,
+        boundAccounts: [],
+        spinCredits: 0,
+        totalSpinsUsed: 0,
+        paidSpinPlanIdsClaimed: [],
+        freeTaskUsed: false
+      };
+    } else {
       return (
         srvRes.error ||
         'Could not save your account to the server right now. Please try again.'
       );
     }
 
-    const newUser: ManagedUser = {
-      ...srvRes.user,
-      loginPassword: cleanPass,
-      boundAccounts: [],
-      paidSpinPlanIdsClaimed: [],
-      freeTaskUsed: false
-    };
+    const newUser = savedUser;
 
     setManagedUsers((prev) => [newUser, ...prev.filter((u) => u.id !== newUser.id)]);
-    setServerUserIds((prev) => (prev.includes(newUser.id) ? prev : [newUser.id, ...prev]));
-    setServerUserCount((prev) => (typeof prev === 'number' ? prev + 1 : 1));
+    if (savedToServer) {
+      setServerUserIds((prev) => (prev.includes(newUser.id) ? prev : [newUser.id, ...prev]));
+      setServerUserCount((prev) => (typeof prev === 'number' ? prev + 1 : 1));
+    }
     setFeedingRoundsDone(0);
     setTodayTaskIncome(0);
     setWorkRecords([]);
@@ -4812,7 +4854,11 @@ export default function App() {
     });
 
     applyAuthenticatedMember(newUser);
-    showToast(`Account saved! Welcome ${cleanName} (${newUser.id}).`);
+    showToast(
+      savedToServer
+        ? `Account saved! Welcome ${cleanName} (${newUser.id}).`
+        : `Account created! Welcome ${cleanName} (${newUser.id}). Auto-syncing with server...`
+    );
     return null;
   };
 

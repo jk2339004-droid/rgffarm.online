@@ -65,7 +65,14 @@ export async function registerUserOnServer(payload: {
   referralCode: string;
   avatarLogo: string;
   createdAt: string;
-}): Promise<{ ok: boolean; user?: ManagedUser; token?: string; error?: string; status?: number }> {
+}): Promise<{
+  ok: boolean;
+  user?: ManagedUser;
+  token?: string;
+  error?: string;
+  status?: number;
+  backendUnavailable?: boolean;
+}> {
   try {
     const res = await fetch('/api/users/register', {
       method: 'POST',
@@ -74,20 +81,44 @@ export async function registerUserOnServer(payload: {
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        status: res.status,
+        backendUnavailable: true,
+        error: 'Server API unavailable on this link.'
+      };
+    }
     const data = await res.json().catch(() => ({}));
     if (data?.token) {
       setStoredUserSessionToken(String(data.token));
     }
-    return { ok: Boolean(res.ok && data?.ok), user: data?.user, token: data?.token, error: data?.error, status: res.status };
+    const isProxyErr = res.status === 404 || res.status === 405 || res.status === 502 || res.status === 503 || res.status === 504;
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      user: data?.user,
+      token: data?.token,
+      error: data?.error,
+      status: res.status,
+      backendUnavailable: isProxyErr && !data?.error
+    };
   } catch {
-    return { ok: false, error: 'Network error while saving account.' };
+    return { ok: false, backendUnavailable: true, error: 'Network error while saving account.' };
   }
 }
 
 export async function loginUserOnServer(
   identifier: string,
   password: string
-): Promise<{ ok: boolean; user?: ManagedUser; token?: string; error?: string; status?: number }> {
+): Promise<{
+  ok: boolean;
+  user?: ManagedUser;
+  token?: string;
+  error?: string;
+  status?: number;
+  backendUnavailable?: boolean;
+}> {
   try {
     const res = await fetch('/api/users/login', {
       method: 'POST',
@@ -96,13 +127,28 @@ export async function loginUserOnServer(
       cache: 'no-store',
       body: JSON.stringify({ identifier, password })
     });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        status: res.status,
+        backendUnavailable: true,
+        error: 'Server API unavailable on this link.'
+      };
+    }
     const data = await res.json().catch(() => ({}));
     if (data?.token) {
       setStoredUserSessionToken(String(data.token));
     }
-    return { ok: Boolean(res.ok && data?.ok), user: data?.user, token: data?.token, error: data?.error, status: res.status };
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      user: data?.user,
+      token: data?.token,
+      error: data?.error,
+      status: res.status
+    };
   } catch {
-    return { ok: false, error: 'Network error during sign in.' };
+    return { ok: false, backendUnavailable: true, error: 'Network error during sign in.' };
   }
 }
 
