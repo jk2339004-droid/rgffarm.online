@@ -57,6 +57,8 @@ interface AdminAnalyticsDashboardProps {
   feedingRoundsDone: number;
   onJumpToTab: (
     tab:
+      | 'users'
+      | 'sync'
       | 'system'
       | 'gateways'
       | 'plans'
@@ -65,7 +67,8 @@ interface AdminAnalyticsDashboardProps {
       | 'cashcodes'
       | 'moderators'
       | 'support'
-      | 'cms'
+      | 'cms',
+    financeFilter?: 'all' | 'deposit' | 'withdraw'
   ) => void;
   onLoginAsUser: (userId: string) => void;
   onOpenUserChat: (userId: string) => void;
@@ -573,37 +576,42 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
             label: 'Pending Deposits',
             count: metrics.totalPendingDeposits,
             tab: 'finance' as const,
+            financeFilter: 'deposit' as const,
             tone: 'bg-[#ecfdf5] border-[#86efac] text-[#14532d]'
           },
           {
             label: 'Pending Withdraws',
             count: metrics.totalPendingWithdraws,
             tab: 'finance' as const,
+            financeFilter: 'withdraw' as const,
             tone: 'bg-[#fffbeb] border-[#fde047] text-[#854d0e]'
           },
           {
             label: 'Unread Chats',
             count: metrics.unreadSupport,
             tab: 'support' as const,
+            financeFilter: undefined,
             tone: 'bg-[#eff6ff] border-[#93c5fd] text-[#1e40af]'
           },
           {
             label: 'Partner Apps',
             count: metrics.pendingModApps,
             tab: 'moderators' as const,
+            financeFilter: undefined,
             tone: 'bg-[#f5f3ff] border-[#c4b5fd] text-[#5b21b6]'
           },
           {
             label: 'Plan Returns',
             count: metrics.pendingPlanReturns,
             tab: 'plans' as const,
+            financeFilter: undefined,
             tone: 'bg-[#fef2f2] border-[#fca5a5] text-[#991b1b]'
           }
         ].map((card) => (
           <button
             key={card.label}
             type="button"
-            onClick={() => onJumpToTab(card.tab)}
+            onClick={() => onJumpToTab(card.tab, card.financeFilter)}
             className={`rounded-2xl border p-3 text-left hover:brightness-95 transition ${card.tone}`}
           >
             <p className="text-lg font-extrabold tabular-nums leading-tight">{card.count}</p>
@@ -810,15 +818,24 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
               Inspect any member account, chat directly, or log straight into their account
             </p>
           </div>
-          <div className="relative w-full sm:w-56">
-            <Search className="w-3.5 h-3.5 text-[#5c7264] absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={userQuery}
-              onChange={(e) => setUserQuery(e.target.value)}
-              placeholder="Search ID, name, phone..."
-              className="w-full min-h-[38px] pl-8 pr-3 py-1.5 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] text-xs outline-none focus:border-[#16a34a]"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onJumpToTab('users')}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#edf6ef] hover:bg-[#dcfce7] border border-[#cde0d1] text-[#14532d] text-[11px] font-extrabold whitespace-nowrap shrink-0"
+            >
+              Open All Users Section →
+            </button>
+            <div className="relative w-full sm:w-52">
+              <Search className="w-3.5 h-3.5 text-[#5c7264] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={userQuery}
+                onChange={(e) => setUserQuery(e.target.value)}
+                placeholder="Search ID, name, phone..."
+                className="w-full min-h-[38px] pl-8 pr-3 py-1.5 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] text-xs outline-none focus:border-[#16a34a]"
+              />
+            </div>
           </div>
         </div>
 

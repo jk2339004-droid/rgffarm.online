@@ -880,6 +880,7 @@ export default function App() {
   });
   const [fbAdminEmail, setFbAdminEmail] = useState<string | null>(null);
   const [fbSyncConnecting, setFbSyncConnecting] = useState<boolean>(false);
+  const [fbUnauthorizedHost, setFbUnauthorizedHost] = useState<string | null>(null);
   const [serverUserIds, setServerUserIds] = useState<string[]>([]);
   const [serverUserCount, setServerUserCount] = useState<number | null>(null);
   const [serverSyncing, setServerSyncing] = useState<boolean>(false);
@@ -1905,12 +1906,19 @@ export default function App() {
 
   const handleConnectFirebaseAdmin = React.useCallback(async () => {
     setFbSyncConnecting(true);
+    setFbUnauthorizedHost(null);
     try {
       const u = await signInFirebaseAdminWithGoogle();
       showToast(`Google Cloud Live Sync connected (${u.email || 'Admin'})!`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('popup-closed-by-user')) {
+      if (msg.includes('auth/unauthorized-domain')) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        if (host) setFbUnauthorizedHost(host);
+        showToast(
+          `Domain (${host}) needs to be added to Firebase Authorized Domains, or open the main ais-dev link.`
+        );
+      } else if (msg.includes('popup-closed-by-user')) {
         showToast('Google Sign-In popup closed. Tap Connect again to enable live sync.');
       } else {
         showToast('Sign in with Admin Google account (jk2339004@gmail.com) to sync live.');
@@ -5474,6 +5482,7 @@ export default function App() {
           }
           fbAdminEmail={fbAdminEmail}
           fbSyncConnecting={fbSyncConnecting}
+          fbUnauthorizedHost={fbUnauthorizedHost}
           onConnectFirebaseAdmin={() => void handleConnectFirebaseAdmin()}
           onSaveSiteControls={(nextCfg, silent) => void handleSaveSiteControls(nextCfg, silent)}
           siteControlsSaving={siteControlsSaving}

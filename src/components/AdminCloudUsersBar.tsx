@@ -8,6 +8,7 @@ import {
   Copy,
   Database,
   Download,
+  ExternalLink,
   LogIn,
   LogOut,
   RefreshCw,
@@ -46,6 +47,10 @@ interface AdminCloudUsersBarProps {
 
 function parseFriendlyError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Domain not authorized for Google Sign-In (${host}). Add this domain in Firebase Console -> Authentication -> Settings -> Authorized domains, or open the main ais-dev app link.`;
+  }
   try {
     const parsed = JSON.parse(raw);
     if (parsed?.error) {
@@ -82,8 +87,8 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   const [fbUser, setFbUser] = useState<User | null>(null);
   const [cloudBusy, setCloudBusy] = useState<'signin' | 'backup' | 'restore' | null>(null);
   const [cloudError, setCloudError] = useState<string>('');
+  const [unauthorizedHost, setUnauthorizedHost] = useState<string>('');
   const [lastCloudInfo, setLastCloudInfo] = useState<string>('');
-  const [showDbDetails, setShowDbDetails] = useState<boolean>(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -197,11 +202,16 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
 
   const handleGoogleSignIn = async () => {
     setCloudError('');
+    setUnauthorizedHost('');
     setCloudBusy('signin');
     try {
       const u = await signInFirebaseAdminWithGoogle();
       showToast(`Connected Google Cloud Admin: ${u.email || u.displayName || 'Admin'}`);
     } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      if (raw.includes('auth/unauthorized-domain') && typeof window !== 'undefined') {
+        setUnauthorizedHost(window.location.hostname);
+      }
       setCloudError(parseFriendlyError(err));
     } finally {
       setCloudBusy(null);
@@ -245,26 +255,22 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         <div>
           <h2 className="text-sm font-extrabold text-[#132a1c] flex items-center gap-2">
             <Database className="w-4 h-4 text-[#16a34a]" />
-            <span>Database, Registered Users &amp; Cloud Backup Center</span>
+            <span>Registered Users, Requests &amp; Backup Center</span>
           </h2>
           <p className="text-[11px] text-[#5c7264] mt-0.5">
-            Connected to <strong>Google Firebase Cloud Firestore</strong> (not SQL, not Cloudflare) + automatic server backup.
+            All registrations, deposits, withdrawals, support messages, and settings save directly to the live database.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
-          <span className="px-2.5 py-1 rounded-lg bg-[#e0f2fe] text-[#0369a1] inline-flex items-center gap-1">
-            <Cloud className="w-3.5 h-3.5" />
-            <span>{fbUser ? 'Firebase Connected' : 'Firebase Ready'}</span>
-          </span>
           {merchantAdminToken ? (
             <span className="px-2.5 py-1 rounded-lg bg-[#dcfce7] text-[#15803d] inline-flex items-center gap-1">
               <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Server DB Linked ({serverUserCount ?? stats.total})</span>
+              <span>Live Database Linked ({serverUserCount ?? stats.total})</span>
             </span>
           ) : (
             <span className="px-2.5 py-1 rounded-lg bg-[#fef3c7] text-[#92400e] inline-flex items-center gap-1">
               <AlertTriangle className="w-3.5 h-3.5" />
-              <span>Unlock Server below to sync devices</span>
+              <span>Unlock Admin Session below to manage</span>
             </span>
           )}
         </div>
@@ -308,81 +314,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           </p>
           <p className="text-[11px] font-bold text-[#5c7264]">Browser-Only</p>
         </div>
-      </div>
-
-      {/* Connected Firebase & Database Details */}
-      <div className="rounded-xl border border-[#bae6fd] bg-[#f0f9ff] p-3 space-y-2 text-[11px]">
-        <div className="flex items-center justify-between gap-2">
-          <p className="font-extrabold text-[#0c4a6e] flex items-center gap-1.5">
-            <Cloud className="w-3.5 h-3.5 text-[#0284c7]" />
-            <span>Where Is My Database? (Firebase Info)</span>
-          </p>
-          <button
-            type="button"
-            onClick={() => setShowDbDetails((prev) => !prev)}
-            className="font-bold text-[#0369a1] hover:underline"
-          >
-            {showDbDetails ? 'Hide' : 'Show'}
-          </button>
-        </div>
-        {showDbDetails && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 text-[#0f172a]">
-            <div className="bg-white/90 border border-[#e0f2fe] rounded-lg px-2.5 py-2 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <span className="text-[10px] font-bold text-[#64748b] block">
-                  Database Type (NOT SQL / NOT Cloudflare)
-                </span>
-                <span className="font-extrabold text-[#0c4a6e] block truncate">
-                  Google Firebase Cloud Firestore (NoSQL)
-                </span>
-              </div>
-            </div>
-            <div className="bg-white/90 border border-[#e0f2fe] rounded-lg px-2.5 py-2 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <span className="text-[10px] font-bold text-[#64748b] block">
-                  Firebase Project ID
-                </span>
-                <span className="font-mono font-extrabold text-[#0c4a6e] block truncate">
-                  {firebaseConfig.projectId}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText(firebaseConfig.projectId, 'Firebase Project ID')}
-                className="p-1.5 rounded-md hover:bg-[#e0f2fe] text-[#0369a1] shrink-0"
-                title="Copy Project ID"
-              >
-                <Copy className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="bg-white/90 border border-[#e0f2fe] rounded-lg px-2.5 py-2 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <span className="text-[10px] font-bold text-[#64748b] block">
-                  Firestore Database Name
-                </span>
-                <span className="font-mono font-bold text-[#0c4a6e] block truncate">
-                  {firebaseConfig.firestoreDatabaseId}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText(firebaseConfig.firestoreDatabaseId, 'Database Name')}
-                className="p-1.5 rounded-md hover:bg-[#e0f2fe] text-[#0369a1] shrink-0"
-                title="Copy Database Name"
-              >
-                <Copy className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="bg-white/90 border border-[#e0f2fe] rounded-lg px-2.5 py-2">
-              <span className="text-[10px] font-bold text-[#64748b] block">
-                Authorized Admin Google Account
-              </span>
-              <span className="font-mono font-bold text-[#14532d] block truncate">
-                jk2339004@gmail.com
-              </span>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Server & JSON Backup Action Buttons */}
@@ -508,8 +439,29 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       </div>
 
       {cloudError && (
-        <div className="text-[11px] font-bold text-[#991b1b] bg-[#fef2f2] border border-[#fecaca] rounded-xl px-3 py-2">
-          {cloudError}
+        <div className="text-[11px] font-bold text-[#991b1b] bg-[#fef2f2] border border-[#fecaca] rounded-xl px-3 py-2.5 space-y-2">
+          <p>{cloudError}</p>
+          {unauthorizedHost && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => copyText(unauthorizedHost, 'Domain name')}
+                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#fee2e2] border border-[#fca5a5] text-[#991b1b] text-[10.5px] font-extrabold inline-flex items-center gap-1"
+              >
+                <Copy className="w-3 h-3" />
+                <span>Copy Domain ({unauthorizedHost})</span>
+              </button>
+              <a
+                href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1.5 rounded-lg bg-[#991b1b] hover:bg-[#7f1d1d] text-white text-[10.5px] font-extrabold inline-flex items-center gap-1"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>Add in Firebase Authorized Domains</span>
+              </a>
+            </div>
+          )}
         </div>
       )}
     </div>

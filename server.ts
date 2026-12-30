@@ -6,6 +6,20 @@ import path from 'node:path';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
+import { isSqlConfigured } from './src/db/index.ts';
+import {
+  deleteMemberSql,
+  deleteSupportMessagesForUserSql,
+  getOrCreateUser,
+  hydrateAllFromSql,
+  markSupportReadSql,
+  saveStoreKvSql,
+  upsertMemberSql,
+  upsertOrderSql,
+  upsertRequestSql,
+  upsertSupportMessageSql,
+} from './src/db/users.ts';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 
 type OrderStatus = 'created' | 'pending' | 'paid' | 'rejected' | 'expired' | 'cancelled';
 type GatewayProvider = 'duitnow' | 'tng' | 'maybank' | 'boost' | 'bank';
@@ -185,16 +199,20 @@ function saveOrders(): void {
   }
 }
 
+let adminAuthCache: AdminAuthStore | null = null;
+
 function readAdminAuthStore(): AdminAuthStore | null {
+  if (adminAuthCache) return adminAuthCache;
   try {
     if (!fs.existsSync(ADMIN_AUTH_FILE)) return null;
     const parsed = JSON.parse(fs.readFileSync(ADMIN_AUTH_FILE, 'utf8')) as Partial<AdminAuthStore>;
     if (typeof parsed.salt === 'string' && typeof parsed.hash === 'string') {
-      return {
+      adminAuthCache = {
         salt: parsed.salt,
         hash: parsed.hash,
         claimedAt: typeof parsed.claimedAt === 'number' ? parsed.claimedAt : Date.now(),
       };
+      return adminAuthCache;
     }
     return null;
   } catch {
@@ -254,21 +272,34 @@ function loadAdminSessions(): void {
   }
 }
 
+function buildValidAdminSessionsRecord(): Record<string, number> {
+  const now = Date.now();
+  const out: Record<string, number> = {};
+  for (const [tokenHash, exp] of adminSessions.entries()) {
+    if (exp > now) {
+      out[tokenHash] = exp;
+    } else {
+      adminSessions.delete(tokenHash);
+    }
+  }
+  return out;
+}
+
 function saveAdminSessions(): void {
   try {
-    const now = Date.now();
-    const out: Record<string, number> = {};
-    for (const [tokenHash, exp] of adminSessions.entries()) {
-      if (exp > now) {
-        out[tokenHash] = exp;
-      } else {
-        adminSessions.delete(tokenHash);
-      }
-    }
+    const out = buildValidAdminSessionsRecord();
     writeJsonAtomic(ADMIN_SESSIONS_FILE, out);
+    if (isSqlConfigured() && sqlHydrated) {
+      void saveStoreKvSql('admin_sessions', out).catch(() => {});
+    }
   } catch {
     // ignore transient disk errors
   }
+}
+
+async function saveAdminSessionsToSql(): Promise<void> {
+  if (!isSqlConfigured()) return;
+  await saveStoreKvSql('admin_sessions', buildValidAdminSessionsRecord());
 }
 
 function setAdminSessionCookie(res: Response, rawToken: string): void {
@@ -479,11 +510,13 @@ function emitOrderUpdate(order: MerchantOrder): void {
 function sweepExpiredOrders(): boolean {
   const now = Date.now();
   let changed = false;
+  const expiredOrders: MerchantOrder[] = [];
   for (const order of ordersMap.values()) {
     if (order.status === 'created' && now >= order.expiresAt) {
       order.status = 'expired';
       order.updatedAt = now;
       changed = true;
+      expiredOrders.push(order);
       emitOrderUpdate(order);
     }
   }
@@ -494,6 +527,11 @@ function sweepExpiredOrders(): boolean {
   }
   if (changed) {
     saveOrders();
+    if (isSqlConfigured() && sqlHydrated) {
+      for (const expired of expiredOrders) {
+        void upsertOrderSql(expired).catch(() => {});
+      }
+    }
   }
   return changed;
 }
@@ -745,21 +783,34 @@ function loadUserSessions(): void {
   }
 }
 
+function buildValidUserSessionsRecord(): Record<string, { userId: string; expiresAt: number }> {
+  const now = Date.now();
+  const out: Record<string, { userId: string; expiresAt: number }> = {};
+  for (const [hash, entry] of userSessions.entries()) {
+    if (entry.expiresAt > now) {
+      out[hash] = entry;
+    } else {
+      userSessions.delete(hash);
+    }
+  }
+  return out;
+}
+
 function saveUserSessions(): void {
   try {
-    const now = Date.now();
-    const out: Record<string, { userId: string; expiresAt: number }> = {};
-    for (const [hash, entry] of userSessions.entries()) {
-      if (entry.expiresAt > now) {
-        out[hash] = entry;
-      } else {
-        userSessions.delete(hash);
-      }
-    }
+    const out = buildValidUserSessionsRecord();
     writeJsonAtomic(USER_SESSIONS_FILE, out);
+    if (isSqlConfigured() && sqlHydrated) {
+      void saveStoreKvSql('user_sessions', out).catch(() => {});
+    }
   } catch {
     // ignore transient disk errors
   }
+}
+
+async function saveUserSessionsToSql(): Promise<void> {
+  if (!isSqlConfigured()) return;
+  await saveStoreKvSql('user_sessions', buildValidUserSessionsRecord());
 }
 
 function createUserSession(res: Response, userId: string): string {
@@ -1110,9 +1161,218 @@ loadRequests();
 loadSupportMessages();
 loadSiteControls();
 loadAppContent();
+readAdminAuthStore();
 sweepExpiredOrders();
 const expiryInterval = setInterval(sweepExpiredOrders, 10_000);
 expiryInterval.unref?.();
+
+let sqlHydrated = false;
+let sqlHydrationPromise: Promise<void> | null = null;
+
+async function ensureSqlHydrated(): Promise<void> {
+  if (!isSqlConfigured() || sqlHydrated) return;
+  if (sqlHydrationPromise) {
+    return sqlHydrationPromise;
+  }
+
+  sqlHydrationPromise = (async () => {
+    const sqlData = await hydrateAllFromSql();
+    const now = Date.now();
+    let usersChanged = false;
+    let requestsChanged = false;
+    let ordersChanged = false;
+    let supportChanged = false;
+
+    // 1. Merge members (SQL <-> disk)
+    const sqlMembersById = new Map<string, StoredUser>();
+    for (const m of sqlData.members) {
+      const asStored: StoredUser = {
+        ...m,
+        boundAccounts: Array.isArray(m.boundAccounts)
+          ? (m.boundAccounts as StoredBoundAccount[])
+          : [],
+      };
+      sqlMembersById.set(m.id, asStored);
+      const existing = usersMap.get(m.id);
+      if (!existing || (asStored.updatedAtMs || 0) >= (existing.updatedAtMs || 0)) {
+        usersMap.set(m.id, asStored);
+        usersChanged = true;
+      }
+    }
+    for (const u of usersMap.values()) {
+      const inSql = sqlMembersById.get(u.id);
+      if (!inSql || (u.updatedAtMs || 0) > (inSql.updatedAtMs || 0)) {
+        await upsertMemberSql(u);
+      }
+    }
+
+    // 2. Merge requests (SQL <-> disk)
+    const sqlReqsById = new Map<string, StoredRequestItem>();
+    for (const r of sqlData.requests) {
+      sqlReqsById.set(r.id, r);
+      const existing = requestsMap.get(r.id);
+      if (!existing || (existing.status === 'pending' && r.status !== 'pending')) {
+        requestsMap.set(r.id, r);
+        requestsChanged = true;
+      }
+    }
+    for (const r of requestsMap.values()) {
+      const inSql = sqlReqsById.get(r.id);
+      if (!inSql || (inSql.status === 'pending' && r.status !== 'pending')) {
+        await upsertRequestSql(r);
+      }
+    }
+
+    // 3. Merge orders (SQL <-> disk)
+    const sqlOrdersById = new Map<string, MerchantOrder>();
+    for (const o of sqlData.orders) {
+      const ord: MerchantOrder = {
+        ...o,
+        provider: ALLOWED_PROVIDERS.has(o.provider as GatewayProvider)
+          ? (o.provider as GatewayProvider)
+          : 'duitnow',
+        status: o.status as OrderStatus,
+      };
+      sqlOrdersById.set(ord.orderId, ord);
+      const existing = ordersMap.get(ord.orderId);
+      if (!existing || (ord.updatedAt || 0) >= (existing.updatedAt || 0)) {
+        ordersMap.set(ord.orderId, ord);
+        ordersChanged = true;
+      }
+    }
+    for (const o of ordersMap.values()) {
+      const inSql = sqlOrdersById.get(o.orderId);
+      if (!inSql || (o.updatedAt || 0) > (inSql.updatedAt || 0)) {
+        await upsertOrderSql(o);
+      }
+    }
+
+    // 4. Merge support messages (SQL <-> disk)
+    const mergedMsgs = new Map<string, StoredSupportMessage>();
+    const sqlMsgIds = new Set<string>();
+    for (const s of sqlData.supportMessages) {
+      sqlMsgIds.add(s.id);
+      mergedMsgs.set(s.id, s);
+    }
+    for (const localMsg of supportMessagesList) {
+      const fromSql = mergedMsgs.get(localMsg.id);
+      if (fromSql) {
+        fromSql.readByAdmin = fromSql.readByAdmin || localMsg.readByAdmin;
+        fromSql.readByUser = fromSql.readByUser || localMsg.readByUser;
+      } else {
+        mergedMsgs.set(localMsg.id, localMsg);
+        await upsertSupportMessageSql(localMsg);
+        supportChanged = true;
+      }
+    }
+    if (sqlData.supportMessages.length > 0 || supportChanged) {
+      supportMessagesList = Array.from(mergedMsgs.values())
+        .sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0))
+        .slice(-1500);
+      supportChanged = true;
+    }
+
+    // 5. Merge KV store: site_controls, app_content, admin_auth, sessions
+    const kvControls = sqlData.kv['site_controls'];
+    if (kvControls && typeof kvControls === 'object') {
+      const sqlControls = sanitizeSiteControls(kvControls as Record<string, unknown>, null);
+      if (!siteControls || (sqlControls.updatedAtMs || 0) >= (siteControls.updatedAtMs || 0)) {
+        siteControls = sqlControls;
+        saveSiteControls();
+      } else {
+        await saveStoreKvSql('site_controls', siteControls);
+      }
+    } else if (siteControls) {
+      await saveStoreKvSql('site_controls', siteControls);
+    }
+
+    const kvContent = sqlData.kv['app_content'];
+    if (kvContent && typeof kvContent === 'object') {
+      const raw = kvContent as Record<string, unknown>;
+      const sqlContent: StoredAppContent = {
+        gateways: Array.isArray(raw.gateways) ? raw.gateways : [],
+        tiers: Array.isArray(raw.tiers) ? raw.tiers : [],
+        ranchTasks: Array.isArray(raw.ranchTasks) ? raw.ranchTasks : [],
+        cashCodes: Array.isArray(raw.cashCodes) ? (raw.cashCodes as StoredCashCode[]) : [],
+        moderatorApplications: Array.isArray(raw.moderatorApplications)
+          ? (raw.moderatorApplications as StoredModeratorApplication[])
+          : [],
+        managementRanks: Array.isArray(raw.managementRanks) ? raw.managementRanks : [],
+        planUpgradeReturns: Array.isArray(raw.planUpgradeReturns) ? raw.planUpgradeReturns : [],
+        publicCms: sanitizePublicCms(raw.publicCms),
+        updatedAtMs: Number(raw.updatedAtMs) || Date.now(),
+      };
+      if (!appContent || (sqlContent.updatedAtMs || 0) >= (appContent.updatedAtMs || 0)) {
+        appContent = sqlContent;
+        saveAppContent();
+      } else {
+        await saveStoreKvSql('app_content', appContent);
+      }
+    } else if (appContent) {
+      await saveStoreKvSql('app_content', appContent);
+    }
+
+    const kvAdminAuth = sqlData.kv['admin_auth'];
+    if (
+      kvAdminAuth &&
+      typeof kvAdminAuth === 'object' &&
+      typeof (kvAdminAuth as Partial<AdminAuthStore>).salt === 'string' &&
+      typeof (kvAdminAuth as Partial<AdminAuthStore>).hash === 'string'
+    ) {
+      const parsedAuth = kvAdminAuth as AdminAuthStore;
+      if (!adminAuthCache) {
+        adminAuthCache = {
+          salt: parsedAuth.salt,
+          hash: parsedAuth.hash,
+          claimedAt: typeof parsedAuth.claimedAt === 'number' ? parsedAuth.claimedAt : now,
+        };
+        writeJsonAtomic(ADMIN_AUTH_FILE, adminAuthCache);
+      }
+    } else if (adminAuthCache) {
+      await saveStoreKvSql('admin_auth', adminAuthCache);
+    }
+
+    const kvAdminSessions = sqlData.kv['admin_sessions'];
+    if (kvAdminSessions && typeof kvAdminSessions === 'object') {
+      for (const [tokenHash, exp] of Object.entries(kvAdminSessions as Record<string, unknown>)) {
+        if (typeof exp === 'number' && exp > now && /^[a-f0-9]{64}$/.test(tokenHash)) {
+          const prevExp = adminSessions.get(tokenHash) || 0;
+          if (exp > prevExp) adminSessions.set(tokenHash, exp);
+        }
+      }
+    } else if (adminSessions.size > 0) {
+      await saveStoreKvSql('admin_sessions', buildValidAdminSessionsRecord());
+    }
+
+    const kvUserSessions = sqlData.kv['user_sessions'];
+    if (kvUserSessions && typeof kvUserSessions === 'object') {
+      for (const [hash, entry] of Object.entries(
+        kvUserSessions as Record<string, { userId?: string; expiresAt?: number }>
+      )) {
+        if (entry && typeof entry.userId === 'string' && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+          const prev = userSessions.get(hash);
+          if (!prev || entry.expiresAt > prev.expiresAt) {
+            userSessions.set(hash, { userId: entry.userId, expiresAt: entry.expiresAt });
+          }
+        }
+      }
+    } else if (userSessions.size > 0) {
+      await saveStoreKvSql('user_sessions', buildValidUserSessionsRecord());
+    }
+
+    if (usersChanged) saveUsers();
+    if (requestsChanged) saveRequests();
+    if (ordersChanged) saveOrders();
+    if (supportChanged) saveSupportMessages();
+
+    sqlHydrated = true;
+  })().catch((err) => {
+    sqlHydrationPromise = null;
+    throw err;
+  });
+
+  return sqlHydrationPromise;
+}
 
 async function startServer(): Promise<void> {
   const app = express();
@@ -1135,12 +1395,37 @@ async function startServer(): Promise<void> {
     return standardJsonParser(req, res, next);
   });
 
-  // Security headers for API responses (no X-Frame-Options so iframe preview works)
-  app.use('/api', (_req, res, next) => {
+  // Security headers & lazy Cloud SQL hydration on first API traffic
+  app.use('/api', async (req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Cache-Control', 'no-store');
+    try {
+      await ensureSqlHydrated();
+    } catch (err) {
+      console.error('[SQL Hydrate Error]', err);
+      if (req.path !== '/health' && req.path !== '/payments/health') {
+        res.status(500).json({ ok: false, error: 'Database connection error. Please try again.' });
+        return;
+      }
+    }
     next();
+  });
+
+  // ---------------- Firebase Auth -> Cloud SQL Profile ----------------
+  app.get('/api/sql/me', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Unauthorized' });
+        return;
+      }
+      const user = await getOrCreateUser(uid, req.user?.email ?? '');
+      res.json({ ok: true, user });
+    } catch (err) {
+      console.error('[SQL /me Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again later.' });
+    }
   });
 
   // ---------------- Health Check ----------------
@@ -1201,176 +1486,216 @@ async function startServer(): Promise<void> {
   });
 
   // One-time first-run password setup (locked permanently once claimed or when ADMIN_PASSCODE env is set)
-  app.post('/api/payments/admin/claim', (req, res) => {
-    if (!checkRateLimit('admin_claim', getClientIp(req), 10, 15 * 60_000)) {
-      res.status(429).json({
-        ok: false,
-        error: 'Too many setup attempts. Please wait a few minutes and try again.',
-      });
-      return;
-    }
-    if ((process.env.ADMIN_PASSCODE || '').trim()) {
-      res.status(409).json({
-        ok: false,
-        error: 'Admin passcode is managed by environment secret.',
-      });
-      return;
-    }
-    if (readAdminAuthStore()) {
-      res.status(409).json({
-        ok: false,
-        error: 'Admin password already claimed. Please sign in.',
-      });
-      return;
-    }
+  app.post('/api/payments/admin/claim', async (req, res) => {
+    try {
+      if (!checkRateLimit('admin_claim', getClientIp(req), 10, 15 * 60_000)) {
+        res.status(429).json({
+          ok: false,
+          error: 'Too many setup attempts. Please wait a few minutes and try again.',
+        });
+        return;
+      }
+      if ((process.env.ADMIN_PASSCODE || '').trim()) {
+        res.status(409).json({
+          ok: false,
+          error: 'Admin passcode is managed by environment secret.',
+        });
+        return;
+      }
+      if (readAdminAuthStore()) {
+        res.status(409).json({
+          ok: false,
+          error: 'Admin password already claimed. Please sign in.',
+        });
+        return;
+      }
 
-    const passcode = sanitizeText(req.body?.passcode, 128);
-    if (passcode.length < 4) {
-      res.status(400).json({
-        ok: false,
-        error: 'Please choose a passcode with at least 4 characters.',
-      });
-      return;
+      const passcode = sanitizeText(req.body?.passcode, 128);
+      if (passcode.length < 4) {
+        res.status(400).json({
+          ok: false,
+          error: 'Please choose a passcode with at least 4 characters.',
+        });
+        return;
+      }
+
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPasswordScrypt(passcode, salt);
+      const authRecord: AdminAuthStore = {
+        salt,
+        hash,
+        claimedAt: Date.now(),
+      };
+      adminAuthCache = authRecord;
+      writeJsonAtomic(ADMIN_AUTH_FILE, authRecord);
+      await saveStoreKvSql('admin_auth', authRecord);
+
+      const token = createAdminSession(res);
+      await saveAdminSessionsToSql();
+      res.status(201).json({ ok: true, token });
+    } catch (err) {
+      console.error('[Admin Claim Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hash = hashPasswordScrypt(passcode, salt);
-    writeJsonAtomic(ADMIN_AUTH_FILE, {
-      salt,
-      hash,
-      claimedAt: Date.now(),
-    });
-
-    const token = createAdminSession(res);
-    res.status(201).json({ ok: true, token });
   });
 
-  app.post('/api/payments/admin/session', (req, res) => {
-    const ip = getClientIp(req);
-    if (!checkRateLimit('admin_login', ip, 15, 15 * 60_000)) {
-      res.status(429).json({
-        ok: false,
-        error: 'Too many login attempts. Please wait a few minutes and try again.',
-      });
-      return;
+  app.post('/api/payments/admin/session', async (req, res) => {
+    try {
+      const ip = getClientIp(req);
+      if (!checkRateLimit('admin_login', ip, 15, 15 * 60_000)) {
+        res.status(429).json({
+          ok: false,
+          error: 'Too many login attempts. Please wait a few minutes and try again.',
+        });
+        return;
+      }
+      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+      if (!verifyAdminPassword(passcode)) {
+        res.status(401).json({ ok: false, error: 'Invalid admin passcode.' });
+        return;
+      }
+      clearRateLimit('admin_login', ip);
+      const token = createAdminSession(res);
+      await saveAdminSessionsToSql();
+      res.json({ ok: true, token });
+    } catch (err) {
+      console.error('[Admin Session Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-    if (!verifyAdminPassword(passcode)) {
-      res.status(401).json({ ok: false, error: 'Invalid admin passcode.' });
-      return;
-    }
-    clearRateLimit('admin_login', ip);
-    const token = createAdminSession(res);
-    res.json({ ok: true, token });
   });
 
-  app.post('/api/payments/admin/change-password', requireAdminAuth, (req, res) => {
-    if ((process.env.ADMIN_PASSCODE || '').trim()) {
-      res.status(409).json({
-        ok: false,
-        error: 'Server passcode is managed by environment secret (ADMIN_PASSCODE).',
-      });
-      return;
+  app.post('/api/payments/admin/change-password', requireAdminAuth, async (req, res) => {
+    try {
+      if ((process.env.ADMIN_PASSCODE || '').trim()) {
+        res.status(409).json({
+          ok: false,
+          error: 'Server passcode is managed by environment secret (ADMIN_PASSCODE).',
+        });
+        return;
+      }
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const newPassword = sanitizeText(req.body?.newPassword, 128);
+      if (!verifyAdminPassword(currentPassword)) {
+        res.status(401).json({ ok: false, error: 'Current server password is incorrect.' });
+        return;
+      }
+      if (newPassword.length < 4) {
+        res.status(400).json({ ok: false, error: 'New password must be at least 4 characters.' });
+        return;
+      }
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPasswordScrypt(newPassword, salt);
+      const authRecord = {
+        salt,
+        hash,
+        claimedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      adminAuthCache = {
+        salt: authRecord.salt,
+        hash: authRecord.hash,
+        claimedAt: authRecord.claimedAt,
+      };
+      writeJsonAtomic(ADMIN_AUTH_FILE, authRecord);
+      await saveStoreKvSql('admin_auth', authRecord);
+      const token = createAdminSession(res);
+      await saveAdminSessionsToSql();
+      res.json({ ok: true, token });
+    } catch (err) {
+      console.error('[Admin Change Password Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-    const newPassword = sanitizeText(req.body?.newPassword, 128);
-    if (!verifyAdminPassword(currentPassword)) {
-      res.status(401).json({ ok: false, error: 'Current server password is incorrect.' });
-      return;
-    }
-    if (newPassword.length < 4) {
-      res.status(400).json({ ok: false, error: 'New password must be at least 4 characters.' });
-      return;
-    }
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hash = hashPasswordScrypt(newPassword, salt);
-    writeJsonAtomic(ADMIN_AUTH_FILE, {
-      salt,
-      hash,
-      claimedAt: Date.now(),
-      updatedAt: Date.now(),
-    });
-    const token = createAdminSession(res);
-    res.json({ ok: true, token });
   });
 
-  app.post('/api/payments/admin/logout', (req, res) => {
-    const bearer = extractBearerToken(req);
-    const cookieTok = extractCookieToken(req);
-    if (bearer) adminSessions.delete(hashSessionToken(bearer));
-    if (cookieTok) adminSessions.delete(hashSessionToken(cookieTok));
-    saveAdminSessions();
-    clearAdminSessionCookie(res);
-    res.json({ ok: true });
+  app.post('/api/payments/admin/logout', async (req, res) => {
+    try {
+      const bearer = extractBearerToken(req);
+      const cookieTok = extractCookieToken(req);
+      if (bearer) adminSessions.delete(hashSessionToken(bearer));
+      if (cookieTok) adminSessions.delete(hashSessionToken(cookieTok));
+      saveAdminSessions();
+      await saveAdminSessionsToSql();
+      clearAdminSessionCookie(res);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[Admin Logout Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
   });
 
   // ---------------- Create Authoritative Merchant Order ----------------
-  app.post('/api/payments/orders', (req, res) => {
-    if (!checkRateLimit('create_order', getClientIp(req), 30, 5 * 60_000)) {
-      res.status(429).json({ ok: false, error: 'Too many order requests. Please slow down.' });
-      return;
-    }
-    sweepExpiredOrders();
-
-    const orderId = sanitizeText(req.body?.orderId, 64);
-    const userId = sanitizeText(req.body?.userId, 40);
-    const rawAmount = Number(req.body?.amount);
-    const gatewayId = sanitizeText(req.body?.gatewayId, 64);
-    const gatewayName = sanitizeText(req.body?.gatewayName, 80);
-    const providerRaw = sanitizeText(req.body?.provider, 20).toLowerCase() as GatewayProvider;
-    const accountName = sanitizeText(req.body?.accountName, 100);
-    const accountNumber = sanitizeText(req.body?.accountNumber, 64);
-    const rawTtl = Number(req.body?.ttlSeconds);
-    const ttlSeconds = Number.isFinite(rawTtl)
-      ? Math.max(60, Math.min(3600, Math.round(rawTtl)))
-      : 600;
-
-    if (!ORDER_ID_REGEX.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
-      return;
-    }
-    if (!USER_ID_REGEX.test(userId)) {
-      res.status(400).json({ ok: false, error: 'Invalid userId format.' });
-      return;
-    }
-    if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 1_000_000) {
-      res.status(400).json({ ok: false, error: 'Amount must be a positive number.' });
-      return;
-    }
-
-    const existing = ordersMap.get(orderId);
-    if (existing) {
-      if (existing.userId !== userId) {
-        res.status(409).json({ ok: false, error: 'Order ID already exists.' });
+  app.post('/api/payments/orders', async (req, res) => {
+    try {
+      if (!checkRateLimit('create_order', getClientIp(req), 30, 5 * 60_000)) {
+        res.status(429).json({ ok: false, error: 'Too many order requests. Please slow down.' });
         return;
       }
-      res.json({ ok: true, order: publicOrder(existing, false), serverNow: Date.now() });
-      return;
+      sweepExpiredOrders();
+
+      const orderId = sanitizeText(req.body?.orderId, 64);
+      const userId = sanitizeText(req.body?.userId, 40);
+      const rawAmount = Number(req.body?.amount);
+      const gatewayId = sanitizeText(req.body?.gatewayId, 64);
+      const gatewayName = sanitizeText(req.body?.gatewayName, 80);
+      const providerRaw = sanitizeText(req.body?.provider, 20).toLowerCase() as GatewayProvider;
+      const accountName = sanitizeText(req.body?.accountName, 100);
+      const accountNumber = sanitizeText(req.body?.accountNumber, 64);
+      const rawTtl = Number(req.body?.ttlSeconds);
+      const ttlSeconds = Number.isFinite(rawTtl)
+        ? Math.max(60, Math.min(3600, Math.round(rawTtl)))
+        : 600;
+
+      if (!ORDER_ID_REGEX.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
+        return;
+      }
+      if (!USER_ID_REGEX.test(userId)) {
+        res.status(400).json({ ok: false, error: 'Invalid userId format.' });
+        return;
+      }
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 1_000_000) {
+        res.status(400).json({ ok: false, error: 'Amount must be a positive number.' });
+        return;
+      }
+
+      const existing = ordersMap.get(orderId);
+      if (existing) {
+        if (existing.userId !== userId) {
+          res.status(409).json({ ok: false, error: 'Order ID already exists.' });
+          return;
+        }
+        res.json({ ok: true, order: publicOrder(existing, false), serverNow: Date.now() });
+        return;
+      }
+
+      pruneOrdersMap();
+      const now = Date.now();
+      const order: MerchantOrder = {
+        orderId,
+        requestId: `REQ-${now}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        userId,
+        amount: Number(rawAmount.toFixed(2)),
+        gatewayId: gatewayId || 'gw-default',
+        gatewayName: gatewayName || 'DuitNow QR',
+        provider: ALLOWED_PROVIDERS.has(providerRaw) ? providerRaw : 'duitnow',
+        accountName: accountName || 'Merchant',
+        accountNumber: accountNumber || '-',
+        status: 'created',
+        reference: `MERCH-${orderId}`,
+        createdAt: now,
+        expiresAt: now + ttlSeconds * 1000,
+        updatedAt: now,
+        credited: false,
+      };
+
+      ordersMap.set(orderId, order);
+      await upsertOrderSql(order);
+      saveOrders();
+      res.status(201).json({ ok: true, order: publicOrder(order, false), serverNow: now });
+    } catch (err) {
+      console.error('[Create Order Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-
-    pruneOrdersMap();
-    const now = Date.now();
-    const order: MerchantOrder = {
-      orderId,
-      requestId: `REQ-${now}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-      userId,
-      amount: Number(rawAmount.toFixed(2)),
-      gatewayId: gatewayId || 'gw-default',
-      gatewayName: gatewayName || 'DuitNow QR',
-      provider: ALLOWED_PROVIDERS.has(providerRaw) ? providerRaw : 'duitnow',
-      accountName: accountName || 'Merchant',
-      accountNumber: accountNumber || '-',
-      status: 'created',
-      reference: `MERCH-${orderId}`,
-      createdAt: now,
-      expiresAt: now + ttlSeconds * 1000,
-      updatedAt: now,
-      credited: false,
-    };
-
-    ordersMap.set(orderId, order);
-    saveOrders();
-    res.status(201).json({ ok: true, order: publicOrder(order, false), serverNow: now });
   });
 
   // ---------------- Read Single Order Status ----------------
@@ -1468,245 +1793,282 @@ async function startServer(): Promise<void> {
   });
 
   // ---------------- User Claims Payment ("I Have Paid" -> ALWAYS Pending!) ----------------
-  app.post('/api/payments/orders/:orderId/claim', (req, res) => {
-    if (!checkRateLimit('claim_order', getClientIp(req), 30, 5 * 60_000)) {
-      res.status(429).json({ ok: false, error: 'Too many requests. Please wait a moment.' });
-      return;
-    }
-    sweepExpiredOrders();
-    const orderId = sanitizeText(req.params.orderId, 64);
-    if (!ORDER_ID_REGEX.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
-      return;
-    }
-    const order = ordersMap.get(orderId);
-    if (!order) {
-      res.status(404).json({ ok: false, error: 'Order not found.' });
-      return;
-    }
-    const claimedBy = sanitizeText(req.body?.userId, 40);
-    if (claimedBy && claimedBy !== order.userId) {
-      res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
-      return;
-    }
+  app.post('/api/payments/orders/:orderId/claim', async (req, res) => {
+    try {
+      if (!checkRateLimit('claim_order', getClientIp(req), 30, 5 * 60_000)) {
+        res.status(429).json({ ok: false, error: 'Too many requests. Please wait a moment.' });
+        return;
+      }
+      sweepExpiredOrders();
+      const orderId = sanitizeText(req.params.orderId, 64);
+      if (!ORDER_ID_REGEX.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
+        return;
+      }
+      const order = ordersMap.get(orderId);
+      if (!order) {
+        res.status(404).json({ ok: false, error: 'Order not found.' });
+        return;
+      }
+      const claimedBy = sanitizeText(req.body?.userId, 40);
+      if (claimedBy && claimedBy !== order.userId) {
+        res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
+        return;
+      }
 
-    if (order.status === 'paid') {
+      if (order.status === 'paid') {
+        res.json({ ok: true, order: publicOrder(order, false), serverNow: Date.now() });
+        return;
+      }
+      if (order.status === 'expired' || order.status === 'cancelled' || order.status === 'rejected') {
+        res.status(409).json({
+          ok: false,
+          error: `Order is already ${order.status}. Please create a new deposit order.`,
+          order: publicOrder(order, false),
+        });
+        return;
+      }
+
+      const refInput = sanitizeText(req.body?.reference, 80);
+      if (refInput.length >= 3) {
+        order.reference = refInput;
+      }
+      if (isValidReceiptImage(req.body?.receiptImage)) {
+        order.receiptImage = req.body.receiptImage;
+      }
+
+      order.status = 'pending';
+      order.updatedAt = Date.now();
+      await upsertOrderSql(order);
+      saveOrders();
+      emitOrderUpdate(order);
+
       res.json({ ok: true, order: publicOrder(order, false), serverNow: Date.now() });
-      return;
+    } catch (err) {
+      console.error('[Claim Order Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    if (order.status === 'expired' || order.status === 'cancelled' || order.status === 'rejected') {
-      res.status(409).json({
-        ok: false,
-        error: `Order is already ${order.status}. Please create a new deposit order.`,
-        order: publicOrder(order, false),
-      });
-      return;
-    }
-
-    const refInput = sanitizeText(req.body?.reference, 80);
-    if (refInput.length >= 3) {
-      order.reference = refInput;
-    }
-    if (isValidReceiptImage(req.body?.receiptImage)) {
-      order.receiptImage = req.body.receiptImage;
-    }
-
-    order.status = 'pending';
-    order.updatedAt = Date.now();
-    saveOrders();
-    emitOrderUpdate(order);
-
-    res.json({ ok: true, order: publicOrder(order, false), serverNow: Date.now() });
   });
 
   // ---------------- User Cancels Unpaid Order ----------------
-  app.post('/api/payments/orders/:orderId/cancel', (req, res) => {
-    sweepExpiredOrders();
-    const orderId = sanitizeText(req.params.orderId, 64);
-    if (!ORDER_ID_REGEX.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
-      return;
+  app.post('/api/payments/orders/:orderId/cancel', async (req, res) => {
+    try {
+      sweepExpiredOrders();
+      const orderId = sanitizeText(req.params.orderId, 64);
+      if (!ORDER_ID_REGEX.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
+        return;
+      }
+      const order = ordersMap.get(orderId);
+      if (!order) {
+        res.status(404).json({ ok: false, error: 'Order not found.' });
+        return;
+      }
+      const actor = sanitizeText(req.body?.userId, 40);
+      if (actor && actor !== order.userId) {
+        res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
+        return;
+      }
+      if (order.status === 'created') {
+        order.status = 'cancelled';
+        order.updatedAt = Date.now();
+        await upsertOrderSql(order);
+        saveOrders();
+        emitOrderUpdate(order);
+      }
+      res.json({ ok: true, order: publicOrder(order, false), serverNow: Date.now() });
+    } catch (err) {
+      console.error('[Cancel Order Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    const order = ordersMap.get(orderId);
-    if (!order) {
-      res.status(404).json({ ok: false, error: 'Order not found.' });
-      return;
-    }
-    const actor = sanitizeText(req.body?.userId, 40);
-    if (actor && actor !== order.userId) {
-      res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
-      return;
-    }
-    if (order.status === 'created') {
-      order.status = 'cancelled';
-      order.updatedAt = Date.now();
-      saveOrders();
-      emitOrderUpdate(order);
-    }
-    res.json({ ok: true, order: publicOrder(order, false), serverNow: Date.now() });
   });
 
   // ---------------- Acknowledge Wallet Credit (Prevents Double-Credit) ----------------
-  app.post('/api/payments/orders/:orderId/ack-credit', (req, res) => {
-    const orderId = sanitizeText(req.params.orderId, 64);
-    if (!ORDER_ID_REGEX.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
-      return;
+  app.post('/api/payments/orders/:orderId/ack-credit', async (req, res) => {
+    try {
+      const orderId = sanitizeText(req.params.orderId, 64);
+      if (!ORDER_ID_REGEX.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
+        return;
+      }
+      const order = ordersMap.get(orderId);
+      if (!order) {
+        res.status(404).json({ ok: false, error: 'Order not found.' });
+        return;
+      }
+      const actor = sanitizeText(req.body?.userId, 40);
+      if (actor && actor !== order.userId) {
+        res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
+        return;
+      }
+      if (order.status !== 'paid') {
+        res.status(409).json({ ok: false, error: 'Order is not paid yet.' });
+        return;
+      }
+      if (!order.userWalletCreditedAt) {
+        order.userWalletCreditedAt = Date.now();
+        order.updatedAt = Date.now();
+        await upsertOrderSql(order);
+        saveOrders();
+      }
+      res.json({ ok: true, order: publicOrder(order, false), serverNow: Date.now() });
+    } catch (err) {
+      console.error('[Ack Credit Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    const order = ordersMap.get(orderId);
-    if (!order) {
-      res.status(404).json({ ok: false, error: 'Order not found.' });
-      return;
-    }
-    const actor = sanitizeText(req.body?.userId, 40);
-    if (actor && actor !== order.userId) {
-      res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
-      return;
-    }
-    if (order.status !== 'paid') {
-      res.status(409).json({ ok: false, error: 'Order is not paid yet.' });
-      return;
-    }
-    if (!order.userWalletCreditedAt) {
-      order.userWalletCreditedAt = Date.now();
-      order.updatedAt = Date.now();
-      saveOrders();
-    }
-    res.json({ ok: true, order: publicOrder(order, false), serverNow: Date.now() });
   });
 
   // ---------------- Admin Approve / Reject (Authoritative Server Transition) ----------------
-  app.post('/api/payments/admin/orders/:orderId/approve', requireAdminAuth, (req, res) => {
-    sweepExpiredOrders();
-    const orderId = sanitizeText(req.params.orderId, 64);
-    if (!ORDER_ID_REGEX.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
-      return;
-    }
-    const order = ordersMap.get(orderId);
-    if (!order) {
-      res.status(404).json({ ok: false, error: 'Order not found.' });
-      return;
-    }
-    if (order.status === 'paid' && order.credited) {
-      res.json({ ok: true, alreadyPaid: true, order: publicOrder(order, true) });
-      return;
-    }
-    if (order.status === 'rejected' || order.status === 'cancelled') {
-      res.status(409).json({
-        ok: false,
-        error: `Cannot approve order in ${order.status} status.`,
-      });
-      return;
-    }
-
-    const now = Date.now();
-    order.status = 'paid';
-    order.credited = true;
-    order.paidAt = now;
-    order.updatedAt = now;
-    order.approvalSource = 'admin';
-    saveOrders();
-    emitOrderUpdate(order);
-
-    res.json({ ok: true, order: publicOrder(order, true), serverNow: now });
-  });
-
-  app.post('/api/payments/admin/orders/:orderId/reject', requireAdminAuth, (req, res) => {
-    sweepExpiredOrders();
-    const orderId = sanitizeText(req.params.orderId, 64);
-    if (!ORDER_ID_REGEX.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
-      return;
-    }
-    const order = ordersMap.get(orderId);
-    if (!order) {
-      res.status(404).json({ ok: false, error: 'Order not found.' });
-      return;
-    }
-    if (order.status === 'paid') {
-      res.status(409).json({ ok: false, error: 'Paid order cannot be rejected.' });
-      return;
-    }
-
-    order.status = 'rejected';
-    order.updatedAt = Date.now();
-    saveOrders();
-    emitOrderUpdate(order);
-
-    res.json({ ok: true, order: publicOrder(order, true), serverNow: Date.now() });
-  });
-
-  // ---------------- Real Merchant Gateway Webhook (HMAC-SHA256 Verified) ----------------
-  app.post('/api/payments/webhook', (req, res) => {
-    if (!(process.env.MERCHANT_WEBHOOK_SECRET || '').trim()) {
-      res.status(503).json({
-        ok: false,
-        error: 'MERCHANT_WEBHOOK_SECRET is not configured on the server.',
-      });
-      return;
-    }
-
-    const rawBody = (req as RawBodyRequest).rawBody || '';
-    const signature = String(req.headers['x-merchant-signature'] || '');
-    if (!verifyWebhookSignature(rawBody, signature)) {
-      res.status(401).json({ ok: false, error: 'Invalid webhook signature.' });
-      return;
-    }
-
-    const orderId = sanitizeText(req.body?.orderId, 64);
-    if (!ORDER_ID_REGEX.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
-      return;
-    }
-    const statusRaw = sanitizeText(req.body?.status, 24).toLowerCase();
-    const paidAmount = Number(req.body?.amount);
-    const providerRef = sanitizeText(req.body?.providerRef, 80);
-
-    const order = ordersMap.get(orderId);
-    if (!order) {
-      res.status(404).json({ ok: false, error: 'Order not found.' });
-      return;
-    }
-
-    if (order.status === 'paid' && order.credited) {
-      res.json({ ok: true, idempotent: true, orderId });
-      return;
-    }
-
-    if (statusRaw === 'paid' || statusRaw === 'success' || statusRaw === 'completed') {
-      if (!Number.isFinite(paidAmount) || Math.abs(paidAmount - order.amount) >= 0.01) {
-        res.status(400).json({ ok: false, error: 'Paid amount mismatch.' });
+  app.post('/api/payments/admin/orders/:orderId/approve', requireAdminAuth, async (req, res) => {
+    try {
+      sweepExpiredOrders();
+      const orderId = sanitizeText(req.params.orderId, 64);
+      if (!ORDER_ID_REGEX.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
         return;
       }
+      const order = ordersMap.get(orderId);
+      if (!order) {
+        res.status(404).json({ ok: false, error: 'Order not found.' });
+        return;
+      }
+      if (order.status === 'paid' && order.credited) {
+        res.json({ ok: true, alreadyPaid: true, order: publicOrder(order, true) });
+        return;
+      }
+      if (order.status === 'rejected' || order.status === 'cancelled') {
+        res.status(409).json({
+          ok: false,
+          error: `Cannot approve order in ${order.status} status.`,
+        });
+        return;
+      }
+
       const now = Date.now();
       order.status = 'paid';
       order.credited = true;
       order.paidAt = now;
       order.updatedAt = now;
-      order.approvalSource = 'webhook';
-      if (providerRef) order.providerRef = providerRef;
+      order.approvalSource = 'admin';
+      await upsertOrderSql(order);
       saveOrders();
       emitOrderUpdate(order);
-      res.json({ ok: true, orderId, status: 'paid' });
-      return;
-    }
 
-    if (statusRaw === 'failed' || statusRaw === 'rejected' || statusRaw === 'expired') {
-      order.status = statusRaw === 'expired' ? 'expired' : 'rejected';
+      res.json({ ok: true, order: publicOrder(order, true), serverNow: now });
+    } catch (err) {
+      console.error('[Approve Order Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  app.post('/api/payments/admin/orders/:orderId/reject', requireAdminAuth, async (req, res) => {
+    try {
+      sweepExpiredOrders();
+      const orderId = sanitizeText(req.params.orderId, 64);
+      if (!ORDER_ID_REGEX.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
+        return;
+      }
+      const order = ordersMap.get(orderId);
+      if (!order) {
+        res.status(404).json({ ok: false, error: 'Order not found.' });
+        return;
+      }
+      if (order.status === 'paid') {
+        res.status(409).json({ ok: false, error: 'Paid order cannot be rejected.' });
+        return;
+      }
+
+      order.status = 'rejected';
       order.updatedAt = Date.now();
-      if (providerRef) order.providerRef = providerRef;
+      await upsertOrderSql(order);
       saveOrders();
       emitOrderUpdate(order);
-      res.json({ ok: true, orderId, status: order.status });
-      return;
-    }
 
-    res.status(400).json({ ok: false, error: 'Unsupported webhook status.' });
+      res.json({ ok: true, order: publicOrder(order, true), serverNow: Date.now() });
+    } catch (err) {
+      console.error('[Reject Order Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  // ---------------- Real Merchant Gateway Webhook (HMAC-SHA256 Verified) ----------------
+  app.post('/api/payments/webhook', async (req, res) => {
+    try {
+      if (!(process.env.MERCHANT_WEBHOOK_SECRET || '').trim()) {
+        res.status(503).json({
+          ok: false,
+          error: 'MERCHANT_WEBHOOK_SECRET is not configured on the server.',
+        });
+        return;
+      }
+
+      const rawBody = (req as RawBodyRequest).rawBody || '';
+      const signature = String(req.headers['x-merchant-signature'] || '');
+      if (!verifyWebhookSignature(rawBody, signature)) {
+        res.status(401).json({ ok: false, error: 'Invalid webhook signature.' });
+        return;
+      }
+
+      const orderId = sanitizeText(req.body?.orderId, 64);
+      if (!ORDER_ID_REGEX.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid orderId format.' });
+        return;
+      }
+      const statusRaw = sanitizeText(req.body?.status, 24).toLowerCase();
+      const paidAmount = Number(req.body?.amount);
+      const providerRef = sanitizeText(req.body?.providerRef, 80);
+
+      const order = ordersMap.get(orderId);
+      if (!order) {
+        res.status(404).json({ ok: false, error: 'Order not found.' });
+        return;
+      }
+
+      if (order.status === 'paid' && order.credited) {
+        res.json({ ok: true, idempotent: true, orderId });
+        return;
+      }
+
+      if (statusRaw === 'paid' || statusRaw === 'success' || statusRaw === 'completed') {
+        if (!Number.isFinite(paidAmount) || Math.abs(paidAmount - order.amount) >= 0.01) {
+          res.status(400).json({ ok: false, error: 'Paid amount mismatch.' });
+          return;
+        }
+        const now = Date.now();
+        order.status = 'paid';
+        order.credited = true;
+        order.paidAt = now;
+        order.updatedAt = now;
+        order.approvalSource = 'webhook';
+        if (providerRef) order.providerRef = providerRef;
+        await upsertOrderSql(order);
+        saveOrders();
+        emitOrderUpdate(order);
+        res.json({ ok: true, orderId, status: 'paid' });
+        return;
+      }
+
+      if (statusRaw === 'failed' || statusRaw === 'rejected' || statusRaw === 'expired') {
+        order.status = statusRaw === 'expired' ? 'expired' : 'rejected';
+        order.updatedAt = Date.now();
+        if (providerRef) order.providerRef = providerRef;
+        await upsertOrderSql(order);
+        saveOrders();
+        emitOrderUpdate(order);
+        res.json({ ok: true, orderId, status: order.status });
+        return;
+      }
+
+      res.status(400).json({ ok: false, error: 'Unsupported webhook status.' });
+    } catch (err) {
+      console.error('[Webhook Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
   });
 
   // ---------------- Persistent User Registration / Login / Sync Routes ----------------
-  app.post('/api/users/register', (req, res) => {
+  app.post('/api/users/register', async (req, res) => {
     try {
       if (!checkRateLimit('user_register', getClientIp(req), 60, 10 * 60_000)) {
         res.status(429).json({ ok: false, error: 'Too many registrations. Please wait a moment.' });
@@ -1809,9 +2171,11 @@ async function startServer(): Promise<void> {
         freeTaskUsed: false,
       };
 
+      await upsertMemberSql(stored);
       usersMap.set(id, stored);
       saveUsers();
       const token = createUserSession(res, id);
+      await saveUserSessionsToSql();
       res.status(201).json({ ok: true, user: publicUser(stored), token });
     } catch (err) {
       console.error('[RGF Register Error]', err);
@@ -1821,151 +2185,159 @@ async function startServer(): Promise<void> {
 
   // Add-only, cookie-free automatic migration for returning users who have legacy accounts
   // saved only in their phone's localStorage. Never overwrites existing users or trusts balances.
-  app.post('/api/users/migrate-legacy', (req, res) => {
-    if (!checkRateLimit('legacy_migrate', getClientIp(req), 20, 10 * 60_000)) {
-      res.status(429).json({ ok: false, error: 'Too many migration requests. Please try later.' });
-      return;
-    }
-    const rawUsers = Array.isArray(req.body?.users) ? req.body.users : [];
-    const rawRequests = Array.isArray(req.body?.requests) ? req.body.requests : [];
-
-    let importedUsers = 0;
-    let importedRequests = 0;
-    const savedIds: string[] = [];
-    const now = Date.now();
-    const capturedAt = new Date(now).toLocaleString('en-GB', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-
-    const existingEmails = new Set<string>();
-    for (const existing of usersMap.values()) {
-      if (existing.email) existingEmails.add(existing.email.toLowerCase());
-    }
-
-    for (const item of rawUsers.slice(0, 20)) {
-      const id = sanitizeText(item?.id, 40);
-      if (!USER_ID_REGEX.test(id)) continue;
-
-      const fullName = sanitizeText(item?.fullName, 120) || 'Member';
-      const email = sanitizeText(item?.email, 160);
-      const phone = sanitizeText(item?.phone, 40) || '+60';
-      const emailLower = email.toLowerCase();
-
-      // Skip untouched default placeholder record
-      if (id === 'RGF-5647' && fullName === 'Royal Member' && !email && phone === '+60') {
-        continue;
+  app.post('/api/users/migrate-legacy', async (req, res) => {
+    try {
+      if (!checkRateLimit('legacy_migrate', getClientIp(req), 20, 10 * 60_000)) {
+        res.status(429).json({ ok: false, error: 'Too many migration requests. Please try later.' });
+        return;
       }
-      if (usersMap.has(id)) {
-        savedIds.push(id);
-        continue;
-      }
-      if (emailLower && existingEmails.has(emailLower)) continue;
+      const rawUsers = Array.isArray(req.body?.users) ? req.body.users : [];
+      const rawRequests = Array.isArray(req.body?.requests) ? req.body.requests : [];
 
-      const rawPass =
-        typeof item?.loginPassword === 'string' &&
-        item.loginPassword.length >= 4 &&
-        item.loginPassword.length <= 128
-          ? item.loginPassword
-          : '123456';
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = hashPasswordScrypt(rawPass, salt);
-
-      const claimedBalance = Math.max(0, Math.min(1_000_000, Number(item?.walletBalance) || 0));
-      const claimedEarnings = Math.max(0, Math.min(1_000_000, Number(item?.totalEarnings) || 0));
-      const claimedPlanId = sanitizeText(item?.activePlanId, 64) || null;
-      const hasLegacyValues = claimedBalance > 0 || claimedEarnings > 0 || Boolean(claimedPlanId);
-
-      const boundAccounts: StoredBoundAccount[] = Array.isArray(item?.boundAccounts)
-        ? item.boundAccounts.slice(0, 10).map((b: Partial<StoredBoundAccount>) => ({
-            id: sanitizeText(b?.id, 64),
-            gatewayId: sanitizeText(b?.gatewayId, 64),
-            gatewayName: sanitizeText(b?.gatewayName, 100),
-            provider: ALLOWED_PROVIDERS.has((b?.provider || 'duitnow') as GatewayProvider)
-              ? (b!.provider as GatewayProvider)
-              : 'duitnow',
-            bankName: sanitizeText(b?.bankName, 80),
-            accountName: sanitizeText(b?.accountName, 100),
-            accountNumber: sanitizeText(b?.accountNumber, 64),
-            boundAt: sanitizeText(b?.boundAt, 64),
-          }))
-        : [];
-
-      const stored: StoredUser = {
-        id,
-        fullName,
-        email,
-        phone,
-        // Never trust client-supplied balances on unauthenticated endpoints; Admin verifies snapshot
-        walletBalance: 0,
-        totalEarnings: 0,
-        activePlanId: null,
-        status: 'active',
-        createdAt: sanitizeText(item?.createdAt, 64) || 'Phone Auto-Saved',
-        registeredAtMs: now,
-        updatedAtMs: now,
-        passwordSalt: salt,
-        passwordHash: hash,
-        fundPassword: sanitizeText(item?.fundPassword, 64),
-        avatarLogo: sanitizeText(item?.avatarLogo, 512),
-        referralCode: sanitizeText(item?.referralCode, 64),
-        boundAccounts,
-        spinCredits: 0,
-        totalSpinsUsed: 0,
-        paidSpinPlanIdsClaimed: [],
-        freeTaskUsed: Boolean(item?.freeTaskUsed),
-        realName: sanitizeText(item?.realName, 120) || undefined,
-        realNameVerified: Boolean(item?.realNameVerified),
-        legacySnapshot: hasLegacyValues
-          ? {
-              walletBalance: Number(claimedBalance.toFixed(2)),
-              totalEarnings: Number(claimedEarnings.toFixed(2)),
-              activePlanId: claimedPlanId,
-              capturedAt,
-            }
-          : undefined,
-      };
-
-      usersMap.set(id, stored);
-      if (emailLower) existingEmails.add(emailLower);
-      importedUsers += 1;
-      savedIds.push(id);
-    }
-
-    for (const r of rawRequests.slice(0, 30)) {
-      const id = sanitizeText(r?.id, 80);
-      const userId = sanitizeText(r?.userId, 40);
-      const amount = Number(r?.amount);
-      if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || requestsMap.has(id)) continue;
-      if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) continue;
-      if (r?.status && r.status !== 'pending') continue;
-      requestsMap.set(id, {
-        id,
-        orderId: sanitizeText(r?.orderId, 80) || undefined,
-        userId,
-        type: r?.type === 'withdraw' ? 'withdraw' : 'deposit',
-        amount: Number(amount.toFixed(2)),
-        method: sanitizeText(r?.method, 100) || 'DuitNow QR',
-        status: 'pending',
-        date: sanitizeText(r?.date, 64),
-        dateKey: sanitizeText(r?.dateKey, 20) || undefined,
-        reference: sanitizeText(r?.reference, 200) || undefined,
-        receiptImage: isValidReceiptImage(r?.receiptImage) ? r.receiptImage : undefined,
-        createdAtMs: now,
+      let importedUsers = 0;
+      let importedRequests = 0;
+      const savedIds: string[] = [];
+      const now = Date.now();
+      const capturedAt = new Date(now).toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
       });
-      importedRequests += 1;
+
+      const existingEmails = new Set<string>();
+      for (const existing of usersMap.values()) {
+        if (existing.email) existingEmails.add(existing.email.toLowerCase());
+      }
+
+      for (const item of rawUsers.slice(0, 20)) {
+        const id = sanitizeText(item?.id, 40);
+        if (!USER_ID_REGEX.test(id)) continue;
+
+        const fullName = sanitizeText(item?.fullName, 120) || 'Member';
+        const email = sanitizeText(item?.email, 160);
+        const phone = sanitizeText(item?.phone, 40) || '+60';
+        const emailLower = email.toLowerCase();
+
+        // Skip untouched default placeholder record
+        if (id === 'RGF-5647' && fullName === 'Royal Member' && !email && phone === '+60') {
+          continue;
+        }
+        if (usersMap.has(id)) {
+          savedIds.push(id);
+          continue;
+        }
+        if (emailLower && existingEmails.has(emailLower)) continue;
+
+        const rawPass =
+          typeof item?.loginPassword === 'string' &&
+          item.loginPassword.length >= 4 &&
+          item.loginPassword.length <= 128
+            ? item.loginPassword
+            : '123456';
+        const salt = crypto.randomBytes(16).toString('hex');
+        const hash = hashPasswordScrypt(rawPass, salt);
+
+        const claimedBalance = Math.max(0, Math.min(1_000_000, Number(item?.walletBalance) || 0));
+        const claimedEarnings = Math.max(0, Math.min(1_000_000, Number(item?.totalEarnings) || 0));
+        const claimedPlanId = sanitizeText(item?.activePlanId, 64) || null;
+        const hasLegacyValues = claimedBalance > 0 || claimedEarnings > 0 || Boolean(claimedPlanId);
+
+        const boundAccounts: StoredBoundAccount[] = Array.isArray(item?.boundAccounts)
+          ? item.boundAccounts.slice(0, 10).map((b: Partial<StoredBoundAccount>) => ({
+              id: sanitizeText(b?.id, 64),
+              gatewayId: sanitizeText(b?.gatewayId, 64),
+              gatewayName: sanitizeText(b?.gatewayName, 100),
+              provider: ALLOWED_PROVIDERS.has((b?.provider || 'duitnow') as GatewayProvider)
+                ? (b!.provider as GatewayProvider)
+                : 'duitnow',
+              bankName: sanitizeText(b?.bankName, 80),
+              accountName: sanitizeText(b?.accountName, 100),
+              accountNumber: sanitizeText(b?.accountNumber, 64),
+              boundAt: sanitizeText(b?.boundAt, 64),
+            }))
+          : [];
+
+        const stored: StoredUser = {
+          id,
+          fullName,
+          email,
+          phone,
+          // Never trust client-supplied balances on unauthenticated endpoints; Admin verifies snapshot
+          walletBalance: 0,
+          totalEarnings: 0,
+          activePlanId: null,
+          status: 'active',
+          createdAt: sanitizeText(item?.createdAt, 64) || 'Phone Auto-Saved',
+          registeredAtMs: now,
+          updatedAtMs: now,
+          passwordSalt: salt,
+          passwordHash: hash,
+          fundPassword: sanitizeText(item?.fundPassword, 64),
+          avatarLogo: sanitizeText(item?.avatarLogo, 512),
+          referralCode: sanitizeText(item?.referralCode, 64),
+          boundAccounts,
+          spinCredits: 0,
+          totalSpinsUsed: 0,
+          paidSpinPlanIdsClaimed: [],
+          freeTaskUsed: Boolean(item?.freeTaskUsed),
+          realName: sanitizeText(item?.realName, 120) || undefined,
+          realNameVerified: Boolean(item?.realNameVerified),
+          legacySnapshot: hasLegacyValues
+            ? {
+                walletBalance: Number(claimedBalance.toFixed(2)),
+                totalEarnings: Number(claimedEarnings.toFixed(2)),
+                activePlanId: claimedPlanId,
+                capturedAt,
+              }
+            : undefined,
+        };
+
+        await upsertMemberSql(stored);
+        usersMap.set(id, stored);
+        if (emailLower) existingEmails.add(emailLower);
+        importedUsers += 1;
+        savedIds.push(id);
+      }
+
+      for (const r of rawRequests.slice(0, 30)) {
+        const id = sanitizeText(r?.id, 80);
+        const userId = sanitizeText(r?.userId, 40);
+        const amount = Number(r?.amount);
+        if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || requestsMap.has(id)) continue;
+        if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) continue;
+        if (r?.status && r.status !== 'pending') continue;
+        const reqItem: StoredRequestItem = {
+          id,
+          orderId: sanitizeText(r?.orderId, 80) || undefined,
+          userId,
+          type: r?.type === 'withdraw' ? 'withdraw' : 'deposit',
+          amount: Number(amount.toFixed(2)),
+          method: sanitizeText(r?.method, 100) || 'DuitNow QR',
+          status: 'pending',
+          date: sanitizeText(r?.date, 64),
+          dateKey: sanitizeText(r?.dateKey, 20) || undefined,
+          reference: sanitizeText(r?.reference, 200) || undefined,
+          receiptImage: isValidReceiptImage(r?.receiptImage) ? r.receiptImage : undefined,
+          createdAtMs: now,
+        };
+        await upsertRequestSql(reqItem);
+        requestsMap.set(id, reqItem);
+        importedRequests += 1;
+      }
+
+      if (importedUsers > 0) saveUsers();
+      if (importedRequests > 0) saveRequests();
+
+      res.json({ ok: true, importedUsers, importedRequests, userIds: savedIds });
+    } catch (err) {
+      console.error('[Legacy Migrate Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-
-    if (importedUsers > 0) saveUsers();
-    if (importedRequests > 0) saveRequests();
-
-    res.json({ ok: true, importedUsers, importedRequests, userIds: savedIds });
   });
 
-  app.post('/api/users/login', (req, res) => {
+  app.post('/api/users/login', async (req, res) => {
     try {
       const ip = getClientIp(req);
       if (!checkRateLimit('user_login', ip, 80, 10 * 60_000)) {
@@ -2010,6 +2382,7 @@ async function startServer(): Promise<void> {
 
       clearRateLimit('user_login', ip);
       const token = createUserSession(res, found.id);
+      await saveUserSessionsToSql();
       res.json({ ok: true, user: publicUser(found), token });
     } catch (err) {
       console.error('[RGF Login Error]', err);
@@ -2017,33 +2390,39 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/users/change-password', (req, res) => {
-    const sessionUserId = extractUserSessionUserId(req);
-    if (!sessionUserId) {
-      res.status(401).json({ ok: false, error: 'Please sign in again to change your password.' });
-      return;
+  app.post('/api/users/change-password', async (req, res) => {
+    try {
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'Please sign in again to change your password.' });
+        return;
+      }
+      const u = usersMap.get(sessionUserId);
+      if (!u) {
+        res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      if (!verifyUserPassword(u, currentPassword)) {
+        res.status(401).json({ ok: false, error: 'Current login password is incorrect.' });
+        return;
+      }
+      if (newPassword.length < 4 || newPassword.length > 128) {
+        res.status(400).json({ ok: false, error: 'New password must be between 4 and 128 characters.' });
+        return;
+      }
+      const salt = crypto.randomBytes(16).toString('hex');
+      u.passwordSalt = salt;
+      u.passwordHash = hashPasswordScrypt(newPassword, salt);
+      u.updatedAtMs = Date.now();
+      await upsertMemberSql(u);
+      saveUsers();
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[Change Password Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    const u = usersMap.get(sessionUserId);
-    if (!u) {
-      res.status(404).json({ ok: false, error: 'User account not found.' });
-      return;
-    }
-    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-    if (!verifyUserPassword(u, currentPassword)) {
-      res.status(401).json({ ok: false, error: 'Current login password is incorrect.' });
-      return;
-    }
-    if (newPassword.length < 4 || newPassword.length > 128) {
-      res.status(400).json({ ok: false, error: 'New password must be between 4 and 128 characters.' });
-      return;
-    }
-    const salt = crypto.randomBytes(16).toString('hex');
-    u.passwordSalt = salt;
-    u.passwordHash = hashPasswordScrypt(newPassword, salt);
-    u.updatedAtMs = Date.now();
-    saveUsers();
-    res.json({ ok: true });
   });
 
   // Public read-only feature controls & rules (never exposes adminEmail/adminPasscode)
@@ -2051,11 +2430,17 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, controls: siteControls });
   });
 
-  app.put('/api/admin/site/controls', requireAdminAuth, (req, res) => {
-    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    siteControls = sanitizeSiteControls(body, siteControls);
-    saveSiteControls();
-    res.json({ ok: true, controls: siteControls });
+  app.put('/api/admin/site/controls', requireAdminAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      siteControls = sanitizeSiteControls(body, siteControls);
+      await saveStoreKvSql('site_controls', siteControls);
+      saveSiteControls();
+      res.json({ ok: true, controls: siteControls });
+    } catch (err) {
+      console.error('[Site Controls Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
   });
 
   // Authoritative live profile + requests sync for signed-in member phones
@@ -2077,101 +2462,113 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, user: publicUser(u), requests: myRequests, serverNow: Date.now() });
   });
 
-  app.post('/api/users/sync', (req, res) => {
-    const sessionUserId = extractUserSessionUserId(req);
-    if (!sessionUserId) {
-      res.status(401).json({ ok: false, error: 'User session required.' });
-      return;
-    }
-    const u = usersMap.get(sessionUserId);
-    if (!u) {
-      res.status(404).json({ ok: false, error: 'User not found.' });
-      return;
-    }
+  app.post('/api/users/sync', async (req, res) => {
+    try {
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'User session required.' });
+        return;
+      }
+      const u = usersMap.get(sessionUserId);
+      if (!u) {
+        res.status(404).json({ ok: false, error: 'User not found.' });
+        return;
+      }
 
-    // Only allow syncing safe member-owned fields (never status/ban/balance forgery)
-    if (typeof req.body?.fullName === 'string') {
-      const n = sanitizeText(req.body.fullName, 120);
-      if (n.length >= 2) u.fullName = n;
+      // Only allow syncing safe member-owned fields (never status/ban/balance forgery)
+      if (typeof req.body?.fullName === 'string') {
+        const n = sanitizeText(req.body.fullName, 120);
+        if (n.length >= 2) u.fullName = n;
+      }
+      if (typeof req.body?.email === 'string') {
+        u.email = sanitizeText(req.body.email, 160);
+      }
+      if (typeof req.body?.phone === 'string') {
+        u.phone = sanitizeText(req.body.phone, 40);
+      }
+      if (typeof req.body?.fundPassword === 'string') {
+        u.fundPassword = sanitizeText(req.body.fundPassword, 64);
+      }
+      if (typeof req.body?.avatarLogo === 'string') {
+        u.avatarLogo = sanitizeText(req.body.avatarLogo, 512);
+      }
+      if (typeof req.body?.referralCode === 'string') {
+        u.referralCode = sanitizeText(req.body.referralCode, 64);
+      }
+      if (typeof req.body?.realName === 'string') {
+        u.realName = sanitizeText(req.body.realName, 120);
+      }
+      if (typeof req.body?.realNameVerified === 'boolean') {
+        u.realNameVerified = req.body.realNameVerified;
+      }
+      if (typeof req.body?.freeTaskUsed === 'boolean' && req.body.freeTaskUsed) {
+        u.freeTaskUsed = true;
+      }
+      if (Array.isArray(req.body?.boundAccounts)) {
+        u.boundAccounts = req.body.boundAccounts.slice(0, 10).map((b: Partial<StoredBoundAccount>) => ({
+          id: sanitizeText(b?.id, 64),
+          gatewayId: sanitizeText(b?.gatewayId, 64),
+          gatewayName: sanitizeText(b?.gatewayName, 100),
+          provider: ALLOWED_PROVIDERS.has((b?.provider || 'duitnow') as GatewayProvider)
+            ? (b!.provider as GatewayProvider)
+            : 'duitnow',
+          bankName: sanitizeText(b?.bankName, 80),
+          accountName: sanitizeText(b?.accountName, 100),
+          accountNumber: sanitizeText(b?.accountNumber, 64),
+          boundAt: sanitizeText(b?.boundAt, 64),
+        }));
+      }
+      u.updatedAtMs = Date.now();
+      await upsertMemberSql(u);
+      saveUsers();
+      res.json({ ok: true, user: publicUser(u) });
+    } catch (err) {
+      console.error('[User Sync Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    if (typeof req.body?.email === 'string') {
-      u.email = sanitizeText(req.body.email, 160);
-    }
-    if (typeof req.body?.phone === 'string') {
-      u.phone = sanitizeText(req.body.phone, 40);
-    }
-    if (typeof req.body?.fundPassword === 'string') {
-      u.fundPassword = sanitizeText(req.body.fundPassword, 64);
-    }
-    if (typeof req.body?.avatarLogo === 'string') {
-      u.avatarLogo = sanitizeText(req.body.avatarLogo, 512);
-    }
-    if (typeof req.body?.referralCode === 'string') {
-      u.referralCode = sanitizeText(req.body.referralCode, 64);
-    }
-    if (typeof req.body?.realName === 'string') {
-      u.realName = sanitizeText(req.body.realName, 120);
-    }
-    if (typeof req.body?.realNameVerified === 'boolean') {
-      u.realNameVerified = req.body.realNameVerified;
-    }
-    if (typeof req.body?.freeTaskUsed === 'boolean' && req.body.freeTaskUsed) {
-      u.freeTaskUsed = true;
-    }
-    if (Array.isArray(req.body?.boundAccounts)) {
-      u.boundAccounts = req.body.boundAccounts.slice(0, 10).map((b: Partial<StoredBoundAccount>) => ({
-        id: sanitizeText(b?.id, 64),
-        gatewayId: sanitizeText(b?.gatewayId, 64),
-        gatewayName: sanitizeText(b?.gatewayName, 100),
-        provider: ALLOWED_PROVIDERS.has((b?.provider || 'duitnow') as GatewayProvider)
-          ? (b!.provider as GatewayProvider)
-          : 'duitnow',
-        bankName: sanitizeText(b?.bankName, 80),
-        accountName: sanitizeText(b?.accountName, 100),
-        accountNumber: sanitizeText(b?.accountNumber, 64),
-        boundAt: sanitizeText(b?.boundAt, 64),
-      }));
-    }
-    u.updatedAtMs = Date.now();
-    saveUsers();
-    res.json({ ok: true, user: publicUser(u) });
   });
 
-  app.post('/api/users/requests', (req, res) => {
-    if (!checkRateLimit('save_request', getClientIp(req), 40, 5 * 60_000)) {
-      res.status(429).json({ ok: false, error: 'Too many requests.' });
-      return;
+  app.post('/api/users/requests', async (req, res) => {
+    try {
+      if (!checkRateLimit('save_request', getClientIp(req), 40, 5 * 60_000)) {
+        res.status(429).json({ ok: false, error: 'Too many requests.' });
+        return;
+      }
+      const id = sanitizeText(req.body?.id, 80);
+      const userId = sanitizeText(req.body?.userId, 40);
+      const type = req.body?.type === 'withdraw' ? 'withdraw' : 'deposit';
+      const amount = Number(req.body?.amount);
+      if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || !Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+        res.status(400).json({ ok: false, error: 'Invalid request payload.' });
+        return;
+      }
+      const existing = requestsMap.get(id);
+      if (existing) {
+        res.json({ ok: true, request: existing });
+        return;
+      }
+      const item: StoredRequestItem = {
+        id,
+        orderId: sanitizeText(req.body?.orderId, 80) || undefined,
+        userId,
+        type,
+        amount: Number(amount.toFixed(2)),
+        method: sanitizeText(req.body?.method, 100) || 'DuitNow QR',
+        status: 'pending',
+        date: sanitizeText(req.body?.date, 64),
+        dateKey: sanitizeText(req.body?.dateKey, 20) || undefined,
+        reference: sanitizeText(req.body?.reference, 200) || undefined,
+        receiptImage: isValidReceiptImage(req.body?.receiptImage) ? req.body.receiptImage : undefined,
+        createdAtMs: Date.now(),
+      };
+      await upsertRequestSql(item);
+      requestsMap.set(id, item);
+      saveRequests();
+      res.status(201).json({ ok: true, request: item });
+    } catch (err) {
+      console.error('[Create Request Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    const id = sanitizeText(req.body?.id, 80);
-    const userId = sanitizeText(req.body?.userId, 40);
-    const type = req.body?.type === 'withdraw' ? 'withdraw' : 'deposit';
-    const amount = Number(req.body?.amount);
-    if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || !Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
-      res.status(400).json({ ok: false, error: 'Invalid request payload.' });
-      return;
-    }
-    const existing = requestsMap.get(id);
-    if (existing) {
-      res.json({ ok: true, request: existing });
-      return;
-    }
-    const item: StoredRequestItem = {
-      id,
-      orderId: sanitizeText(req.body?.orderId, 80) || undefined,
-      userId,
-      type,
-      amount: Number(amount.toFixed(2)),
-      method: sanitizeText(req.body?.method, 100) || 'DuitNow QR',
-      status: 'pending',
-      date: sanitizeText(req.body?.date, 64),
-      dateKey: sanitizeText(req.body?.dateKey, 20) || undefined,
-      reference: sanitizeText(req.body?.reference, 200) || undefined,
-      receiptImage: isValidReceiptImage(req.body?.receiptImage) ? req.body.receiptImage : undefined,
-      createdAtMs: Date.now(),
-    };
-    requestsMap.set(id, item);
-    saveRequests();
-    res.status(201).json({ ok: true, request: item });
   });
 
   // ---------------- Admin Live User & Request Database Routes ----------------
@@ -2191,170 +2588,199 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/admin/users/import', requireAdminAuth, (req, res) => {
-    const rawUsers = Array.isArray(req.body?.users) ? req.body.users : [];
-    const rawRequests = Array.isArray(req.body?.requests) ? req.body.requests : [];
-    let imported = 0;
+  app.post('/api/admin/users/import', requireAdminAuth, async (req, res) => {
+    try {
+      const rawUsers = Array.isArray(req.body?.users) ? req.body.users : [];
+      const rawRequests = Array.isArray(req.body?.requests) ? req.body.requests : [];
+      let imported = 0;
 
-    for (const item of rawUsers.slice(0, 1000)) {
-      const id = sanitizeText(item?.id, 40);
-      if (!USER_ID_REGEX.test(id)) continue;
-      if (usersMap.has(id)) continue; // never overwrite existing authoritative server record
-      const rawPass = typeof item?.loginPassword === 'string' && item.loginPassword.length >= 4
-        ? item.loginPassword
-        : '123456';
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = hashPasswordScrypt(rawPass, salt);
-      const now = Date.now();
-      usersMap.set(id, {
-        id,
-        fullName: sanitizeText(item?.fullName, 120) || 'Member',
-        email: sanitizeText(item?.email, 160),
-        phone: sanitizeText(item?.phone, 40) || '+60',
-        walletBalance: Math.max(0, Number(item?.walletBalance) || 0),
-        totalEarnings: Math.max(0, Number(item?.totalEarnings) || 0),
-        activePlanId: sanitizeText(item?.activePlanId, 64) || null,
-        status: item?.status === 'banned' ? 'banned' : 'active',
-        banReason: sanitizeText(item?.banReason, 240) || undefined,
-        createdAt: sanitizeText(item?.createdAt, 64) || 'Imported',
-        registeredAtMs: now,
-        updatedAtMs: now,
-        passwordSalt: salt,
-        passwordHash: hash,
-        fundPassword: sanitizeText(item?.fundPassword, 64),
-        avatarLogo: sanitizeText(item?.avatarLogo, 512),
-        referralCode: sanitizeText(item?.referralCode, 64),
-        boundAccounts: Array.isArray(item?.boundAccounts) ? item.boundAccounts.slice(0, 10) : [],
-        spinCredits: Math.max(0, Number(item?.spinCredits) || 0),
-        totalSpinsUsed: Math.max(0, Number(item?.totalSpinsUsed) || 0),
-        paidSpinPlanIdsClaimed: Array.isArray(item?.paidSpinPlanIdsClaimed)
-          ? item.paidSpinPlanIdsClaimed.slice(0, 20)
-          : [],
-        freeTaskUsed: Boolean(item?.freeTaskUsed),
-        realName: sanitizeText(item?.realName, 120) || undefined,
-        realNameVerified: Boolean(item?.realNameVerified),
-      });
-      imported += 1;
-    }
-
-    for (const r of rawRequests.slice(0, 1000)) {
-      const id = sanitizeText(r?.id, 80);
-      const userId = sanitizeText(r?.userId, 40);
-      const amount = Number(r?.amount);
-      if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || requestsMap.has(id)) continue;
-      if (!Number.isFinite(amount) || amount <= 0) continue;
-      requestsMap.set(id, {
-        id,
-        orderId: sanitizeText(r?.orderId, 80) || undefined,
-        userId,
-        type: r?.type === 'withdraw' ? 'withdraw' : 'deposit',
-        amount: Number(amount.toFixed(2)),
-        method: sanitizeText(r?.method, 100) || 'DuitNow QR',
-        status: r?.status === 'approved' || r?.status === 'rejected' ? r.status : 'pending',
-        date: sanitizeText(r?.date, 64),
-        dateKey: sanitizeText(r?.dateKey, 20) || undefined,
-        reference: sanitizeText(r?.reference, 200) || undefined,
-        receiptImage: isValidReceiptImage(r?.receiptImage) ? r.receiptImage : undefined,
-        createdAtMs: Date.now(),
-      });
-    }
-
-    saveUsers();
-    saveRequests();
-    res.json({ ok: true, imported, totalUsers: usersMap.size, summary: buildUsersSummary() });
-  });
-
-  app.patch('/api/admin/users/:userId', requireAdminAuth, (req, res) => {
-    const userId = sanitizeText(req.params.userId, 40);
-    const u = usersMap.get(userId);
-    if (!u) {
-      res.status(404).json({ ok: false, error: 'User not found.' });
-      return;
-    }
-    if (typeof req.body?.fullName === 'string') u.fullName = sanitizeText(req.body.fullName, 120) || u.fullName;
-    if (typeof req.body?.email === 'string') u.email = sanitizeText(req.body.email, 160);
-    if (typeof req.body?.phone === 'string') u.phone = sanitizeText(req.body.phone, 40);
-    if (typeof req.body?.walletBalance === 'number' && Number.isFinite(req.body.walletBalance)) {
-      u.walletBalance = Math.max(0, Number(req.body.walletBalance.toFixed(2)));
-    }
-    if (typeof req.body?.totalEarnings === 'number' && Number.isFinite(req.body.totalEarnings)) {
-      u.totalEarnings = Math.max(0, Number(req.body.totalEarnings.toFixed(2)));
-    }
-    if (req.body?.activePlanId === null || typeof req.body?.activePlanId === 'string') {
-      u.activePlanId = req.body.activePlanId ? sanitizeText(req.body.activePlanId, 64) : null;
-    }
-    if (req.body?.status === 'active' || req.body?.status === 'banned') {
-      u.status = req.body.status;
-    }
-    if (typeof req.body?.banReason === 'string') u.banReason = sanitizeText(req.body.banReason, 240);
-    if (typeof req.body?.spinCredits === 'number' && Number.isFinite(req.body.spinCredits)) {
-      u.spinCredits = Math.max(0, Math.floor(req.body.spinCredits));
-    }
-    if (typeof req.body?.totalSpinsUsed === 'number' && Number.isFinite(req.body.totalSpinsUsed)) {
-      u.totalSpinsUsed = Math.max(0, Math.floor(req.body.totalSpinsUsed));
-    }
-    if (typeof req.body?.freeTaskUsed === 'boolean') u.freeTaskUsed = req.body.freeTaskUsed;
-    if (typeof req.body?.validReferralsCount === 'number' && Number.isFinite(req.body.validReferralsCount)) {
-      u.validReferralsCount = Math.max(0, Math.floor(req.body.validReferralsCount));
-    }
-    if (typeof req.body?.teamSizeCount === 'number' && Number.isFinite(req.body.teamSizeCount)) {
-      u.teamSizeCount = Math.max(0, Math.floor(req.body.teamSizeCount));
-    }
-    if (req.body?.managementRole === null || typeof req.body?.managementRole === 'string') {
-      u.managementRole = req.body.managementRole ? sanitizeText(req.body.managementRole, 120) : null;
-    }
-    if (req.body?.clearLegacySnapshot === true) {
-      delete u.legacySnapshot;
-    }
-    if (typeof req.body?.fundPassword === 'string') u.fundPassword = sanitizeText(req.body.fundPassword, 64);
-    if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length >= 4) {
-      const salt = crypto.randomBytes(16).toString('hex');
-      u.passwordSalt = salt;
-      u.passwordHash = hashPasswordScrypt(req.body.newPassword, salt);
-    }
-    u.updatedAtMs = Date.now();
-    saveUsers();
-    res.json({ ok: true, user: publicUser(u) });
-  });
-
-  app.delete('/api/admin/users/:userId', requireAdminAuth, (req, res) => {
-    const userId = sanitizeText(req.params.userId, 40);
-    if (!usersMap.has(userId)) {
-      res.status(404).json({ ok: false, error: 'User not found.' });
-      return;
-    }
-    usersMap.delete(userId);
-    saveUsers();
-    res.json({ ok: true, totalUsers: usersMap.size });
-  });
-
-  app.post('/api/admin/requests/:reqId/resolve', requireAdminAuth, (req, res) => {
-    const reqId = sanitizeText(req.params.reqId, 80);
-    const status = req.body?.status === 'rejected' ? 'rejected' : 'approved';
-    const item = requestsMap.get(reqId);
-    if (!item) {
-      res.status(404).json({ ok: false, error: 'Request not found.' });
-      return;
-    }
-    if (item.status !== 'pending') {
-      res.json({ ok: true, request: item });
-      return;
-    }
-    item.status = status;
-    saveRequests();
-    const u = usersMap.get(item.userId);
-    if (u) {
-      if (item.type === 'deposit' && status === 'approved') {
-        u.walletBalance = Number((u.walletBalance + item.amount).toFixed(2));
-        u.updatedAtMs = Date.now();
-        saveUsers();
-      } else if (item.type === 'withdraw' && status === 'rejected') {
-        u.walletBalance = Number((u.walletBalance + item.amount).toFixed(2));
-        u.updatedAtMs = Date.now();
-        saveUsers();
+      for (const item of rawUsers.slice(0, 1000)) {
+        const id = sanitizeText(item?.id, 40);
+        if (!USER_ID_REGEX.test(id)) continue;
+        if (usersMap.has(id)) continue; // never overwrite existing authoritative server record
+        const rawPass = typeof item?.loginPassword === 'string' && item.loginPassword.length >= 4
+          ? item.loginPassword
+          : '123456';
+        const salt = crypto.randomBytes(16).toString('hex');
+        const hash = hashPasswordScrypt(rawPass, salt);
+        const now = Date.now();
+        const stored: StoredUser = {
+          id,
+          fullName: sanitizeText(item?.fullName, 120) || 'Member',
+          email: sanitizeText(item?.email, 160),
+          phone: sanitizeText(item?.phone, 40) || '+60',
+          walletBalance: Math.max(0, Number(item?.walletBalance) || 0),
+          totalEarnings: Math.max(0, Number(item?.totalEarnings) || 0),
+          activePlanId: sanitizeText(item?.activePlanId, 64) || null,
+          status: item?.status === 'banned' ? 'banned' : 'active',
+          banReason: sanitizeText(item?.banReason, 240) || undefined,
+          createdAt: sanitizeText(item?.createdAt, 64) || 'Imported',
+          registeredAtMs: now,
+          updatedAtMs: now,
+          passwordSalt: salt,
+          passwordHash: hash,
+          fundPassword: sanitizeText(item?.fundPassword, 64),
+          avatarLogo: sanitizeText(item?.avatarLogo, 512),
+          referralCode: sanitizeText(item?.referralCode, 64),
+          boundAccounts: Array.isArray(item?.boundAccounts) ? item.boundAccounts.slice(0, 10) : [],
+          spinCredits: Math.max(0, Number(item?.spinCredits) || 0),
+          totalSpinsUsed: Math.max(0, Number(item?.totalSpinsUsed) || 0),
+          paidSpinPlanIdsClaimed: Array.isArray(item?.paidSpinPlanIdsClaimed)
+            ? item.paidSpinPlanIdsClaimed.slice(0, 20)
+            : [],
+          freeTaskUsed: Boolean(item?.freeTaskUsed),
+          realName: sanitizeText(item?.realName, 120) || undefined,
+          realNameVerified: Boolean(item?.realNameVerified),
+        };
+        await upsertMemberSql(stored);
+        usersMap.set(id, stored);
+        imported += 1;
       }
+
+      for (const r of rawRequests.slice(0, 1000)) {
+        const id = sanitizeText(r?.id, 80);
+        const userId = sanitizeText(r?.userId, 40);
+        const amount = Number(r?.amount);
+        if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || requestsMap.has(id)) continue;
+        if (!Number.isFinite(amount) || amount <= 0) continue;
+        const reqItem: StoredRequestItem = {
+          id,
+          orderId: sanitizeText(r?.orderId, 80) || undefined,
+          userId,
+          type: r?.type === 'withdraw' ? 'withdraw' : 'deposit',
+          amount: Number(amount.toFixed(2)),
+          method: sanitizeText(r?.method, 100) || 'DuitNow QR',
+          status: r?.status === 'approved' || r?.status === 'rejected' ? r.status : 'pending',
+          date: sanitizeText(r?.date, 64),
+          dateKey: sanitizeText(r?.dateKey, 20) || undefined,
+          reference: sanitizeText(r?.reference, 200) || undefined,
+          receiptImage: isValidReceiptImage(r?.receiptImage) ? r.receiptImage : undefined,
+          createdAtMs: Date.now(),
+        };
+        await upsertRequestSql(reqItem);
+        requestsMap.set(id, reqItem);
+      }
+
+      saveUsers();
+      saveRequests();
+      res.json({ ok: true, imported, totalUsers: usersMap.size, summary: buildUsersSummary() });
+    } catch (err) {
+      console.error('[Admin Import Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    res.json({ ok: true, request: item });
+  });
+
+  app.patch('/api/admin/users/:userId', requireAdminAuth, async (req, res) => {
+    try {
+      const userId = sanitizeText(req.params.userId, 40);
+      const u = usersMap.get(userId);
+      if (!u) {
+        res.status(404).json({ ok: false, error: 'User not found.' });
+        return;
+      }
+      if (typeof req.body?.fullName === 'string') u.fullName = sanitizeText(req.body.fullName, 120) || u.fullName;
+      if (typeof req.body?.email === 'string') u.email = sanitizeText(req.body.email, 160);
+      if (typeof req.body?.phone === 'string') u.phone = sanitizeText(req.body.phone, 40);
+      if (typeof req.body?.walletBalance === 'number' && Number.isFinite(req.body.walletBalance)) {
+        u.walletBalance = Math.max(0, Number(req.body.walletBalance.toFixed(2)));
+      }
+      if (typeof req.body?.totalEarnings === 'number' && Number.isFinite(req.body.totalEarnings)) {
+        u.totalEarnings = Math.max(0, Number(req.body.totalEarnings.toFixed(2)));
+      }
+      if (req.body?.activePlanId === null || typeof req.body?.activePlanId === 'string') {
+        u.activePlanId = req.body.activePlanId ? sanitizeText(req.body.activePlanId, 64) : null;
+      }
+      if (req.body?.status === 'active' || req.body?.status === 'banned') {
+        u.status = req.body.status;
+      }
+      if (typeof req.body?.banReason === 'string') u.banReason = sanitizeText(req.body.banReason, 240);
+      if (typeof req.body?.spinCredits === 'number' && Number.isFinite(req.body.spinCredits)) {
+        u.spinCredits = Math.max(0, Math.floor(req.body.spinCredits));
+      }
+      if (typeof req.body?.totalSpinsUsed === 'number' && Number.isFinite(req.body.totalSpinsUsed)) {
+        u.totalSpinsUsed = Math.max(0, Math.floor(req.body.totalSpinsUsed));
+      }
+      if (typeof req.body?.freeTaskUsed === 'boolean') u.freeTaskUsed = req.body.freeTaskUsed;
+      if (typeof req.body?.validReferralsCount === 'number' && Number.isFinite(req.body.validReferralsCount)) {
+        u.validReferralsCount = Math.max(0, Math.floor(req.body.validReferralsCount));
+      }
+      if (typeof req.body?.teamSizeCount === 'number' && Number.isFinite(req.body.teamSizeCount)) {
+        u.teamSizeCount = Math.max(0, Math.floor(req.body.teamSizeCount));
+      }
+      if (req.body?.managementRole === null || typeof req.body?.managementRole === 'string') {
+        u.managementRole = req.body.managementRole ? sanitizeText(req.body.managementRole, 120) : null;
+      }
+      if (req.body?.clearLegacySnapshot === true) {
+        delete u.legacySnapshot;
+      }
+      if (typeof req.body?.fundPassword === 'string') u.fundPassword = sanitizeText(req.body.fundPassword, 64);
+      if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length >= 4) {
+        const salt = crypto.randomBytes(16).toString('hex');
+        u.passwordSalt = salt;
+        u.passwordHash = hashPasswordScrypt(req.body.newPassword, salt);
+      }
+      u.updatedAtMs = Date.now();
+      await upsertMemberSql(u);
+      saveUsers();
+      res.json({ ok: true, user: publicUser(u) });
+    } catch (err) {
+      console.error('[Admin Patch User Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  app.delete('/api/admin/users/:userId', requireAdminAuth, async (req, res) => {
+    try {
+      const userId = sanitizeText(req.params.userId, 40);
+      if (!usersMap.has(userId)) {
+        res.status(404).json({ ok: false, error: 'User not found.' });
+        return;
+      }
+      await deleteMemberSql(userId);
+      usersMap.delete(userId);
+      saveUsers();
+      res.json({ ok: true, totalUsers: usersMap.size });
+    } catch (err) {
+      console.error('[Admin Delete User Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  app.post('/api/admin/requests/:reqId/resolve', requireAdminAuth, async (req, res) => {
+    try {
+      const reqId = sanitizeText(req.params.reqId, 80);
+      const status = req.body?.status === 'rejected' ? 'rejected' : 'approved';
+      const item = requestsMap.get(reqId);
+      if (!item) {
+        res.status(404).json({ ok: false, error: 'Request not found.' });
+        return;
+      }
+      if (item.status !== 'pending') {
+        res.json({ ok: true, request: item });
+        return;
+      }
+      item.status = status;
+      await upsertRequestSql(item);
+      saveRequests();
+      const u = usersMap.get(item.userId);
+      if (u) {
+        if (item.type === 'deposit' && status === 'approved') {
+          u.walletBalance = Number((u.walletBalance + item.amount).toFixed(2));
+          u.updatedAtMs = Date.now();
+          await upsertMemberSql(u);
+          saveUsers();
+        } else if (item.type === 'withdraw' && status === 'rejected') {
+          u.walletBalance = Number((u.walletBalance + item.amount).toFixed(2));
+          u.updatedAtMs = Date.now();
+          await upsertMemberSql(u);
+          saveUsers();
+        }
+      }
+      res.json({ ok: true, request: item });
+    } catch (err) {
+      console.error('[Admin Resolve Request Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
   });
 
   // ---------------- Persistent Cross-Device Support Chat & Invite Notifications ----------------
@@ -2368,119 +2794,158 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, messages: mine });
   });
 
-  app.post('/api/support/messages', (req, res) => {
-    const sessionUserId = extractUserSessionUserId(req);
-    if (!sessionUserId) {
-      res.status(401).json({ ok: false, error: 'User session required.' });
-      return;
+  app.post('/api/support/messages', async (req, res) => {
+    try {
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'User session required.' });
+        return;
+      }
+      const text = sanitizeText(req.body?.text, 1000);
+      if (!text) {
+        res.status(400).json({ ok: false, error: 'Message text required.' });
+        return;
+      }
+      const u = usersMap.get(sessionUserId);
+      const nowTime =
+        sanitizeText(req.body?.timestamp, 24) ||
+        new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+      const id = sanitizeText(req.body?.id, 80) || `msg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
+      const msg: StoredSupportMessage = {
+        id,
+        userId: sessionUserId,
+        sender: 'user',
+        senderName: `${u?.fullName || 'Member'} (${sessionUserId})`,
+        text,
+        timestamp: nowTime,
+        readByAdmin: false,
+        readByUser: true,
+        createdAtMs: Date.now(),
+      };
+      if (!supportMessagesList.some((m) => m.id === id)) {
+        await upsertSupportMessageSql(msg);
+        supportMessagesList.push(msg);
+        saveSupportMessages();
+      }
+      res.status(201).json({ ok: true, message: msg });
+    } catch (err) {
+      console.error('[Support Send Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    const text = sanitizeText(req.body?.text, 1000);
-    if (!text) {
-      res.status(400).json({ ok: false, error: 'Message text required.' });
-      return;
-    }
-    const u = usersMap.get(sessionUserId);
-    const nowTime =
-      sanitizeText(req.body?.timestamp, 24) ||
-      new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-    const id = sanitizeText(req.body?.id, 80) || `msg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
-    const msg: StoredSupportMessage = {
-      id,
-      userId: sessionUserId,
-      sender: 'user',
-      senderName: `${u?.fullName || 'Member'} (${sessionUserId})`,
-      text,
-      timestamp: nowTime,
-      readByAdmin: false,
-      readByUser: true,
-      createdAtMs: Date.now(),
-    };
-    if (!supportMessagesList.some((m) => m.id === id)) {
-      supportMessagesList.push(msg);
-      saveSupportMessages();
-    }
-    res.status(201).json({ ok: true, message: msg });
   });
 
-  app.post('/api/support/messages/read', (req, res) => {
-    const sessionUserId = extractUserSessionUserId(req);
-    if (!sessionUserId) {
-      res.status(401).json({ ok: false, error: 'User session required.' });
-      return;
-    }
-    let changed = false;
-    for (const m of supportMessagesList) {
-      if (m.userId === sessionUserId && m.sender === 'admin' && !m.readByUser) {
-        m.readByUser = true;
-        changed = true;
+  app.post('/api/support/messages/read', async (req, res) => {
+    try {
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'User session required.' });
+        return;
       }
+      let changed = false;
+      for (const m of supportMessagesList) {
+        if (m.userId === sessionUserId && m.sender === 'admin' && !m.readByUser) {
+          m.readByUser = true;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await markSupportReadSql(sessionUserId, 'user');
+        saveSupportMessages();
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[Support Read Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    if (changed) saveSupportMessages();
-    res.json({ ok: true });
   });
 
   app.get('/api/admin/support/messages', requireAdminAuth, (_req, res) => {
     res.json({ ok: true, messages: supportMessagesList });
   });
 
-  app.post('/api/admin/support/messages', requireAdminAuth, (req, res) => {
-    const userId = sanitizeText(req.body?.userId, 40);
-    const text = sanitizeText(req.body?.text, 1000);
-    const isChatInvite = Boolean(req.body?.isChatInvite);
-    if (!USER_ID_REGEX.test(userId) || !text) {
-      res.status(400).json({ ok: false, error: 'Valid userId and message text required.' });
-      return;
-    }
-    const nowTime =
-      sanitizeText(req.body?.timestamp, 24) ||
-      new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-    const id = sanitizeText(req.body?.id, 80) || `msg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
-    for (const m of supportMessagesList) {
-      if (m.userId === userId && m.sender === 'user' && !m.readByAdmin) {
-        m.readByAdmin = true;
+  app.post('/api/admin/support/messages', requireAdminAuth, async (req, res) => {
+    try {
+      const userId = sanitizeText(req.body?.userId, 40);
+      const text = sanitizeText(req.body?.text, 1000);
+      const isChatInvite = Boolean(req.body?.isChatInvite);
+      if (!USER_ID_REGEX.test(userId) || !text) {
+        res.status(400).json({ ok: false, error: 'Valid userId and message text required.' });
+        return;
       }
+      const nowTime =
+        sanitizeText(req.body?.timestamp, 24) ||
+        new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+      const id = sanitizeText(req.body?.id, 80) || `msg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
+      let markedAny = false;
+      for (const m of supportMessagesList) {
+        if (m.userId === userId && m.sender === 'user' && !m.readByAdmin) {
+          m.readByAdmin = true;
+          markedAny = true;
+        }
+      }
+      if (markedAny) {
+        await markSupportReadSql(userId, 'admin');
+      }
+      const msg: StoredSupportMessage = {
+        id,
+        userId,
+        sender: 'admin',
+        senderName: isChatInvite ? 'RGF Admin Chat Invite' : 'RGF Live Support Admin',
+        text,
+        timestamp: nowTime,
+        readByAdmin: true,
+        readByUser: false,
+        isChatInvite,
+        createdAtMs: Date.now(),
+      };
+      if (!supportMessagesList.some((m) => m.id === id)) {
+        await upsertSupportMessageSql(msg);
+        supportMessagesList.push(msg);
+        saveSupportMessages();
+      }
+      res.status(201).json({ ok: true, message: msg });
+    } catch (err) {
+      console.error('[Admin Support Send Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    const msg: StoredSupportMessage = {
-      id,
-      userId,
-      sender: 'admin',
-      senderName: isChatInvite ? 'RGF Admin Chat Invite' : 'RGF Live Support Admin',
-      text,
-      timestamp: nowTime,
-      readByAdmin: true,
-      readByUser: false,
-      isChatInvite,
-      createdAtMs: Date.now(),
-    };
-    if (!supportMessagesList.some((m) => m.id === id)) {
-      supportMessagesList.push(msg);
+  });
+
+  app.post('/api/admin/support/messages/read', requireAdminAuth, async (req, res) => {
+    try {
+      const userId = sanitizeText(req.body?.userId, 40);
+      let changed = false;
+      for (const m of supportMessagesList) {
+        if ((!userId || m.userId === userId) && m.sender === 'user' && !m.readByAdmin) {
+          m.readByAdmin = true;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await markSupportReadSql(userId, 'admin');
+        saveSupportMessages();
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[Admin Support Read Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  app.delete('/api/admin/support/messages/:userId', requireAdminAuth, async (req, res) => {
+    try {
+      const userId = sanitizeText(req.params.userId, 40);
+      if (!USER_ID_REGEX.test(userId)) {
+        res.status(400).json({ ok: false, error: 'Invalid userId.' });
+        return;
+      }
+      await deleteSupportMessagesForUserSql(userId);
+      supportMessagesList = supportMessagesList.filter((m) => m.userId !== userId);
       saveSupportMessages();
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[Admin Support Delete Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    res.status(201).json({ ok: true, message: msg });
-  });
-
-  app.post('/api/admin/support/messages/read', requireAdminAuth, (req, res) => {
-    const userId = sanitizeText(req.body?.userId, 40);
-    let changed = false;
-    for (const m of supportMessagesList) {
-      if ((!userId || m.userId === userId) && m.sender === 'user' && !m.readByAdmin) {
-        m.readByAdmin = true;
-        changed = true;
-      }
-    }
-    if (changed) saveSupportMessages();
-    res.json({ ok: true });
-  });
-
-  app.delete('/api/admin/support/messages/:userId', requireAdminAuth, (req, res) => {
-    const userId = sanitizeText(req.params.userId, 40);
-    if (!USER_ID_REGEX.test(userId)) {
-      res.status(400).json({ ok: false, error: 'Invalid userId.' });
-      return;
-    }
-    supportMessagesList = supportMessagesList.filter((m) => m.userId !== userId);
-    saveSupportMessages();
-    res.json({ ok: true });
   });
 
   // ---------------- Persistent A-to-Z App Content (Plans, Gateways/QR, Tasks, CMS, Cash Codes, Moderator Jobs) ----------------
@@ -2507,160 +2972,179 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, content: appContent });
   });
 
-  app.put('/api/admin/app/content', requireAdminAuth, (req, res) => {
-    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    const prev: StoredAppContent = appContent || {
-      gateways: [],
-      tiers: [],
-      ranchTasks: [],
-      cashCodes: [],
-      moderatorApplications: [],
-      managementRanks: [],
-      planUpgradeReturns: [],
-      publicCms: {},
-      updatedAtMs: Date.now(),
-    };
-    appContent = {
-      gateways: Array.isArray(body.gateways) ? body.gateways.slice(0, 50) : prev.gateways,
-      tiers: Array.isArray(body.tiers) ? body.tiers.slice(0, 50) : prev.tiers,
-      ranchTasks: Array.isArray(body.ranchTasks) ? body.ranchTasks.slice(0, 100) : prev.ranchTasks,
-      cashCodes: Array.isArray(body.cashCodes) ? (body.cashCodes as StoredCashCode[]).slice(0, 500) : prev.cashCodes,
-      moderatorApplications: Array.isArray(body.moderatorApplications)
-        ? (body.moderatorApplications as StoredModeratorApplication[]).slice(0, 500)
-        : prev.moderatorApplications,
-      managementRanks: Array.isArray(body.managementRanks) ? body.managementRanks.slice(0, 30) : prev.managementRanks,
-      planUpgradeReturns: Array.isArray(body.planUpgradeReturns)
-        ? body.planUpgradeReturns.slice(0, 500)
-        : prev.planUpgradeReturns,
-      publicCms: body.publicCms ? sanitizePublicCms(body.publicCms, prev.publicCms) : prev.publicCms,
-      updatedAtMs: Date.now(),
-    };
-    saveAppContent();
-    res.json({ ok: true, updatedAtMs: appContent.updatedAtMs });
-  });
-
-  // Authoritative single-use Cash Code redemption (updates both users.json & app-content.json)
-  app.post('/api/cash-codes/redeem', (req, res) => {
-    if (!checkRateLimit('cash_code_redeem', getClientIp(req), 20, 5 * 60_000)) {
-      res.status(429).json({ ok: false, error: 'Too many attempts. Please wait a moment.' });
-      return;
-    }
-    const sessionUserId = extractUserSessionUserId(req);
-    if (!sessionUserId) {
-      res.status(401).json({ ok: false, error: 'Please sign in to redeem a Cash Code.' });
-      return;
-    }
-    if (siteControls && !siteControls.cashCodesEnabled) {
-      res.status(403).json({ ok: false, error: 'Cash Code redemption is temporarily paused by Admin.' });
-      return;
-    }
-    const u = usersMap.get(sessionUserId);
-    if (!u) {
-      res.status(404).json({ ok: false, error: 'User account not found.' });
-      return;
-    }
-    const normalized = sanitizeText(req.body?.code, 64).toUpperCase();
-    if (!normalized) {
-      res.status(400).json({ ok: false, error: 'Please enter a valid Cash Code.' });
-      return;
-    }
-    if (!appContent || !Array.isArray(appContent.cashCodes)) {
-      res.status(404).json({ ok: false, error: `Cash Code "${normalized}" not found.` });
-      return;
-    }
-    const target = appContent.cashCodes.find((c) => String(c.code || '').trim().toUpperCase() === normalized);
-    if (!target) {
-      res.status(404).json({ ok: false, error: `Cash Code "${normalized}" not found.` });
-      return;
-    }
-    if (!target.enabled) {
-      res.status(403).json({ ok: false, error: `Cash Code "${target.code}" is paused by Admin.` });
-      return;
-    }
-    const redeemedList = Array.isArray(target.redeemedByUserIds) ? target.redeemedByUserIds : [];
-    if ((Number(target.usedCount) || 0) >= (Number(target.maxUses) || 1)) {
-      res.status(409).json({ ok: false, error: `Cash Code "${target.code}" has reached its claim limit.` });
-      return;
-    }
-    if (redeemedList.includes(sessionUserId)) {
-      res.status(409).json({ ok: false, error: `You already redeemed "${target.code}".` });
-      return;
-    }
-    const bonus = Math.max(0, Math.min(100_000, Number(Number(target.bonusAmount || 0).toFixed(2))));
-    target.usedCount = (Number(target.usedCount) || 0) + 1;
-    target.redeemedByUserIds = [...redeemedList, sessionUserId];
-    appContent.updatedAtMs = Date.now();
-    u.walletBalance = Number((u.walletBalance + bonus).toFixed(2));
-    u.totalEarnings = Number((u.totalEarnings + bonus).toFixed(2));
-    u.updatedAtMs = Date.now();
-    saveAppContent();
-    saveUsers();
-    res.json({ ok: true, code: target.code, bonus, walletBalance: u.walletBalance, totalEarnings: u.totalEarnings });
-  });
-
-  // Authoritative Moderator Job application submission saved straight to server
-  app.post('/api/moderator/apply', (req, res) => {
-    if (!checkRateLimit('mod_apply', getClientIp(req), 10, 10 * 60_000)) {
-      res.status(429).json({ ok: false, error: 'Too many applications submitted.' });
-      return;
-    }
-    const sessionUserId = extractUserSessionUserId(req);
-    if (!sessionUserId) {
-      res.status(401).json({ ok: false, error: 'Please sign in first.' });
-      return;
-    }
-    if (siteControls && !siteControls.moderatorApplicationsEnabled) {
-      res.status(403).json({ ok: false, error: 'Moderator applications are paused by Admin.' });
-      return;
-    }
-    const u = usersMap.get(sessionUserId);
-    if (!u) {
-      res.status(404).json({ ok: false, error: 'User account not found.' });
-      return;
-    }
-    const contactHandle = sanitizeText(req.body?.contactHandle, 120);
-    if (contactHandle.length < 4) {
-      res.status(400).json({ ok: false, error: 'Enter a valid WhatsApp or Telegram contact.' });
-      return;
-    }
-    const newApp: StoredModeratorApplication = {
-      id: sanitizeText(req.body?.id, 64) || `MOD-${Date.now()}`,
-      userId: sessionUserId,
-      fullName: u.fullName,
-      phone: u.phone,
-      email: u.email,
-      contactHandle,
-      targetRankId: sanitizeText(req.body?.targetRankId, 64),
-      targetRankTitle: sanitizeText(req.body?.targetRankTitle, 120),
-      validReferralsCount: Number(u.validReferralsCount) || 0,
-      teamSizeCount: Number(u.teamSizeCount) || 0,
-      experienceNote: sanitizeText(req.body?.experienceNote, 500),
-      status: 'pending',
-      appliedAt:
-        sanitizeText(req.body?.appliedAt, 64) ||
-        new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
-    };
-    if (!appContent) {
-      appContent = {
+  app.put('/api/admin/app/content', requireAdminAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const prev: StoredAppContent = appContent || {
         gateways: [],
         tiers: [],
         ranchTasks: [],
         cashCodes: [],
-        moderatorApplications: [newApp],
+        moderatorApplications: [],
         managementRanks: [],
         planUpgradeReturns: [],
         publicCms: {},
         updatedAtMs: Date.now(),
       };
-    } else {
-      appContent.moderatorApplications = [
-        newApp,
-        ...appContent.moderatorApplications.filter((a) => a.id !== newApp.id),
-      ].slice(0, 500);
-      appContent.updatedAtMs = Date.now();
+      appContent = {
+        gateways: Array.isArray(body.gateways) ? body.gateways.slice(0, 50) : prev.gateways,
+        tiers: Array.isArray(body.tiers) ? body.tiers.slice(0, 50) : prev.tiers,
+        ranchTasks: Array.isArray(body.ranchTasks) ? body.ranchTasks.slice(0, 100) : prev.ranchTasks,
+        cashCodes: Array.isArray(body.cashCodes) ? (body.cashCodes as StoredCashCode[]).slice(0, 500) : prev.cashCodes,
+        moderatorApplications: Array.isArray(body.moderatorApplications)
+          ? (body.moderatorApplications as StoredModeratorApplication[]).slice(0, 500)
+          : prev.moderatorApplications,
+        managementRanks: Array.isArray(body.managementRanks) ? body.managementRanks.slice(0, 30) : prev.managementRanks,
+        planUpgradeReturns: Array.isArray(body.planUpgradeReturns)
+          ? body.planUpgradeReturns.slice(0, 500)
+          : prev.planUpgradeReturns,
+        publicCms: body.publicCms ? sanitizePublicCms(body.publicCms, prev.publicCms) : prev.publicCms,
+        updatedAtMs: Date.now(),
+      };
+      await saveStoreKvSql('app_content', appContent);
+      saveAppContent();
+      res.json({ ok: true, updatedAtMs: appContent.updatedAtMs });
+    } catch (err) {
+      console.error('[App Content Put Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
-    saveAppContent();
-    res.status(201).json({ ok: true, application: newApp });
+  });
+
+  // Authoritative single-use Cash Code redemption (updates both users & app-content)
+  app.post('/api/cash-codes/redeem', async (req, res) => {
+    try {
+      if (!checkRateLimit('cash_code_redeem', getClientIp(req), 20, 5 * 60_000)) {
+        res.status(429).json({ ok: false, error: 'Too many attempts. Please wait a moment.' });
+        return;
+      }
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'Please sign in to redeem a Cash Code.' });
+        return;
+      }
+      if (siteControls && !siteControls.cashCodesEnabled) {
+        res.status(403).json({ ok: false, error: 'Cash Code redemption is temporarily paused by Admin.' });
+        return;
+      }
+      const u = usersMap.get(sessionUserId);
+      if (!u) {
+        res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      const normalized = sanitizeText(req.body?.code, 64).toUpperCase();
+      if (!normalized) {
+        res.status(400).json({ ok: false, error: 'Please enter a valid Cash Code.' });
+        return;
+      }
+      if (!appContent || !Array.isArray(appContent.cashCodes)) {
+        res.status(404).json({ ok: false, error: `Cash Code "${normalized}" not found.` });
+        return;
+      }
+      const target = appContent.cashCodes.find((c) => String(c.code || '').trim().toUpperCase() === normalized);
+      if (!target) {
+        res.status(404).json({ ok: false, error: `Cash Code "${normalized}" not found.` });
+        return;
+      }
+      if (!target.enabled) {
+        res.status(403).json({ ok: false, error: `Cash Code "${target.code}" is paused by Admin.` });
+        return;
+      }
+      const redeemedList = Array.isArray(target.redeemedByUserIds) ? target.redeemedByUserIds : [];
+      if ((Number(target.usedCount) || 0) >= (Number(target.maxUses) || 1)) {
+        res.status(409).json({ ok: false, error: `Cash Code "${target.code}" has reached its claim limit.` });
+        return;
+      }
+      if (redeemedList.includes(sessionUserId)) {
+        res.status(409).json({ ok: false, error: `You already redeemed "${target.code}".` });
+        return;
+      }
+      const bonus = Math.max(0, Math.min(100_000, Number(Number(target.bonusAmount || 0).toFixed(2))));
+      target.usedCount = (Number(target.usedCount) || 0) + 1;
+      target.redeemedByUserIds = [...redeemedList, sessionUserId];
+      appContent.updatedAtMs = Date.now();
+      u.walletBalance = Number((u.walletBalance + bonus).toFixed(2));
+      u.totalEarnings = Number((u.totalEarnings + bonus).toFixed(2));
+      u.updatedAtMs = Date.now();
+      await saveStoreKvSql('app_content', appContent);
+      await upsertMemberSql(u);
+      saveAppContent();
+      saveUsers();
+      res.json({ ok: true, code: target.code, bonus, walletBalance: u.walletBalance, totalEarnings: u.totalEarnings });
+    } catch (err) {
+      console.error('[Cash Code Redeem Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
+  // Authoritative Moderator Job application submission saved straight to server
+  app.post('/api/moderator/apply', async (req, res) => {
+    try {
+      if (!checkRateLimit('mod_apply', getClientIp(req), 10, 10 * 60_000)) {
+        res.status(429).json({ ok: false, error: 'Too many applications submitted.' });
+        return;
+      }
+      const sessionUserId = extractUserSessionUserId(req);
+      if (!sessionUserId) {
+        res.status(401).json({ ok: false, error: 'Please sign in first.' });
+        return;
+      }
+      if (siteControls && !siteControls.moderatorApplicationsEnabled) {
+        res.status(403).json({ ok: false, error: 'Moderator applications are paused by Admin.' });
+        return;
+      }
+      const u = usersMap.get(sessionUserId);
+      if (!u) {
+        res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      const contactHandle = sanitizeText(req.body?.contactHandle, 120);
+      if (contactHandle.length < 4) {
+        res.status(400).json({ ok: false, error: 'Enter a valid WhatsApp or Telegram contact.' });
+        return;
+      }
+      const newApp: StoredModeratorApplication = {
+        id: sanitizeText(req.body?.id, 64) || `MOD-${Date.now()}`,
+        userId: sessionUserId,
+        fullName: u.fullName,
+        phone: u.phone,
+        email: u.email,
+        contactHandle,
+        targetRankId: sanitizeText(req.body?.targetRankId, 64),
+        targetRankTitle: sanitizeText(req.body?.targetRankTitle, 120),
+        validReferralsCount: Number(u.validReferralsCount) || 0,
+        teamSizeCount: Number(u.teamSizeCount) || 0,
+        experienceNote: sanitizeText(req.body?.experienceNote, 500),
+        status: 'pending',
+        appliedAt:
+          sanitizeText(req.body?.appliedAt, 64) ||
+          new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+      };
+      if (!appContent) {
+        appContent = {
+          gateways: [],
+          tiers: [],
+          ranchTasks: [],
+          cashCodes: [],
+          moderatorApplications: [newApp],
+          managementRanks: [],
+          planUpgradeReturns: [],
+          publicCms: {},
+          updatedAtMs: Date.now(),
+        };
+      } else {
+        appContent.moderatorApplications = [
+          newApp,
+          ...appContent.moderatorApplications.filter((a) => a.id !== newApp.id),
+        ].slice(0, 500);
+        appContent.updatedAtMs = Date.now();
+      }
+      await saveStoreKvSql('app_content', appContent);
+      saveAppContent();
+      res.status(201).json({ ok: true, application: newApp });
+    } catch (err) {
+      console.error('[Moderator Apply Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
   });
 
   // ---------------- Frontend Middleware / Static Serving ----------------

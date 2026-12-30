@@ -20,6 +20,10 @@ interface AdminApprovalQueueCardProps {
   onRejectRequest: (id: string) => void;
   serverUnlocked?: boolean;
   onCopyText?: (text: string, label: string) => void;
+  controlledStatusFilter?: 'pending' | 'approved' | 'rejected' | 'all';
+  onStatusFilterChange?: (status: 'pending' | 'approved' | 'rejected' | 'all') => void;
+  controlledTypeFilter?: 'all' | 'deposit' | 'withdraw';
+  onTypeFilterChange?: (type: 'all' | 'deposit' | 'withdraw') => void;
 }
 
 export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
@@ -28,10 +32,24 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
   onApproveRequest,
   onRejectRequest,
   serverUnlocked = true,
-  onCopyText
+  onCopyText,
+  controlledStatusFilter,
+  onStatusFilterChange,
+  controlledTypeFilter,
+  onTypeFilterChange
 }) => {
-  const [filter, setFilter] = useState<'pending' | 'approved' | 'rejected' | 'all'>('pending');
-  const [typeFilter, setTypeFilter] = useState<'all' | 'deposit' | 'withdraw'>('all');
+  const [internalFilter, setInternalFilter] = useState<'pending' | 'approved' | 'rejected' | 'all'>('pending');
+  const [internalTypeFilter, setInternalTypeFilter] = useState<'all' | 'deposit' | 'withdraw'>('all');
+  const filter = controlledStatusFilter ?? internalFilter;
+  const setFilter = (next: 'pending' | 'approved' | 'rejected' | 'all') => {
+    setInternalFilter(next);
+    onStatusFilterChange?.(next);
+  };
+  const typeFilter = controlledTypeFilter ?? internalTypeFilter;
+  const setTypeFilter = (next: 'all' | 'deposit' | 'withdraw') => {
+    setInternalTypeFilter(next);
+    onTypeFilterChange?.(next);
+  };
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [zoomReceipt, setZoomReceipt] = useState<string | null>(null);
 
@@ -45,14 +63,32 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
 
   const counts = useMemo(() => {
     let pending = 0;
+    let pendingDeposits = 0;
+    let pendingWithdraws = 0;
+    let depositsTotal = 0;
+    let withdrawsTotal = 0;
     let approved = 0;
     let rejected = 0;
     for (const r of requests) {
-      if (r.status === 'pending') pending += 1;
-      else if (r.status === 'approved') approved += 1;
+      if (r.type === 'deposit') depositsTotal += 1;
+      else withdrawsTotal += 1;
+      if (r.status === 'pending') {
+        pending += 1;
+        if (r.type === 'deposit') pendingDeposits += 1;
+        else pendingWithdraws += 1;
+      } else if (r.status === 'approved') approved += 1;
       else if (r.status === 'rejected') rejected += 1;
     }
-    return { pending, approved, rejected, all: requests.length };
+    return {
+      pending,
+      pendingDeposits,
+      pendingWithdraws,
+      depositsTotal,
+      withdrawsTotal,
+      approved,
+      rejected,
+      all: requests.length
+    };
   }, [requests]);
 
   const filteredRequests = useMemo(() => {
@@ -108,7 +144,7 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
           </p>
         </div>
 
-        {/* Filter Pills */}
+        {/* Status Filter Buttons */}
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-extrabold">
           {(
             [
@@ -136,19 +172,19 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
 
       {/* Type Filter & Search Row */}
       <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-        <div className="flex items-center gap-1.5 text-[11px] font-extrabold shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-extrabold shrink-0">
           {(
             [
-              { id: 'all', label: 'All Types' },
-              { id: 'deposit', label: 'Deposits' },
-              { id: 'withdraw', label: 'Withdraws' }
+              { id: 'all', label: `All (${counts.all})` },
+              { id: 'deposit', label: `Deposits (${counts.pendingDeposits} pending)` },
+              { id: 'withdraw', label: `Withdraws (${counts.pendingWithdraws} pending)` }
             ] as const
           ).map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setTypeFilter(t.id)}
-              className={`px-2.5 py-1.5 rounded-lg border transition whitespace-nowrap ${
+              className={`px-2.5 py-1.5 rounded-lg border transition whitespace-nowrap tabular-nums ${
                 typeFilter === t.id
                   ? 'bg-[#132a1c] text-white border-[#132a1c]'
                   : 'bg-white text-[#3f5949] border-[#cde0d1] hover:bg-[#f1f5f2]'

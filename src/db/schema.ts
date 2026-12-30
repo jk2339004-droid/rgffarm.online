@@ -1,0 +1,108 @@
+import {
+  bigint,
+  boolean,
+  doublePrecision,
+  integer,
+  jsonb,
+  pgTable,
+  serial,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
+
+export const users = pgTable('users', {
+  id: serial('id').primaryKey(),
+  uid: text('uid').notNull().unique(),
+  email: text('email').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const rgfMembers = pgTable('rgf_members', {
+  id: text('id').primaryKey(),
+  fullName: text('full_name').notNull(),
+  email: text('email').notNull().default(''),
+  phone: text('phone').notNull().default('+60'),
+  walletBalance: doublePrecision('wallet_balance').notNull().default(0),
+  totalEarnings: doublePrecision('total_earnings').notNull().default(0),
+  activePlanId: text('active_plan_id'),
+  status: text('status').notNull().default('active'),
+  banReason: text('ban_reason'),
+  createdAtLabel: text('created_at_label').notNull().default(''),
+  registeredAtMs: bigint('registered_at_ms', { mode: 'number' }).notNull().default(0),
+  updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(0),
+  passwordSalt: text('password_salt').notNull(),
+  passwordHash: text('password_hash').notNull(),
+  fundPassword: text('fund_password'),
+  avatarLogo: text('avatar_logo'),
+  referralCode: text('referral_code'),
+  boundAccounts: jsonb('bound_accounts').$type<unknown[]>().notNull().default([]),
+  spinCredits: integer('spin_credits').notNull().default(0),
+  totalSpinsUsed: integer('total_spins_used').notNull().default(0),
+  paidSpinPlanIdsClaimed: jsonb('paid_spin_plan_ids_claimed').$type<string[]>().notNull().default([]),
+  freeTaskUsed: boolean('free_task_used').notNull().default(false),
+  realName: text('real_name'),
+  realNameVerified: boolean('real_name_verified').notNull().default(false),
+  validReferralsCount: integer('valid_referrals_count').notNull().default(0),
+  teamSizeCount: integer('team_size_count').notNull().default(0),
+  managementRole: text('management_role'),
+  legacySnapshot: jsonb('legacy_snapshot').$type<Record<string, unknown> | null>(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const rgfRequests = pgTable('rgf_requests', {
+  id: text('id').primaryKey(),
+  orderId: text('order_id'),
+  userId: text('user_id').notNull(),
+  type: text('type').notNull(),
+  amount: doublePrecision('amount').notNull(),
+  method: text('method').notNull(),
+  status: text('status').notNull().default('pending'),
+  dateLabel: text('date_label').notNull().default(''),
+  dateKey: text('date_key'),
+  reference: text('reference'),
+  receiptImage: text('receipt_image'),
+  createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull().default(0),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const rgfOrders = pgTable('rgf_orders', {
+  orderId: text('order_id').primaryKey(),
+  requestId: text('request_id').notNull(),
+  userId: text('user_id').notNull(),
+  amount: doublePrecision('amount').notNull(),
+  gatewayId: text('gateway_id').notNull(),
+  gatewayName: text('gateway_name').notNull(),
+  provider: text('provider').notNull(),
+  accountName: text('account_name').notNull(),
+  accountNumber: text('account_number').notNull(),
+  status: text('status').notNull(),
+  reference: text('reference').notNull().default(''),
+  receiptImage: text('receipt_image'),
+  createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull().default(0),
+  expiresAtMs: bigint('expires_at_ms', { mode: 'number' }).notNull().default(0),
+  updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(0),
+  paidAtMs: bigint('paid_at_ms', { mode: 'number' }),
+  credited: boolean('credited').notNull().default(false),
+  approvalSource: text('approval_source'),
+  providerRef: text('provider_ref'),
+  userWalletCreditedAtMs: bigint('user_wallet_credited_at_ms', { mode: 'number' }),
+});
+
+export const rgfSupportMessages = pgTable('rgf_support_messages', {
+  id: text('id').primaryKey(),
+  userId: text('user_id').notNull(),
+  sender: text('sender').notNull(),
+  senderName: text('sender_name').notNull(),
+  text: text('text').notNull(),
+  timestampLabel: text('timestamp_label').notNull(),
+  readByAdmin: boolean('read_by_admin').notNull().default(false),
+  readByUser: boolean('read_by_user').notNull().default(false),
+  isChatInvite: boolean('is_chat_invite').notNull().default(false),
+  createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull().default(0),
+});
+
+export const rgfAppStore = pgTable('rgf_app_store', {
+  key: text('key').primaryKey(),
+  data: jsonb('data').$type<unknown>().notNull(),
+  updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull().default(0),
+});

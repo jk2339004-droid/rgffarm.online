@@ -39,8 +39,12 @@ import {
   Clock,
   Bell,
   Volume2,
-  VolumeX
+  VolumeX,
+  ExternalLink,
+  ArrowDownUp,
+  Cloud
 } from 'lucide-react';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { MerchantServerCard } from './MerchantServerCard';
 import { AdminCloudUsersBar } from './AdminCloudUsersBar';
 import { AdminApprovalQueueCard } from './AdminApprovalQueueCard';
@@ -81,10 +85,12 @@ import {
 
 type AdminTab =
   | 'analytics'
+  | 'users'
+  | 'finance'
+  | 'sync'
   | 'system'
   | 'gateways'
   | 'plans'
-  | 'finance'
   | 'tasks'
   | 'cashcodes'
   | 'moderators'
@@ -182,6 +188,7 @@ interface AdminPanelProps {
   onRestoreCloudData?: (members: ManagedUser[], cloudReqs: DepositWithdrawRequest[]) => void;
   fbAdminEmail?: string | null;
   fbSyncConnecting?: boolean;
+  fbUnauthorizedHost?: string | null;
   onConnectFirebaseAdmin?: () => void;
   onSaveSiteControls?: (nextCfg?: SiteConfig, silent?: boolean) => void;
   siteControlsSaving?: boolean;
@@ -257,6 +264,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onRestoreCloudData,
   fbAdminEmail = null,
   fbSyncConnecting = false,
+  fbUnauthorizedHost = null,
   onConnectFirebaseAdmin,
   onSaveSiteControls,
   siteControlsSaving = false,
@@ -284,6 +292,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [showAdminPass, setShowAdminPass] = useState<boolean>(true);
   const [adminChatInput, setAdminChatInput] = useState<string>('');
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'active' | 'vip' | 'banned'>('all');
+  const [queueStatusFilter, setQueueStatusFilter] = useState<'pending' | 'approved' | 'rejected' | 'all'>('pending');
+  const [queueTypeFilter, setQueueTypeFilter] = useState<'all' | 'deposit' | 'withdraw'>('all');
   const prevPendingCountRef = useRef<number | null>(null);
 
   // Plan editor state
@@ -367,7 +378,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     ? managedUsers.find((u) => u.id === latestPendingReq.userId) || null
     : null;
 
-  const jumpToApprovalQueue = () => {
+  const pendingDeposits = pendingRequests.filter((r) => r.type === 'deposit');
+  const pendingWithdraws = pendingRequests.filter((r) => r.type === 'withdraw');
+  const pendingDepositsTotalRm = pendingDeposits.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+  const pendingWithdrawsTotalRm = pendingWithdraws.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+
+  const jumpToApprovalQueue = (type: 'all' | 'deposit' | 'withdraw' = 'all') => {
+    setQueueStatusFilter('pending');
+    setQueueTypeFilter(type);
     setActiveTab('finance');
     window.setTimeout(() => {
       document.getElementById('admin-approval-queue')?.scrollIntoView({
@@ -459,35 +477,63 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const filteredManagedUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
-    if (!q) return managedUsers;
-    return managedUsers.filter(
-      (u) =>
+    return managedUsers.filter((u) => {
+      if (userStatusFilter === 'active' && u.status !== 'active') return false;
+      if (userStatusFilter === 'banned' && u.status !== 'banned') return false;
+      if (userStatusFilter === 'vip' && !u.activePlanId) return false;
+      if (!q) return true;
+      return (
         u.id.toLowerCase().includes(q) ||
         u.fullName.toLowerCase().includes(q) ||
         u.email.toLowerCase().includes(q) ||
         u.phone.toLowerCase().includes(q)
-    );
-  }, [managedUsers, userSearch]);
+      );
+    });
+  }, [managedUsers, userSearch, userStatusFilter]);
 
   const adminNavTabs = [
     {
       id: 'analytics' as const,
       label: 'Analytics & Live',
       step: 1,
-      desc: 'Daily/Monthly Stats, Users & Activity',
+      desc: 'Daily/Monthly Stats, Overview & Activity',
       icon: BarChart3
+    },
+    {
+      id: 'users' as const,
+      label: `All Users (${managedUsers.length})`,
+      step: 2,
+      desc: 'User List, Edit A-Z, Balance & Ban',
+      icon: Users
+    },
+    {
+      id: 'finance' as const,
+      label:
+        pendingRequests.length > 0
+          ? `Deposit & Withdraw (${pendingRequests.length})`
+          : `Deposit & Withdraw`,
+      step: 3,
+      desc: 'Step-by-Step Deposit & Payout Approvals',
+      icon: ArrowDownUp
+    },
+    {
+      id: 'sync' as const,
+      label: 'Cloud & Server Sync',
+      step: 4,
+      desc: 'Firebase Backup, Server Unlock & Orders',
+      icon: Cloud
     },
     {
       id: 'system' as const,
       label: 'Rules & Access',
-      step: 2,
+      step: 5,
       desc: 'Rules, Min Deposit & Credentials',
       icon: Sliders
     },
     {
       id: 'gateways' as const,
       label: `Gateways & QR (${gateways.length})`,
-      step: 3,
+      step: 6,
       desc: 'DuitNow / TNG QR & EMVCo',
       icon: QrCode
     },
@@ -497,31 +543,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         pendingPlanReturnsCount > 0
           ? `Plans (${tiers.length} · ${pendingPlanReturnsCount})`
           : `Plans (${tiers.length})`,
-      step: 4,
+      step: 7,
       desc: 'Packages, Daily Tasks & Plan Returns',
       icon: Layers
     },
     {
-      id: 'finance' as const,
-      label:
-        pendingRequests.length > 0
-          ? `Users & Finance (${pendingRequests.length})`
-          : `Users & Finance (${managedUsers.length})`,
-      step: 5,
-      desc: 'Deposits, Balances, Ban & Delete',
-      icon: Users
-    },
-    {
       id: 'tasks' as const,
       label: `Tasks (${ranchTasks.length})`,
-      step: 6,
+      step: 8,
       desc: 'Working Hall Tasks & Photos',
       icon: ClipboardCheck
     },
     {
       id: 'cashcodes' as const,
       label: `Cash Codes (${cashCodes.length})`,
-      step: 7,
+      step: 9,
       desc: 'Generate & Track Bonus Codes',
       icon: Banknote
     },
@@ -531,27 +567,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         pendingModAppsCount > 0
           ? `Moderator Jobs (${pendingModAppsCount})`
           : `Moderator Jobs (${moderatorApplications.length})`,
-      step: 8,
+      step: 10,
       desc: '15-Ref Applications & Salaries',
       icon: UserCheck
     },
     {
       id: 'support' as const,
       label: totalUnreadSupport > 0 ? `Live Chat (${totalUnreadSupport})` : 'Live Chat',
-      step: 9,
+      step: 11,
       desc: 'Personal 1-on-1 User Support',
       icon: MessageCircle
     },
     {
       id: 'cms' as const,
       label: 'Frontend CMS',
-      step: 10,
+      step: 12,
       desc: 'Banner, Headlines & Instructions',
       icon: Globe
     }
   ];
 
-  const handleTabSelect = (tabId: AdminTab) => {
+  const handleTabSelect = (
+    tabId: AdminTab,
+    financeFilter?: 'all' | 'deposit' | 'withdraw'
+  ) => {
+    if (tabId === 'finance' && financeFilter) {
+      setQueueStatusFilter('pending');
+      setQueueTypeFilter(financeFilter);
+    }
     setActiveTab(tabId);
     if (tabId === 'support') {
       onMarkSupportReadByAdmin(effectiveChatUserId);
@@ -735,7 +778,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </button>
             <button
               type="button"
-              onClick={jumpToApprovalQueue}
+              onClick={() => jumpToApprovalQueue('all')}
               title="Open Deposit & Withdrawal Approvals"
               className={`relative h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 transition ${
                 pendingRequests.length > 0
@@ -869,29 +912,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </div>
 
-          {/* Live Multi-Device Cloud Inbox Prompt (only shown when Google Cloud Sync is not signed in) */}
-          {!fbAdminEmail && onConnectFirebaseAdmin && (
-            <div className="bg-[#f0f9ff] border border-[#7dd3fc] rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs">
-              <div className="min-w-0">
-                <p className="text-xs font-extrabold text-[#0c4a6e]">
-                  Enable Live Multi-Device Sync (New Users, Deposits &amp; Withdrawals)
-                </p>
-                <p className="text-[11px] text-[#0369a1] mt-0.5">
-                  Sign in once with your Admin Google account (<strong>jk2339004@gmail.com</strong>) so every registration, deposit, and withdrawal from any user phone or preview link appears here in real time.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={fbSyncConnecting}
-                onClick={onConnectFirebaseAdmin}
-                className="min-h-[38px] px-3.5 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 shadow-xs transition"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>{fbSyncConnecting ? 'Signing In...' : 'Connect Google Cloud Sync'}</span>
-              </button>
-            </div>
-          )}
-
           {/* Responsive Live KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5">
@@ -905,21 +925,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {hasDeposited ? 'Deposit Verified' : 'No Deposit Yet'}
               </span>
             </div>
-            <div className="bg-white border border-[#cde0d1] rounded-2xl p-3.5">
+            <button
+              type="button"
+              onClick={() => handleTabSelect('users')}
+              className="text-left bg-white border border-[#cde0d1] hover:bg-[#f7f9f5] rounded-2xl p-3.5 transition"
+            >
               <span className="text-[11px] text-[#5c7264] font-semibold block">
                 Registered Users
               </span>
               <strong className="text-base sm:text-lg font-extrabold text-[#14532d] tabular-nums">
                 {managedUsers.length}
               </strong>
-              <span className="text-[10.5px] text-[#4b6355] block mt-0.5 truncate">
-                {managedUsers.filter((u) => u.status === 'banned').length} Banned ·{' '}
-                {activePlan ? activePlan.name : 'No Plan'}
+              <span className="text-[10.5px] text-[#15803d] font-bold block mt-0.5 truncate">
+                {managedUsers.filter((u) => u.status === 'banned').length} Banned · Open User List →
               </span>
-            </div>
+            </button>
             <button
               type="button"
-              onClick={jumpToApprovalQueue}
+              onClick={() => jumpToApprovalQueue('all')}
               className={`text-left border rounded-2xl p-3.5 transition ${
                 pendingRequests.length > 0
                   ? 'bg-[#fffbeb] border-[#f59e0b] hover:bg-[#fef3c7]'
@@ -982,7 +1005,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={jumpToApprovalQueue}
+                  onClick={() => jumpToApprovalQueue(latestPendingReq.type)}
                   className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white hover:bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-xs font-extrabold"
                 >
                   View Queue ({pendingRequests.length})
@@ -1010,7 +1033,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             livestockValue={livestockValue}
             totalEarnings={totalEarnings}
             feedingRoundsDone={feedingRoundsDone}
-            onJumpToTab={(tab) => handleTabSelect(tab)}
+            onJumpToTab={(tab, financeFilter) => handleTabSelect(tab, financeFilter)}
             onLoginAsUser={(userId) => {
               onAdminSwitchActiveUser(userId);
               onClose();
@@ -1325,11 +1348,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleTabSelect('finance')}
+                    onClick={() => handleTabSelect('sync')}
                     className="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-extrabold inline-flex items-center gap-1"
                   >
-                    <Users className="w-3.5 h-3.5" />
-                    <span>Firebase &amp; Server Password</span>
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>Cloud &amp; Server Sync</span>
                   </button>
                 </div>
               </div>
@@ -2922,71 +2945,85 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         )}
 
-        {/* ==================== TAB 4: DEPOSITS, WITHDRAWALS & MULTI-USER CONTROL ==================== */}
-        {activeTab === 'finance' && (
+        {/* ==================== TAB 2: ALL USERS LIST & BALANCE CONTROL ==================== */}
+        {activeTab === 'users' && (
           <div className="space-y-4">
-            <AdminApprovalQueueCard
-              requests={requests}
-              managedUsers={managedUsers}
-              onApproveRequest={onApproveRequest}
-              onRejectRequest={onRejectRequest}
-              serverUnlocked={Boolean(merchantAdminToken)}
-              onCopyText={(_text, label) => showToast(label)}
-            />
-            <AdminCloudUsersBar
-              managedUsers={managedUsers}
-              requests={requests}
-              tiers={tiers}
-              merchantAdminToken={merchantAdminToken}
-              serverUserCount={serverUserCount}
-              localOnlyUserCount={localOnlyUserCount}
-              serverSyncing={serverSyncing}
-              lastServerSyncAt={lastServerSyncAt}
-              serverSyncError={serverSyncError}
-              onRefreshServerUsers={() => onRefreshServerUsers?.()}
-              onRescueLocalUsers={() => onRescueLocalUsers?.()}
-              onRestoreCloudData={(members, cloudReqs) =>
-                onRestoreCloudData?.(members, cloudReqs)
-              }
-              showToast={showToast}
-            />
-            <MerchantServerCard
-              merchantAdminToken={merchantAdminToken}
-              setMerchantAdminToken={setMerchantAdminToken}
-              onServerOrderSynced={onServerOrderSynced}
-              showToast={showToast}
-            />
-            {/* Multi-User Directory & Add User Bar */}
-            <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#e4ece6] pb-3">
+            {/* Step-by-Step Guide Header */}
+            <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-[#e4ece6] pb-3">
                 <div>
-                  <h2 className="text-sm font-extrabold text-[#132a1c] flex items-center gap-2">
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#132a1c] flex items-center gap-2">
                     <Users className="w-4 h-4 text-[#16a34a]" />
-                    <span>All Users Directory &amp; Account Control ({managedUsers.length})</span>
+                    <span>All Users Management ({managedUsers.length})</span>
                   </h2>
                   <p className="text-[11px] text-[#5c7264] mt-0.5">
-                    Add users, adjust RM balance, ban/unban accounts, delete users, or jump to 1-on-1 Live Chat.
+                    Step 1: Filter or search member · Step 2: Edit A–Z, Login, Chat, or Ban · Step 3: Adjust RM Balance &amp; Plan below
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-[#5c7264] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={userSearch}
-                      onChange={(e) => setUserSearch(e.target.value)}
-                      placeholder="Search ID, name, phone..."
-                      className="pl-8 pr-3 py-1.5 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] text-xs w-44 sm:w-52 outline-none focus:border-[#16a34a]"
-                    />
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => jumpToApprovalQueue('all')}
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#fffbeb] hover:bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0"
+                  >
+                    <ArrowDownUp className="w-3.5 h-3.5" />
+                    <span>Deposit &amp; Withdraw ({pendingRequests.length})</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowAddUserForm((prev) => !prev)}
-                    className="px-3 py-1.5 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0"
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0"
                   >
                     <UserPlus className="w-3.5 h-3.5" />
                     <span>{showAddUserForm ? 'Close Form' : 'Add User'}</span>
                   </button>
+                </div>
+              </div>
+
+              {/* Step 1: Status Filter + Search */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-extrabold">
+                  {(
+                    [
+                      { id: 'all', label: `All Users (${managedUsers.length})` },
+                      {
+                        id: 'active',
+                        label: `Active (${managedUsers.filter((u) => u.status === 'active').length})`
+                      },
+                      {
+                        id: 'vip',
+                        label: `VIP Plan (${managedUsers.filter((u) => Boolean(u.activePlanId)).length})`
+                      },
+                      {
+                        id: 'banned',
+                        label: `Banned (${managedUsers.filter((u) => u.status === 'banned').length})`
+                      }
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setUserStatusFilter(f.id)}
+                      className={`px-2.5 py-1.5 rounded-lg border transition whitespace-nowrap tabular-nums ${
+                        userStatusFilter === f.id
+                          ? 'bg-[#14532d] text-white border-[#14532d]'
+                          : 'bg-[#f7f9f5] text-[#3f5949] border-[#cde0d1] hover:bg-[#edf6ef]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-full sm:w-64">
+                  <Search className="w-3.5 h-3.5 text-[#5c7264] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Search ID, name, phone, email..."
+                    className="w-full min-h-[38px] pl-8 pr-3 py-1.5 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] text-xs outline-none focus:border-[#16a34a]"
+                  />
                 </div>
               </div>
 
@@ -3062,422 +3099,645 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </form>
               )}
 
-              {/* User Cards Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-                {filteredManagedUsers.map((u) => {
-                  const isActiveSession = u.id === activeSessionUserId;
-                  const isSelected = u.id === effectiveSelectedUserId;
-                  const isBanned = u.status === 'banned';
-                  const uPlan = tiers.find((t) => t.id === u.activePlanId);
-                  const unreadFromUser = supportMessages.filter(
-                    (m) =>
-                      m.sender === 'user' &&
-                      !m.readByAdmin &&
-                      (m.userId || activeSessionUserId) === u.id
-                  ).length;
+              {/* Step 2: User Cards Grid */}
+              {filteredManagedUsers.length === 0 ? (
+                <div className="text-center py-8 bg-[#f7f9f5] rounded-xl border border-dashed border-[#cde0d1]">
+                  <p className="text-xs font-bold text-[#3f5949]">
+                    No members match the current filter or search.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserSearch('');
+                      setUserStatusFilter('all');
+                    }}
+                    className="mt-2 text-xs font-extrabold text-[#16a34a] hover:underline"
+                  >
+                    Reset Filter &amp; Show All ({managedUsers.length})
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                  {filteredManagedUsers.map((u) => {
+                    const isActiveSession = u.id === activeSessionUserId;
+                    const isSelected = u.id === effectiveSelectedUserId;
+                    const isBanned = u.status === 'banned';
+                    const uPlan = tiers.find((t) => t.id === u.activePlanId);
+                    const unreadFromUser = supportMessages.filter(
+                      (m) =>
+                        m.sender === 'user' &&
+                        !m.readByAdmin &&
+                        (m.userId || activeSessionUserId) === u.id
+                    ).length;
 
-                  return (
-                    <div
-                      key={u.id}
-                      className={`rounded-2xl border p-3.5 space-y-2.5 transition ${
-                        isBanned
-                          ? 'bg-[#fef2f2] border-[#fecaca]'
-                          : isSelected
-                          ? 'bg-[#edf6ef] border-[#16a34a]'
-                          : 'bg-[#f7f9f5] border-[#dce6de]'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-start gap-2 min-w-0">
-                          <img
-                            src={u.avatarLogo || LOGOS.darkGreenGold}
-                            alt={u.fullName}
-                            className="w-9 h-9 rounded-full object-cover border border-[#86efac] shrink-0 mt-0.5"
-                          />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-mono text-xs font-extrabold text-[#14532d]">
-                                {u.id}
-                              </span>
-                              {isActiveSession && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#14532d] text-white text-[9.5px] font-extrabold">
-                                  LIVE
+                    return (
+                      <div
+                        key={u.id}
+                        className={`rounded-2xl border p-3.5 space-y-2.5 transition ${
+                          isBanned
+                            ? 'bg-[#fef2f2] border-[#fecaca]'
+                            : isSelected
+                            ? 'bg-[#edf6ef] border-[#16a34a]'
+                            : 'bg-[#f7f9f5] border-[#dce6de]'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-2 min-w-0">
+                            <img
+                              src={u.avatarLogo || LOGOS.darkGreenGold}
+                              alt={u.fullName}
+                              className="w-9 h-9 rounded-full object-cover border border-[#86efac] shrink-0 mt-0.5"
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono text-xs font-extrabold text-[#14532d]">
+                                  {u.id}
                                 </span>
-                              )}
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold uppercase ${
-                                  isBanned
-                                    ? 'bg-[#dc2626] text-white'
-                                    : 'bg-[#dcfce7] text-[#15803d]'
-                                }`}
-                              >
-                                {isBanned ? 'BANNED' : 'ACTIVE'}
+                                {isActiveSession && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#14532d] text-white text-[9.5px] font-extrabold">
+                                    LIVE
+                                  </span>
+                                )}
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold uppercase ${
+                                    isBanned
+                                      ? 'bg-[#dc2626] text-white'
+                                      : 'bg-[#dcfce7] text-[#15803d]'
+                                  }`}
+                                >
+                                  {isBanned ? 'BANNED' : 'ACTIVE'}
+                                </span>
+                              </div>
+                              <p className="text-xs font-extrabold text-[#132a1c] truncate mt-0.5">
+                                {u.fullName}
+                              </p>
+                              <p className="text-[10.5px] text-[#5c7264] truncate">
+                                {u.phone || '+60'} · {u.email || 'No email'}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0 tabular-nums">
+                            <span className="text-[10px] text-[#5c7264] block font-semibold">
+                              Balance
+                            </span>
+                            <strong className="text-sm font-extrabold text-[#132a1c]">
+                              RM {u.walletBalance.toFixed(2)}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-1 text-[10px] text-[#3f5949] bg-white/85 rounded-xl px-2.5 py-1.5 border border-[#e4ece6] tabular-nums">
+                          <div className="min-w-0">
+                            <span className="text-[#5c7264] block text-[9px]">Plan</span>
+                            <strong className="truncate block text-[#14532d]">
+                              {uPlan ? uPlan.levelCode || uPlan.name : 'None'}
+                            </strong>
+                          </div>
+                          <div className="text-center">
+                            <span className="text-[#5c7264] block text-[9px]">Earned</span>
+                            <strong className="text-[#15803d]">RM {u.totalEarnings.toFixed(0)}</strong>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[#5c7264] block text-[9px]">Spins / Ref</span>
+                            <strong>{u.spinCredits ?? 0} · {u.validReferralsCount ?? 0}</strong>
+                          </div>
+                        </div>
+
+                        {u.legacySnapshot && (
+                          <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-2.5 py-2 text-[10px] text-[#92400e] flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="font-extrabold block">
+                                Old Phone Data: RM {Number(u.legacySnapshot.walletBalance || 0).toFixed(2)}
+                                {Number(u.legacySnapshot.totalEarnings || 0) > 0
+                                  ? ` · Earned RM ${Number(u.legacySnapshot.totalEarnings).toFixed(0)}`
+                                  : ''}
+                                {u.legacySnapshot.activePlanId
+                                  ? ` · Plan ${u.legacySnapshot.activePlanId.toUpperCase()}`
+                                  : ''}
+                              </span>
+                              <span className="text-[9px] font-semibold opacity-80">
+                                Verify before restoring · {u.legacySnapshot.capturedAt}
                               </span>
                             </div>
-                            <p className="text-xs font-extrabold text-[#132a1c] truncate mt-0.5">
-                              {u.fullName}
-                            </p>
-                            <p className="text-[10.5px] text-[#5c7264] truncate">
-                              {u.phone || '+60'} · {u.email || 'No email'}
-                            </p>
+                            {onAdminRestoreLegacyBalance && (
+                              <button
+                                type="button"
+                                onClick={() => onAdminRestoreLegacyBalance(u.id)}
+                                className="px-2.5 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] text-white text-[10px] font-extrabold shrink-0 transition"
+                              >
+                                Restore RM {Number(u.legacySnapshot.walletBalance || 0).toFixed(2)}
+                              </button>
+                            )}
                           </div>
-                        </div>
+                        )}
 
-                        <div className="text-right shrink-0 tabular-nums">
-                          <span className="text-[10px] text-[#5c7264] block font-semibold">
-                            Balance
-                          </span>
-                          <strong className="text-sm font-extrabold text-[#132a1c]">
-                            RM {u.walletBalance.toFixed(2)}
-                          </strong>
-                        </div>
-                      </div>
+                        {isBanned && u.banReason && (
+                          <p className="text-[10.5px] text-[#991b1b] font-semibold bg-white/80 rounded-lg px-2 py-1 border border-[#fecaca]">
+                            Reason: {u.banReason}
+                          </p>
+                        )}
 
-                      <div className="grid grid-cols-3 gap-1 text-[10px] text-[#3f5949] bg-white/85 rounded-xl px-2.5 py-1.5 border border-[#e4ece6] tabular-nums">
-                        <div className="min-w-0">
-                          <span className="text-[#5c7264] block text-[9px]">Plan</span>
-                          <strong className="truncate block text-[#14532d]">
-                            {uPlan ? uPlan.levelCode || uPlan.name : 'None'}
-                          </strong>
-                        </div>
-                        <div className="text-center">
-                          <span className="text-[#5c7264] block text-[9px]">Earned</span>
-                          <strong className="text-[#15803d]">RM {u.totalEarnings.toFixed(0)}</strong>
-                        </div>
-                        <div className="text-right">
-                          <span className="text-[#5c7264] block text-[9px]">Spins / Ref</span>
-                          <strong>{u.spinCredits ?? 0} · {u.validReferralsCount ?? 0}</strong>
-                        </div>
-                      </div>
-
-                      {u.legacySnapshot && (
-                        <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-2.5 py-2 text-[10px] text-[#92400e] flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <span className="font-extrabold block">
-                              Old Phone Data: RM {Number(u.legacySnapshot.walletBalance || 0).toFixed(2)}
-                              {Number(u.legacySnapshot.totalEarnings || 0) > 0
-                                ? ` · Earned RM ${Number(u.legacySnapshot.totalEarnings).toFixed(0)}`
-                                : ''}
-                              {u.legacySnapshot.activePlanId
-                                ? ` · Plan ${u.legacySnapshot.activePlanId.toUpperCase()}`
-                                : ''}
-                            </span>
-                            <span className="text-[9px] font-semibold opacity-80">
-                              Verify before restoring · {u.legacySnapshot.capturedAt}
-                            </span>
+                        {banningUserId === u.id && !isBanned && (
+                          <div className="bg-white border border-[#fecaca] rounded-xl p-2 space-y-1.5 text-xs">
+                            <input
+                              type="text"
+                              value={banReasonInput}
+                              onChange={(e) => setBanReasonInput(e.target.value)}
+                              placeholder="Optional ban reason (e.g. Policy violation)"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-[#fecaca] text-[11px]"
+                            />
+                            <div className="flex gap-1.5 justify-end">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBanningUserId(null);
+                                  setBanReasonInput('');
+                                }}
+                                className="px-2 py-1 rounded-lg bg-[#f3f4f6] text-[10.5px] font-bold"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onAdminToggleBanUser(u.id, banReasonInput.trim() || undefined);
+                                  setBanningUserId(null);
+                                  setBanReasonInput('');
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-[#dc2626] text-white text-[10.5px] font-extrabold"
+                              >
+                                Confirm Ban
+                              </button>
+                            </div>
                           </div>
-                          {onAdminRestoreLegacyBalance && (
+                        )}
+
+                        <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedUserId(u.id);
+                              setEditingUserId(u.id);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#0f3f22] text-white text-[10.5px] font-extrabold inline-flex items-center justify-center gap-1 shadow-xs transition"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                            <span>Edit (A–Z)</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedUserId(u.id);
+                              document
+                                .getElementById('admin-balance-plan-control')
+                                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#16a34a] hover:bg-[#15803d] text-white text-[10.5px] font-extrabold inline-flex items-center justify-center gap-1 transition"
+                          >
+                            <Wallet className="w-3 h-3" />
+                            <span>Balance</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onAdminSwitchActiveUser(u.id);
+                              onClose();
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[10.5px] font-extrabold inline-flex items-center justify-center gap-1 transition"
+                          >
+                            <LogIn className="w-3 h-3" />
+                            <span>Login User</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedChatUserId(u.id);
+                              setActiveTab('support');
+                              onMarkSupportReadByAdmin(u.id);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-[#cde0d1] text-[#14532d] hover:bg-[#edf6ef] text-[10.5px] font-bold inline-flex items-center justify-center gap-1 transition"
+                          >
+                            <MessageCircle className="w-3 h-3" />
+                            <span>Chat{unreadFromUser > 0 ? ` (${unreadFromUser})` : ''}</span>
+                          </button>
+
+                          {onAdminNotifyUserToChat && (
                             <button
                               type="button"
-                              onClick={() => onAdminRestoreLegacyBalance(u.id)}
-                              className="px-2.5 py-1 rounded-lg bg-[#d97706] hover:bg-[#b45309] text-white text-[10px] font-extrabold shrink-0 transition"
+                              onClick={() => {
+                                onAdminNotifyUserToChat(u.id);
+                                setSelectedChatUserId(u.id);
+                                setActiveTab('support');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#f59e0b] hover:bg-[#d97706] text-white text-[10.5px] font-extrabold inline-flex items-center justify-center gap-1 transition"
+                              title="Send chat invitation notification to this user"
                             >
-                              Restore RM {Number(u.legacySnapshot.walletBalance || 0).toFixed(2)}
+                              <Bell className="w-3 h-3" />
+                              <span>Notify Chat</span>
+                            </button>
+                          )}
+
+                          {isBanned ? (
+                            <button
+                              type="button"
+                              onClick={() => onAdminToggleBanUser(u.id)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#dcfce7] text-[#15803d] text-[10.5px] font-bold inline-flex items-center justify-center gap-1"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>Unban</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBanningUserId(u.id);
+                                setBanReasonInput('');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#fee2e2] text-[#b91c1c] text-[10.5px] font-bold inline-flex items-center justify-center gap-1"
+                            >
+                              <Ban className="w-3 h-3" />
+                              <span>Ban</span>
                             </button>
                           )}
                         </div>
-                      )}
-
-                      {isBanned && u.banReason && (
-                        <p className="text-[10.5px] text-[#991b1b] font-semibold bg-white/80 rounded-lg px-2 py-1 border border-[#fecaca]">
-                          Reason: {u.banReason}
-                        </p>
-                      )}
-
-                      {banningUserId === u.id && !isBanned && (
-                        <div className="bg-white border border-[#fecaca] rounded-xl p-2 space-y-1.5 text-xs">
-                          <input
-                            type="text"
-                            value={banReasonInput}
-                            onChange={(e) => setBanReasonInput(e.target.value)}
-                            placeholder="Optional ban reason (e.g. Policy violation)"
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-[#fecaca] text-[11px]"
-                          />
-                          <div className="flex gap-1.5 justify-end">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setBanningUserId(null);
-                                setBanReasonInput('');
-                              }}
-                              className="px-2 py-1 rounded-lg bg-[#f3f4f6] text-[10.5px] font-bold"
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onAdminToggleBanUser(u.id, banReasonInput.trim() || undefined);
-                                setBanningUserId(null);
-                                setBanReasonInput('');
-                              }}
-                              className="px-2.5 py-1 rounded-lg bg-[#dc2626] text-white text-[10.5px] font-extrabold"
-                            >
-                              Confirm Ban
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedUserId(u.id);
-                            setEditingUserId(u.id);
-                          }}
-                          className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#0f3f22] text-white text-[10.5px] font-extrabold inline-flex items-center justify-center gap-1 shadow-xs transition"
-                        >
-                          <Edit3 className="w-3 h-3" />
-                          <span>Edit (A–Z)</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onAdminSwitchActiveUser(u.id);
-                            onClose();
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[10.5px] font-extrabold inline-flex items-center justify-center gap-1 transition"
-                        >
-                          <LogIn className="w-3 h-3" />
-                          <span>Login User</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedChatUserId(u.id);
-                            setActiveTab('support');
-                            onMarkSupportReadByAdmin(u.id);
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-white border border-[#cde0d1] text-[#14532d] hover:bg-[#edf6ef] text-[10.5px] font-bold inline-flex items-center justify-center gap-1 transition"
-                        >
-                          <MessageCircle className="w-3 h-3" />
-                          <span>Chat{unreadFromUser > 0 ? ` (${unreadFromUser})` : ''}</span>
-                        </button>
-
-                        {onAdminNotifyUserToChat && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAdminNotifyUserToChat(u.id);
-                              setSelectedChatUserId(u.id);
-                              setActiveTab('support');
-                            }}
-                            className="px-2.5 py-1.5 rounded-lg bg-[#f59e0b] hover:bg-[#d97706] text-white text-[10.5px] font-extrabold inline-flex items-center justify-center gap-1 transition"
-                            title="Send chat invitation notification to this user"
-                          >
-                            <Bell className="w-3 h-3" />
-                            <span>Notify Chat</span>
-                          </button>
-                        )}
-
-                        {isBanned ? (
-                          <button
-                            type="button"
-                            onClick={() => onAdminToggleBanUser(u.id)}
-                            className="px-2.5 py-1.5 rounded-lg bg-[#dcfce7] text-[#15803d] text-[10.5px] font-bold inline-flex items-center justify-center gap-1"
-                          >
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>Unban</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBanningUserId(u.id);
-                              setBanReasonInput('');
-                            }}
-                            className="px-2.5 py-1.5 rounded-lg bg-[#fee2e2] text-[#b91c1c] text-[10.5px] font-bold inline-flex items-center justify-center gap-1"
-                          >
-                            <Ban className="w-3 h-3" />
-                            <span>Ban</span>
-                          </button>
-                        )}
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            <div className="grid grid-cols-1 gap-4">
-              {/* Selected User Balance & Active Session Plan Control */}
-              <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5">
-                <div className="flex items-center justify-between gap-2 border-b border-[#e4ece6] pb-2.5">
+            {/* Step 3: Selected User Balance & Active Session Plan Control */}
+            <div
+              id="admin-balance-plan-control"
+              className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e4ece6] pb-2.5">
+                <div>
                   <h2 className="text-sm font-extrabold text-[#132a1c]">
-                    Balance &amp; Plan Control
+                    Step 3 · Balance &amp; Plan Control
                   </h2>
-                  <select
-                    value={effectiveSelectedUserId}
-                    onChange={(e) => setSelectedUserId(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] text-xs font-extrabold text-[#14532d]"
-                  >
-                    {managedUsers.map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.id} · {u.fullName}
-                      </option>
-                    ))}
-                  </select>
+                  <p className="text-[11px] text-[#5c7264]">
+                    Add/Deduct RM balance or assign plan for the selected user
+                  </p>
                 </div>
+                <select
+                  value={effectiveSelectedUserId}
+                  onChange={(e) => setSelectedUserId(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] text-xs font-extrabold text-[#14532d]"
+                >
+                  {managedUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.id} · {u.fullName}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-                {selectedManagedUser && (
-                  <div className="bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-3 space-y-1 text-xs tabular-nums">
-                    <div className="flex items-center justify-between">
-                      <span>
-                        Selected User:{' '}
-                        <strong className="text-[#14532d]">
-                          {selectedManagedUser.fullName} ({selectedManagedUser.id})
-                        </strong>
-                      </span>
-                      <span
-                        className={`text-[10px] font-extrabold uppercase ${
-                          selectedManagedUser.status === 'banned'
-                            ? 'text-[#dc2626]'
-                            : 'text-[#15803d]'
-                        }`}
-                      >
-                        {selectedManagedUser.status}
-                      </span>
-                    </div>
+              {selectedManagedUser && (
+                <div className="bg-[#f7f9f5] border border-[#dce6de] rounded-xl p-3 space-y-1 text-xs tabular-nums">
+                  <div className="flex items-center justify-between">
+                    <span>
+                      Selected User:{' '}
+                      <strong className="text-[#14532d]">
+                        {selectedManagedUser.fullName} ({selectedManagedUser.id})
+                      </strong>
+                    </span>
+                    <span
+                      className={`text-[10px] font-extrabold uppercase ${
+                        selectedManagedUser.status === 'banned'
+                          ? 'text-[#dc2626]'
+                          : 'text-[#15803d]'
+                      }`}
+                    >
+                      {selectedManagedUser.status}
+                    </span>
+                  </div>
+                  <p>
+                    Wallet Balance: <strong>RM {selectedManagedUser.walletBalance.toFixed(2)}</strong>
+                  </p>
+                  <p>
+                    Session Plan / Deposit:{' '}
+                    <strong>
+                      {selectedManagedUser.id === activeSessionUserId
+                        ? `${activePlan ? activePlan.name : 'None'} · ${
+                            hasDeposited ? 'Verified' : 'Locked'
+                          }`
+                        : 'Switch Preview to edit session plan'}
+                    </strong>
+                  </p>
+                  {selectedManagedUser.id === activeSessionUserId && userProfile && (
                     <p>
-                      Wallet Balance: <strong>RM {selectedManagedUser.walletBalance.toFixed(2)}</strong>
-                    </p>
-                    <p>
-                      Session Plan / Deposit:{' '}
+                      Bound Accounts:{' '}
                       <strong>
-                        {selectedManagedUser.id === activeSessionUserId
-                          ? `${activePlan ? activePlan.name : 'None'} · ${
-                              hasDeposited ? 'Verified' : 'Locked'
-                            }`
-                          : 'Switch Preview to edit session plan'}
+                        {userProfile.boundAccounts.length > 0
+                          ? userProfile.boundAccounts
+                              .map((b) => `${b.gatewayName} (${b.accountNumber})`)
+                              .join(', ')
+                          : 'None'}
                       </strong>
                     </p>
-                    {selectedManagedUser.id === activeSessionUserId && userProfile && (
-                      <p>
-                        Bound Accounts:{' '}
-                        <strong>
-                          {userProfile.boundAccounts.length > 0
-                            ? userProfile.boundAccounts
-                                .map((b) => `${b.gatewayName} (${b.accountNumber})`)
-                                .join(', ')
-                            : 'None'}
-                        </strong>
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                <div className="space-y-2 text-xs">
-                  <label className="font-bold text-[#3f5949] block">
-                    Credit / Debit Balance for {effectiveSelectedUserId} (RM)
-                  </label>
-                  <div className="flex flex-wrap gap-2">
-                    <input
-                      type="number"
-                      min={1}
-                      value={adminBalanceInput}
-                      onChange={(e) => setAdminBalanceInput(e.target.value)}
-                      className="flex-1 min-w-[110px] px-3 py-2 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] font-bold tabular-nums"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onAdminCreditDebit(
-                          Number(adminBalanceInput) || 0,
-                          'credit',
-                          effectiveSelectedUserId
-                        )
-                      }
-                      className="px-3.5 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white font-bold"
-                    >
-                      + Add Balance
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onAdminCreditDebit(
-                          Number(adminBalanceInput) || 0,
-                          'debit',
-                          effectiveSelectedUserId
-                        )
-                      }
-                      className="px-3.5 py-2 rounded-xl bg-[#ea580c] hover:bg-[#c2410c] text-white font-bold"
-                    >
-                      - Deduct
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {[50, 150, 450, 1000, 5000].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() =>
-                          onAdminCreditDebit(preset, 'credit', effectiveSelectedUserId)
-                        }
-                        className="px-2.5 py-1 rounded-lg bg-[#edf6ef] border border-[#cde0d1] text-[#14532d] text-[10.5px] font-bold hover:bg-[#dcfce7] tabular-nums"
-                      >
-                        +RM {preset.toLocaleString()}
-                      </button>
-                    ))}
-                  </div>
+                  )}
                 </div>
+              )}
 
-                <div className="space-y-2 text-xs pt-1 border-t border-[#e4ece6]">
-                  <label className="font-bold text-[#3f5949] block">
-                    Assign Active Plan (Current Preview Session: {activeSessionUserId})
-                  </label>
-                  <select
-                    value={activePlanId || ''}
-                    onChange={(e) => onAdminAssignPlan(e.target.value || null)}
-                    className="w-full px-3 py-2 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] font-bold"
-                  >
-                    <option value="">-- No Active Plan (Locked) --</option>
-                    {tiers.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} (Min RM {t.minAmount})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="flex flex-wrap gap-2 pt-1">
+              <div className="space-y-2 text-xs">
+                <label className="font-bold text-[#3f5949] block">
+                  Credit / Debit Balance for {effectiveSelectedUserId} (RM)
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    value={adminBalanceInput}
+                    onChange={(e) => setAdminBalanceInput(e.target.value)}
+                    className="flex-1 min-w-[110px] px-3 py-2 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] font-bold tabular-nums"
+                  />
                   <button
                     type="button"
-                    onClick={onAdminResetDailyProgress}
-                    className="px-3 py-2 rounded-xl bg-[#edf6ef] border border-[#cde0d1] text-[#14532d] text-xs font-bold inline-flex items-center gap-1"
+                    onClick={() =>
+                      onAdminCreditDebit(
+                        Number(adminBalanceInput) || 0,
+                        'credit',
+                        effectiveSelectedUserId
+                      )
+                    }
+                    className="px-3.5 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white font-bold"
                   >
-                    <Unlock className="w-3.5 h-3.5" />
-                    <span>Reset Today&apos;s Tasks</span>
+                    + Add Balance
                   </button>
                   <button
                     type="button"
-                    onClick={onAdminResetUserToZero}
-                    className="px-3 py-2 rounded-xl bg-[#fef2f2] border border-[#fecaca] text-[#991b1b] text-xs font-bold inline-flex items-center gap-1"
+                    onClick={() =>
+                      onAdminCreditDebit(
+                        Number(adminBalanceInput) || 0,
+                        'debit',
+                        effectiveSelectedUserId
+                      )
+                    }
+                    className="px-3.5 py-2 rounded-xl bg-[#ea580c] hover:bg-[#c2410c] text-white font-bold"
                   >
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>Reset Session to RM 0</span>
+                    - Deduct
                   </button>
                 </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[50, 150, 450, 1000, 5000].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        onAdminCreditDebit(preset, 'credit', effectiveSelectedUserId)
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#edf6ef] border border-[#cde0d1] text-[#14532d] text-[10.5px] font-bold hover:bg-[#dcfce7] tabular-nums"
+                    >
+                      +RM {preset.toLocaleString()}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-                {transactions.length > 0 && (
-                  <div className="pt-2 border-t border-[#e4ece6] space-y-1">
-                    <p className="text-[11px] font-bold text-[#5c7264]">Recent Ledger Entries</p>
-                    {transactions.slice(0, 4).map((tx) => (
-                      <div key={tx.id} className="flex justify-between text-[11px] tabular-nums">
-                        <span className="truncate text-[#3f5949]">
-                          {tx.type} · {tx.method}
-                        </span>
-                        <strong className="text-[#132a1c] shrink-0">
-                          RM {tx.amount.toFixed(2)}
-                        </strong>
-                      </div>
-                    ))}
-                  </div>
-                )}
+              <div className="space-y-2 text-xs pt-1 border-t border-[#e4ece6]">
+                <label className="font-bold text-[#3f5949] block">
+                  Assign Active Plan (Current Preview Session: {activeSessionUserId})
+                </label>
+                <select
+                  value={activePlanId || ''}
+                  onChange={(e) => onAdminAssignPlan(e.target.value || null)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] font-bold"
+                >
+                  <option value="">-- No Active Plan (Locked) --</option>
+                  {tiers.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} (Min RM {t.minAmount})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onAdminResetDailyProgress}
+                  className="px-3 py-2 rounded-xl bg-[#edf6ef] border border-[#cde0d1] text-[#14532d] text-xs font-bold inline-flex items-center gap-1"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>Reset Today&apos;s Tasks</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onAdminResetUserToZero}
+                  className="px-3 py-2 rounded-xl bg-[#fef2f2] border border-[#fecaca] text-[#991b1b] text-xs font-bold inline-flex items-center gap-1"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Reset Session to RM 0</span>
+                </button>
+              </div>
+
+              {transactions.length > 0 && (
+                <div className="pt-2 border-t border-[#e4ece6] space-y-1">
+                  <p className="text-[11px] font-bold text-[#5c7264]">Recent Ledger Entries</p>
+                  {transactions.slice(0, 4).map((tx) => (
+                    <div key={tx.id} className="flex justify-between text-[11px] tabular-nums">
+                      <span className="truncate text-[#3f5949]">
+                        {tx.type} · {tx.method}
+                      </span>
+                      <strong className="text-[#132a1c] shrink-0">
+                        RM {tx.amount.toFixed(2)}
+                      </strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== TAB 3: DEPOSIT & WITHDRAWAL STEP-BY-STEP ==================== */}
+        {activeTab === 'finance' && (
+          <div className="space-y-4">
+            {/* Step 1: Dedicated Deposit vs Withdrawal Queue Selector */}
+            <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e4ece6] pb-2.5">
+                <div>
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#132a1c] flex items-center gap-2">
+                    <ArrowDownUp className="w-4 h-4 text-[#16a34a]" />
+                    <span>Deposit &amp; Withdrawal Approvals (Step by Step)</span>
+                  </h2>
+                  <p className="text-[11px] text-[#5c7264] mt-0.5">
+                    Step 1: Select Pending Deposits or Withdrawals · Step 2: Check proof &amp; tap Approve or Reject
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleTabSelect('users')}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#edf6ef] hover:bg-[#dcfce7] border border-[#cde0d1] text-[#14532d] text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Open All Users ({managedUsers.length})</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 tabular-nums">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQueueStatusFilter('pending');
+                    setQueueTypeFilter('deposit');
+                  }}
+                  className={`rounded-2xl border-2 p-3 text-left transition ${
+                    queueStatusFilter === 'pending' && queueTypeFilter === 'deposit'
+                      ? 'bg-[#ecfdf5] border-[#16a34a]'
+                      : 'bg-[#f7f9f5] border-[#dce6de] hover:bg-[#ecfdf5]'
+                  }`}
+                >
+                  <span className="text-[10.5px] font-extrabold text-[#15803d] block">
+                    01 · Pending Deposits
+                  </span>
+                  <strong className="text-lg font-extrabold text-[#132a1c] block mt-0.5">
+                    {pendingDeposits.length} Request{pendingDeposits.length === 1 ? '' : 's'}
+                  </strong>
+                  <span className="text-[11px] font-bold text-[#3f5949]">
+                    Total: RM {pendingDepositsTotalRm.toFixed(2)}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQueueStatusFilter('pending');
+                    setQueueTypeFilter('withdraw');
+                  }}
+                  className={`rounded-2xl border-2 p-3 text-left transition ${
+                    queueStatusFilter === 'pending' && queueTypeFilter === 'withdraw'
+                      ? 'bg-[#fffbeb] border-[#f59e0b]'
+                      : 'bg-[#f7f9f5] border-[#dce6de] hover:bg-[#fffbeb]'
+                  }`}
+                >
+                  <span className="text-[10.5px] font-extrabold text-[#b45309] block">
+                    02 · Pending Withdrawals
+                  </span>
+                  <strong className="text-lg font-extrabold text-[#132a1c] block mt-0.5">
+                    {pendingWithdraws.length} Request{pendingWithdraws.length === 1 ? '' : 's'}
+                  </strong>
+                  <span className="text-[11px] font-bold text-[#3f5949]">
+                    Total: RM {pendingWithdrawsTotalRm.toFixed(2)}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQueueStatusFilter('all');
+                    setQueueTypeFilter('all');
+                  }}
+                  className={`rounded-2xl border-2 p-3 text-left transition ${
+                    queueStatusFilter === 'all' && queueTypeFilter === 'all'
+                      ? 'bg-[#edf6ef] border-[#14532d]'
+                      : 'bg-[#f7f9f5] border-[#dce6de] hover:bg-[#edf6ef]'
+                  }`}
+                >
+                  <span className="text-[10.5px] font-extrabold text-[#14532d] block">
+                    03 · Full History &amp; All
+                  </span>
+                  <strong className="text-lg font-extrabold text-[#132a1c] block mt-0.5">
+                    {requests.length} Total Record{requests.length === 1 ? '' : 's'}
+                  </strong>
+                  <span className="text-[11px] font-bold text-[#3f5949]">
+                    Approved, Rejected &amp; Pending
+                  </span>
+                </button>
+              </div>
+
+              {!merchantAdminToken && (
+                <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[#92400e]">
+                    Server Admin passcode not unlocked yet — unlock in Cloud &amp; Server Sync so approvals save directly to server.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleTabSelect('sync')}
+                    className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
+                  >
+                    Open Cloud &amp; Server Sync →
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Step 2: Live Approval Queue Card */}
+            <AdminApprovalQueueCard
+              requests={requests}
+              managedUsers={managedUsers}
+              onApproveRequest={onApproveRequest}
+              onRejectRequest={onRejectRequest}
+              serverUnlocked={Boolean(merchantAdminToken)}
+              onCopyText={(_text, label) => showToast(label)}
+              controlledStatusFilter={queueStatusFilter}
+              onStatusFilterChange={setQueueStatusFilter}
+              controlledTypeFilter={queueTypeFilter}
+              onTypeFilterChange={setQueueTypeFilter}
+            />
+          </div>
+        )}
+
+        {/* ==================== TAB 4: CLOUD BACKUP & LIVE SERVER SYNC ==================== */}
+        {activeTab === 'sync' && (
+          <div className="space-y-4">
+            <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <h2 className="text-sm sm:text-base font-extrabold text-[#132a1c] flex items-center gap-2">
+                  <Cloud className="w-4 h-4 text-[#0284c7]" />
+                  <span>Cloud &amp; Server Sync Center</span>
+                </h2>
+                <p className="text-[11px] text-[#5c7264] mt-0.5">
+                  Step 1: Backup / Restore Users &amp; Requests with Firebase Google Sync · Step 2: Unlock Server &amp; Check Live QR Orders
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleTabSelect('users')}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#edf6ef] hover:bg-[#dcfce7] border border-[#cde0d1] text-[#14532d] text-xs font-extrabold"
+                >
+                  All Users ({managedUsers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => jumpToApprovalQueue('all')}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#fffbeb] hover:bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-xs font-extrabold"
+                >
+                  Approvals ({pendingRequests.length})
+                </button>
               </div>
             </div>
+
+            <AdminCloudUsersBar
+              managedUsers={managedUsers}
+              requests={requests}
+              tiers={tiers}
+              merchantAdminToken={merchantAdminToken}
+              serverUserCount={serverUserCount}
+              localOnlyUserCount={localOnlyUserCount}
+              serverSyncing={serverSyncing}
+              lastServerSyncAt={lastServerSyncAt}
+              serverSyncError={serverSyncError}
+              onRefreshServerUsers={() => onRefreshServerUsers?.()}
+              onRescueLocalUsers={() => onRescueLocalUsers?.()}
+              onRestoreCloudData={(members, cloudReqs) =>
+                onRestoreCloudData?.(members, cloudReqs)
+              }
+              showToast={showToast}
+            />
+            <MerchantServerCard
+              merchantAdminToken={merchantAdminToken}
+              setMerchantAdminToken={setMerchantAdminToken}
+              onServerOrderSynced={onServerOrderSynced}
+              showToast={showToast}
+            />
           </div>
         )}
 
@@ -3831,7 +4091,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     type="button"
                     onClick={() => {
                       setSelectedUserId(effectiveChatUserId);
-                      setActiveTab('finance');
+                      setActiveTab('users');
                     }}
                     className="px-2.5 py-1 rounded-lg bg-white border border-[#cde0d1] text-[10.5px] font-bold text-[#14532d]"
                   >
