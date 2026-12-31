@@ -204,6 +204,8 @@ interface AdminPanelProps {
   cmsSaving?: boolean;
   cmsSyncedAt?: string | null;
   onAdminRestoreLegacyBalance?: (userId: string) => void;
+  serverReachable?: boolean;
+  onRequestServerUnlock?: () => void;
   onAdminLogout?: () => void;
   onUpdateServerAdminPassword?: (
     currentPass: string,
@@ -289,6 +291,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   cmsSaving = false,
   cmsSyncedAt = null,
   onAdminRestoreLegacyBalance,
+  serverReachable = true,
+  onRequestServerUnlock,
   onAdminLogout,
   onUpdateServerAdminPassword,
   onClose,
@@ -1432,22 +1436,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           )}
 
-        {activeTab !== 'sync' && !merchantAdminToken && (
+        {!serverReachable && (
+          <div className="mb-3 rounded-2xl border-2 border-[#f87171] bg-[#fef2f2] px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs text-[#991b1b]">
+              <AlertTriangle className="w-4 h-4 text-[#dc2626] shrink-0" />
+              <span>
+                <strong className="font-extrabold">Offline Preview Link:</strong>{' '}
+                Approvals, WhatsApp links, and user edits made on this static link do NOT reach client phones or Cloud SQL. Open the live Full-Stack (<span className="font-mono">ais-dev</span>) link!
+              </span>
+            </div>
+          </div>
+        )}
+
+        {serverReachable && activeTab !== 'sync' && !merchantAdminToken && (
           <div className="mb-3 rounded-2xl border border-[#f59e0b] bg-[#fffbeb] px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs text-[#78350f]">
               <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
               <span>
-                <strong className="font-extrabold">Cloud SQL Save Ready:</strong>{' '}
-                Unlock once to save all <strong>{managedUsers.length}</strong> users, deposits, withdrawals &amp; chats permanently for ALL devices (without Firebase).
+                <strong className="font-extrabold">Cloud SQL Unlock Required:</strong>{' '}
+                Unlock Server Admin once so approvals, WhatsApp link edits &amp; <strong>{managedUsers.length}</strong> user records sync live to all client phones!
               </span>
             </div>
             <button
               type="button"
-              onClick={() => handleTabSelect('sync')}
+              onClick={() => (onRequestServerUnlock ? onRequestServerUnlock() : handleTabSelect('sync'))}
               className="px-3 py-1.5 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0"
             >
               <Cloud className="w-3.5 h-3.5" />
-              <span>Open &amp; Save to Cloud SQL</span>
+              <span>Unlock Cloud SQL Now</span>
             </button>
           </div>
         )}
@@ -4299,31 +4315,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
               </div>
 
-              {!merchantAdminToken && !fbAdminEmail && (
-                <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-bold text-[#92400e]">
-                    Connect Google Cloud Sync or unlock Server Admin in Cloud &amp; Server Sync so approvals save permanently.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleTabSelect('sync')}
-                    className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
-                  >
-                    Open Cloud &amp; Server Sync →
-                  </button>
+              {!serverReachable && (
+                <div className="bg-[#fef2f2] border border-[#f87171] rounded-xl px-3.5 py-2.5 text-xs font-bold text-[#991b1b]">
+                  Offline Preview Link: Approvals cannot update Cloud SQL or client phones from this URL. Open your live Full-Stack Admin URL (ais-dev).
                 </div>
               )}
-              {!merchantAdminToken && fbAdminEmail && (
-                <div className="bg-[#ecfdf5] border border-[#86efac] rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <span className="font-bold text-[#14532d]">
-                    Google Cloud Live Sync ({fbAdminEmail}) is active — approvals &amp; rejections sync directly to Cloud.
+              {serverReachable && !merchantAdminToken && (
+                <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[#92400e]">
+                    {fbAdminEmail
+                      ? `Google Inbox (${fbAdminEmail}) is showing requests, but Cloud SQL Server Admin is locked — unlock once so Approve credits client phones!`
+                      : 'Unlock Cloud SQL Server Admin once so approvals credit client wallets across all phones.'}
                   </span>
                   <button
                     type="button"
-                    onClick={() => handleTabSelect('sync')}
-                    className="px-2.5 py-1 rounded-lg bg-white border border-[#86efac] text-[#14532d] font-extrabold shrink-0"
+                    onClick={() => (onRequestServerUnlock ? onRequestServerUnlock() : handleTabSelect('sync'))}
+                    className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
                   >
-                    Server Sync →
+                    Unlock Cloud SQL Now →
                   </button>
                 </div>
               )}
@@ -4337,6 +4346,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               onRejectRequest={onRejectRequest}
               onDeleteRequest={onAdminDeleteRequest}
               serverUnlocked={Boolean(merchantAdminToken)}
+              serverReachable={serverReachable}
+              onRequestServerUnlock={onRequestServerUnlock}
               cloudSynced={Boolean(fbAdminEmail)}
               onCopyText={(_text, label) => showToast(label)}
               controlledStatusFilter={queueStatusFilter}
@@ -5978,7 +5989,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {!merchantAdminToken && (
                   <button
                     type="button"
-                    onClick={() => setActiveTab('sync')}
+                    onClick={() => (onRequestServerUnlock ? onRequestServerUnlock() : setActiveTab('sync'))}
                     className="px-3 py-2 rounded-xl bg-[#fef3c7] hover:bg-[#fde68a] border border-[#f59e0b] text-[#92400e] font-extrabold text-[11px]"
                   >
                     Unlock Server Admin
@@ -6434,7 +6445,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   {!merchantAdminToken && (
                     <button
                       type="button"
-                      onClick={() => setActiveTab('sync')}
+                      onClick={() => (onRequestServerUnlock ? onRequestServerUnlock() : setActiveTab('sync'))}
                       className="px-3 py-2 rounded-xl bg-white border border-[#f59e0b] text-[#92400e] font-extrabold text-[11px]"
                     >
                       Unlock Server

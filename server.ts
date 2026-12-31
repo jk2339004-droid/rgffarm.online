@@ -3192,9 +3192,9 @@ async function startServer(): Promise<void> {
       for (const item of rawUsers.slice(0, 1000)) {
         const id = sanitizeText(item?.id, 40);
         if (!USER_ID_REGEX.test(id)) continue;
-        if (usersMap.has(id)) {
+        const existing = findUserById(id);
+        if (existing) {
           // Enrich missing/empty/zero fields on existing server user with richer cloud/restored data (never wipe real server values)
-          const existing = usersMap.get(id)!;
           const incName = sanitizeText(item?.fullName, 120);
           const incEmail = sanitizeText(item?.email, 160);
           const incPhone = sanitizeText(item?.phone, 40);

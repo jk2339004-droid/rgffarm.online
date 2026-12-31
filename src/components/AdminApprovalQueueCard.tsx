@@ -21,6 +21,8 @@ interface AdminApprovalQueueCardProps {
   onRejectRequest: (id: string) => void;
   onDeleteRequest?: (id: string) => void;
   serverUnlocked?: boolean;
+  serverReachable?: boolean;
+  onRequestServerUnlock?: () => void;
   cloudSynced?: boolean;
   onCopyText?: (text: string, label: string) => void;
   controlledStatusFilter?: 'pending' | 'approved' | 'rejected' | 'all';
@@ -36,6 +38,8 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
   onRejectRequest,
   onDeleteRequest,
   serverUnlocked = true,
+  serverReachable = true,
+  onRequestServerUnlock,
   cloudSynced = false,
   onCopyText,
   controlledStatusFilter,
@@ -212,9 +216,25 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
         </div>
       </div>
 
-      {!serverUnlocked && counts.pending > 0 && (
-        <div className="bg-[#fef2f2] border border-[#fca5a5] rounded-xl px-3 py-2 text-[11px] font-bold text-[#991b1b]">
-          Unlock Server Admin inside Cloud &amp; Server Sync first so approvals add deposit RM permanently to Cloud SQL and update user phones.
+      {!serverReachable && counts.pending > 0 && (
+        <div className="bg-[#fef2f2] border border-[#f87171] rounded-xl px-3 py-2.5 text-[11px] font-bold text-[#991b1b]">
+          Static Preview Link Detected: This preview URL has no live Cloud SQL server. Open the live Full-Stack Admin link (ais-dev) before approving so client phones receive deposit RM!
+        </div>
+      )}
+      {serverReachable && !serverUnlocked && counts.pending > 0 && (
+        <div className="bg-[#fffbeb] border border-[#f59e0b] rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-[#92400e]">
+          <span>
+            Server Admin Password Required: Tapping Approve will prompt you to unlock Cloud SQL once so deposit RM immediately credits the client&apos;s phone.
+          </span>
+          {onRequestServerUnlock && (
+            <button
+              type="button"
+              onClick={onRequestServerUnlock}
+              className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
+            >
+              Unlock Cloud SQL Now
+            </button>
+          )}
         </div>
       )}
 

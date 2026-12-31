@@ -1,4 +1,4 @@
-import { GatewayProvider } from '../types/rgf';
+import { GatewayProvider, ManagedUser } from '../types/rgf';
 
 export type ServerOrderStatus =
   | 'created'
@@ -257,7 +257,7 @@ export async function approveAdminServerOrder(
 ): Promise<{
   ok: boolean;
   order?: ServerMerchantOrder;
-  user?: Record<string, unknown>;
+  user?: ManagedUser;
   request?: Record<string, unknown>;
   error?: string;
 }> {
@@ -276,7 +276,7 @@ export async function approveAdminServerOrder(
     return (await safeApiJson(res)) as {
       ok: boolean;
       order?: ServerMerchantOrder;
-      user?: Record<string, unknown>;
+      user?: ManagedUser;
       request?: Record<string, unknown>;
       error?: string;
     };
