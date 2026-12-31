@@ -377,6 +377,43 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         </div>
       </div>
 
+      {/* Clear Permanent Cloud SQL Save Banner */}
+      {localOnlyUserCount > 0 ? (
+        <div className="rounded-xl border border-[#f59e0b] bg-[#fffbeb] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="text-[11.5px] text-[#78350f]">
+            <p className="font-extrabold flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
+              <span>
+                {localOnlyUserCount} user(s) are NOT saved in Cloud SQL yet!
+              </span>
+            </p>
+            <p className="text-[#92400e] mt-0.5">
+              Other devices (without Google Cloud Sync) cannot see these users until you save them permanently to Cloud SQL.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onRescueLocalUsers}
+            disabled={!merchantAdminToken || serverSyncing}
+            className="px-3.5 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 shadow-xs"
+          >
+            <CloudUpload className="w-3.5 h-3.5" />
+            <span>
+              {serverSyncing
+                ? 'Saving to Cloud SQL...'
+                : `Save ALL (${localOnlyUserCount}) to Cloud SQL`}
+            </span>
+          </button>
+        </div>
+      ) : serverUserCount !== null && merchantAdminToken && serverUserCount > 0 ? (
+        <div className="rounded-xl border border-[#86efac] bg-[#f0fdf4] px-3 py-2 text-[11.5px] font-bold text-[#14532d] flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4 text-[#16a34a] shrink-0" />
+          <span>
+            All {serverUserCount} users are saved permanently in Cloud SQL — visible from ANY device without Google Cloud Sync!
+          </span>
+        </div>
+      ) : null}
+
       {/* Server & JSON Backup Action Buttons */}
       <div className="flex flex-wrap items-center gap-2">
         <button

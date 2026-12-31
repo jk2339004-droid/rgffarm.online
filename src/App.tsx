@@ -1937,19 +1937,28 @@ export default function App() {
     }
     setServerSyncing(true);
     try {
-      const res = await importAdminUsersToServer(merchantAdminToken, managedUsers, requests);
+      const res = await importAdminUsersToServer(
+        merchantAdminToken,
+        managedUsers,
+        requests,
+        supportMessages
+      );
       if (!res.ok) {
-        showToast(res.error || 'Failed to save browser users to server.');
+        showToast(res.error || 'Failed to save users to Cloud SQL.');
         return;
       }
       await handleRefreshServerUsers(true);
       showToast(
-        `Saved ${res.imported ?? 0} browser user(s) permanently! Total on server: ${res.totalUsers ?? managedUsers.length}.`
+        `Saved permanently to Cloud SQL! +${res.imported ?? 0} user(s), +${
+          res.requestsImported ?? 0
+        } request(s), +${res.messagesImported ?? 0} chat(s). Total on server: ${
+          res.totalUsers ?? managedUsers.length
+        }.`
       );
     } finally {
       setServerSyncing(false);
     }
-  }, [handleRefreshServerUsers, managedUsers, merchantAdminToken, requests]);
+  }, [handleRefreshServerUsers, managedUsers, merchantAdminToken, requests, supportMessages]);
 
   const mergeSupportMessages = React.useCallback(
     (local: SupportChatMessage[], incoming: SupportChatMessage[]): SupportChatMessage[] => {
@@ -1986,17 +1995,34 @@ export default function App() {
       if (Array.isArray(cloudSupportMsgs) && cloudSupportMsgs.length > 0) {
         setSupportMessages((prev) => mergeSupportMessages(prev, cloudSupportMsgs));
       }
-      if (merchantAdminToken) {
-        await importAdminUsersToServer(merchantAdminToken, members, cloudReqs);
-        await handleRefreshServerUsers(true);
+      if (!merchantAdminToken) {
+        showToast(
+          `Loaded ${members.length} user(s) in THIS browser only. Unlock Server Admin below & tap "Save ALL Users to Cloud SQL" so every device sees them!`
+        );
+        return;
       }
-      showToast(
-        `Restored ${members.length} user(s), ${cloudReqs.length} request(s)${
-          cloudSupportMsgs && cloudSupportMsgs.length > 0
-            ? ` & ${cloudSupportMsgs.length} chat msg(s)`
-            : ''
-        } from Cloud!`
-      );
+      setServerSyncing(true);
+      try {
+        const res = await importAdminUsersToServer(
+          merchantAdminToken,
+          members,
+          cloudReqs,
+          cloudSupportMsgs || []
+        );
+        if (!res.ok) {
+          setServerSyncError(res.error || 'Could not save restored Cloud users to Cloud SQL.');
+          showToast(`Cloud SQL save failed: ${res.error || 'Please try again.'}`);
+          return;
+        }
+        await handleRefreshServerUsers(true);
+        showToast(
+          `Saved permanently to Cloud SQL! ${res.totalUsers ?? members.length} total users, +${
+            res.requestsImported ?? 0
+          } req(s), +${res.messagesImported ?? 0} chat(s) — visible on ALL devices without Firebase!`
+        );
+      } finally {
+        setServerSyncing(false);
+      }
     },
     [
       handleRefreshServerUsers,
@@ -2007,18 +2033,22 @@ export default function App() {
     ]
   );
 
-  // Keep refs to latest browser users/requests so Admin unlock auto-imports once without re-triggering
+  // Keep refs to latest browser users/requests/chats so Admin unlock auto-imports once without re-triggering
   const autoRescuedAdminRef = React.useRef<boolean>(false);
   const managedUsersLatestRef = React.useRef<ManagedUser[]>(managedUsers);
   const requestsLatestRef = React.useRef<DepositWithdrawRequest[]>(requests);
+  const supportMessagesLatestRef = React.useRef<SupportChatMessage[]>(supportMessages);
   useEffect(() => {
     managedUsersLatestRef.current = managedUsers;
   }, [managedUsers]);
   useEffect(() => {
     requestsLatestRef.current = requests;
   }, [requests]);
+  useEffect(() => {
+    supportMessagesLatestRef.current = supportMessages;
+  }, [supportMessages]);
 
-  // Auto-rescue local browser users on Server Admin unlock & auto-sync live server DB every 10s
+  // Auto-rescue local/restored browser users on Server Admin unlock & auto-sync live server DB every 10s
   useEffect(() => {
     if (!merchantAdminToken) {
       autoRescuedAdminRef.current = false;
@@ -2031,8 +2061,23 @@ export default function App() {
         autoRescuedAdminRef.current = true;
         const localUsers = managedUsersLatestRef.current;
         const localReqs = requestsLatestRef.current;
-        if (localUsers.length > 0 || localReqs.length > 0) {
-          await importAdminUsersToServer(merchantAdminToken, localUsers, localReqs);
+        const localMsgs = supportMessagesLatestRef.current;
+        if (localUsers.length > 0 || localReqs.length > 0 || localMsgs.length > 0) {
+          const res = await importAdminUsersToServer(
+            merchantAdminToken,
+            localUsers,
+            localReqs,
+            localMsgs
+          );
+          if (res.ok && (res.imported || 0) > 0) {
+            showToast(
+              `Synced ${res.imported} user(s) permanently to Cloud SQL! Total: ${
+                res.totalUsers ?? localUsers.length
+              }.`
+            );
+          } else if (!res.ok) {
+            setServerSyncError(res.error || 'Could not auto-save local users to Cloud SQL.');
+          }
         }
       }
       await handleRefreshServerUsers(true);

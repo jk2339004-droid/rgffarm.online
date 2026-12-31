@@ -1499,7 +1499,10 @@ async function startServer(): Promise<void> {
   });
   const adminContentJsonParser = express.json({ limit: '8mb' });
   app.use((req, res, next) => {
-    if (req.method === 'PUT' && req.path === '/api/admin/app/content') {
+    if (
+      (req.method === 'PUT' && req.path === '/api/admin/app/content') ||
+      (req.method === 'POST' && req.path === '/api/admin/users/import')
+    ) {
       return adminContentJsonParser(req, res, next);
     }
     return standardJsonParser(req, res, next);
@@ -2982,17 +2985,62 @@ async function startServer(): Promise<void> {
     try {
       const rawUsers = Array.isArray(req.body?.users) ? req.body.users : [];
       const rawRequests = Array.isArray(req.body?.requests) ? req.body.requests : [];
+      const rawMessages = Array.isArray(req.body?.supportMessages) ? req.body.supportMessages : [];
       let imported = 0;
+      let requestsImported = 0;
+      let messagesImported = 0;
 
+      // Build default scrypt hash once per import call instead of blocking event loop N times
+      const defaultSalt = crypto.randomBytes(16).toString('hex');
+      const defaultHash = hashPasswordScrypt('123456', defaultSalt);
+
+      const newUsers: StoredUser[] = [];
       for (const item of rawUsers.slice(0, 1000)) {
         const id = sanitizeText(item?.id, 40);
         if (!USER_ID_REGEX.test(id)) continue;
-        if (usersMap.has(id)) continue; // never overwrite existing authoritative server record
-        const rawPass = typeof item?.loginPassword === 'string' && item.loginPassword.length >= 4
-          ? item.loginPassword
-          : '123456';
-        const salt = crypto.randomBytes(16).toString('hex');
-        const hash = hashPasswordScrypt(rawPass, salt);
+        if (usersMap.has(id)) {
+          // If existing server user is an empty stub (no email/balance/plan) and import has richer cloud data, enrich it
+          const existing = usersMap.get(id)!;
+          const incBal = Math.max(0, Number(item?.walletBalance) || 0);
+          const incEarn = Math.max(0, Number(item?.totalEarnings) || 0);
+          const incPlan = sanitizeText(item?.activePlanId, 64) || null;
+          const incEmail = sanitizeText(item?.email, 160);
+          const incBound = Array.isArray(item?.boundAccounts) ? item.boundAccounts.slice(0, 10) : [];
+          let enriched = false;
+          if (!existing.email && incEmail) {
+            existing.email = incEmail;
+            enriched = true;
+          }
+          if (existing.walletBalance === 0 && incBal > 0) {
+            existing.walletBalance = incBal;
+            enriched = true;
+          }
+          if (existing.totalEarnings === 0 && incEarn > 0) {
+            existing.totalEarnings = incEarn;
+            enriched = true;
+          }
+          if (!existing.activePlanId && incPlan) {
+            existing.activePlanId = incPlan;
+            enriched = true;
+          }
+          if ((!existing.boundAccounts || existing.boundAccounts.length === 0) && incBound.length > 0) {
+            existing.boundAccounts = incBound;
+            enriched = true;
+          }
+          if (enriched) {
+            existing.updatedAtMs = Date.now();
+            newUsers.push(existing);
+          }
+          continue;
+        }
+        const customPass =
+          typeof item?.loginPassword === 'string' &&
+          item.loginPassword.length >= 4 &&
+          item.loginPassword !== '123456'
+            ? item.loginPassword
+            : null;
+        const salt = customPass ? crypto.randomBytes(16).toString('hex') : defaultSalt;
+        const hash = customPass ? hashPasswordScrypt(customPass, salt) : defaultHash;
         const now = Date.now();
         const stored: StoredUser = {
           id,
@@ -3022,11 +3070,16 @@ async function startServer(): Promise<void> {
           realName: sanitizeText(item?.realName, 120) || undefined,
           realNameVerified: Boolean(item?.realNameVerified),
         };
-        await upsertMemberSql(stored);
         usersMap.set(id, stored);
+        newUsers.push(stored);
         imported += 1;
       }
 
+      for (let i = 0; i < newUsers.length; i += 10) {
+        await Promise.all(newUsers.slice(i, i + 10).map((u) => upsertMemberSql(u)));
+      }
+
+      const newReqs: StoredRequestItem[] = [];
       for (const r of rawRequests.slice(0, 1000)) {
         const id = sanitizeText(r?.id, 80);
         const userId = sanitizeText(r?.userId, 40);
@@ -3047,13 +3100,57 @@ async function startServer(): Promise<void> {
           receiptImage: isValidReceiptImage(r?.receiptImage) ? r.receiptImage : undefined,
           createdAtMs: Date.now(),
         };
-        await upsertRequestSql(reqItem);
         requestsMap.set(id, reqItem);
+        newReqs.push(reqItem);
+        requestsImported += 1;
+      }
+
+      for (let i = 0; i < newReqs.length; i += 10) {
+        await Promise.all(newReqs.slice(i, i + 10).map((reqItem) => upsertRequestSql(reqItem)));
+      }
+
+      const existingMsgIds = new Set(supportMessagesList.map((m) => m.id));
+      const newMsgs: StoredSupportMessage[] = [];
+      for (const m of rawMessages.slice(0, 1000)) {
+        const id = sanitizeText(m?.id, 80);
+        const userId = sanitizeText(m?.userId, 40);
+        const text = sanitizeText(m?.text, 1000);
+        if (!id || !USER_ID_REGEX.test(userId) || !text || existingMsgIds.has(id)) continue;
+        existingMsgIds.add(id);
+        const msg: StoredSupportMessage = {
+          id,
+          userId,
+          sender: m?.sender === 'admin' ? 'admin' : 'user',
+          senderName: sanitizeText(m?.senderName, 120) || userId,
+          text,
+          timestamp: sanitizeText(m?.timestamp, 32) || '',
+          readByAdmin: Boolean(m?.readByAdmin),
+          readByUser: Boolean(m?.readByUser),
+          isChatInvite: Boolean(m?.isChatInvite),
+          createdAtMs: Date.now(),
+        };
+        supportMessagesList.push(msg);
+        newMsgs.push(msg);
+        messagesImported += 1;
+      }
+
+      for (let i = 0; i < newMsgs.length; i += 10) {
+        await Promise.all(newMsgs.slice(i, i + 10).map((msg) => upsertSupportMessageSql(msg)));
       }
 
       saveUsers();
       saveRequests();
-      res.json({ ok: true, imported, totalUsers: usersMap.size, summary: buildUsersSummary() });
+      if (messagesImported > 0) saveSupportMessages();
+      res.json({
+        ok: true,
+        imported,
+        requestsImported,
+        messagesImported,
+        totalUsers: usersMap.size,
+        totalRequests: requestsMap.size,
+        totalMessages: supportMessagesList.length,
+        summary: buildUsersSummary(),
+      });
     } catch (err) {
       console.error('[Admin Import Error]', err);
       res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });

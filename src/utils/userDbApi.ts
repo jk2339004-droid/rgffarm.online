@@ -598,24 +598,77 @@ export async function fetchAdminUsersFromServer(adminToken: string | null): Prom
 export async function importAdminUsersToServer(
   adminToken: string | null,
   users: ManagedUser[],
-  requests: DepositWithdrawRequest[]
-): Promise<{ ok: boolean; imported?: number; totalUsers?: number; error?: string }> {
+  requests: DepositWithdrawRequest[],
+  supportMessages: Array<{
+    id: string;
+    userId?: string;
+    sender: 'user' | 'admin';
+    senderName: string;
+    text: string;
+    timestamp: string;
+    readByAdmin: boolean;
+    readByUser: boolean;
+    isChatInvite?: boolean;
+  }> = []
+): Promise<{
+  ok: boolean;
+  imported?: number;
+  requestsImported?: number;
+  messagesImported?: number;
+  totalUsers?: number;
+  error?: string;
+}> {
   try {
-    const res = await fetch('/api/admin/users/import', {
-      method: 'POST',
-      headers: buildAdminHeaders(adminToken),
-      credentials: 'include',
-      body: JSON.stringify({ users, requests })
-    });
-    const data = await res.json().catch(() => ({}));
+    const userChunkSize = 40;
+    const reqChunkSize = 50;
+    const msgChunkSize = 80;
+    const totalBatches = Math.max(
+      1,
+      Math.ceil(users.length / userChunkSize),
+      Math.ceil(requests.length / reqChunkSize),
+      Math.ceil(supportMessages.length / msgChunkSize)
+    );
+    let totalImported = 0;
+    let totalReqsImported = 0;
+    let totalMsgsImported = 0;
+    let latestTotalUsers: number | undefined;
+
+    for (let i = 0; i < totalBatches; i += 1) {
+      const uSlice = users.slice(i * userChunkSize, (i + 1) * userChunkSize);
+      const rSlice = requests.slice(i * reqChunkSize, (i + 1) * reqChunkSize);
+      const mSlice = supportMessages.slice(i * msgChunkSize, (i + 1) * msgChunkSize);
+      const res = await fetch('/api/admin/users/import', {
+        method: 'POST',
+        headers: buildAdminHeaders(adminToken),
+        credentials: 'include',
+        body: JSON.stringify({ users: uSlice, requests: rSlice, supportMessages: mSlice })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          imported: totalImported,
+          requestsImported: totalReqsImported,
+          messagesImported: totalMsgsImported,
+          totalUsers: latestTotalUsers,
+          error: data?.error || `Import failed (HTTP ${res.status}).`
+        };
+      }
+      totalImported += Number(data?.imported) || 0;
+      totalReqsImported += Number(data?.requestsImported) || 0;
+      totalMsgsImported += Number(data?.messagesImported) || 0;
+      if (typeof data?.totalUsers === 'number') latestTotalUsers = data.totalUsers;
+    }
+
     return {
-      ok: Boolean(res.ok && data?.ok),
-      imported: data?.imported,
-      totalUsers: data?.totalUsers,
-      error: data?.error
+      ok: true,
+      imported: totalImported,
+      requestsImported: totalReqsImported,
+      messagesImported: totalMsgsImported,
+      totalUsers: latestTotalUsers
     };
   } catch {
-    return { ok: false, error: 'Network error importing users.' };
+    return { ok: false, error: 'Network error importing users to server DB.' };
   }
 }
 
