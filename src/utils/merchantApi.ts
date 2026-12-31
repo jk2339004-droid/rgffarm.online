@@ -254,7 +254,13 @@ export async function fetchAdminServerOrders(
 export async function approveAdminServerOrder(
   token: string | null | undefined,
   orderId: string
-): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string }> {
+): Promise<{
+  ok: boolean;
+  order?: ServerMerchantOrder;
+  user?: Record<string, unknown>;
+  request?: Record<string, unknown>;
+  error?: string;
+}> {
   try {
     const headers: Record<string, string> = { 'X-Requested-With': 'RGF-Admin' };
     if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
@@ -263,10 +269,17 @@ export async function approveAdminServerOrder(
       {
         method: 'POST',
         credentials: 'same-origin',
+        cache: 'no-store',
         headers,
       }
     );
-    return await res.json();
+    return (await safeApiJson(res)) as {
+      ok: boolean;
+      order?: ServerMerchantOrder;
+      user?: Record<string, unknown>;
+      request?: Record<string, unknown>;
+      error?: string;
+    };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }

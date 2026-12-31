@@ -29,11 +29,17 @@ import {
   signOutFirebaseAdmin,
   subscribeFirebaseAdminAuth
 } from '../lib/firebase';
-import { fetchServerHealthStatus } from '../utils/userDbApi';
+import {
+  claimMerchantAdminPassword,
+  fetchMerchantAdminStatus,
+  loginMerchantAdmin
+} from '../utils/merchantApi';
+import { fetchServerHealthStatus, importAdminUsersToServer } from '../utils/userDbApi';
 
 interface AdminCloudUsersBarProps {
   managedUsers: ManagedUser[];
   requests: DepositWithdrawRequest[];
+  supportMessages?: SupportChatMessage[];
   tiers: InvestmentTier[];
   merchantAdminToken: string | null;
   serverUserCount: number | null;
@@ -48,6 +54,7 @@ interface AdminCloudUsersBarProps {
     cloudReqs: DepositWithdrawRequest[],
     cloudMessages?: SupportChatMessage[]
   ) => void;
+  onServerTokenObtained?: (token: string) => void;
   showToast: (msg: string) => void;
 }
 
@@ -78,6 +85,7 @@ function parseFriendlyError(err: unknown): string {
 export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   managedUsers,
   requests,
+  supportMessages = [],
   tiers,
   merchantAdminToken,
   serverUserCount,
@@ -88,6 +96,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   onRefreshServerUsers,
   onRescueLocalUsers,
   onRestoreCloudData,
+  onServerTokenObtained,
   showToast
 }) => {
   const [fbUser, setFbUser] = useState<User | null>(null);
@@ -100,7 +109,19 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     reachable: boolean;
     sqlConfigured: boolean;
     sqlHydrated: boolean;
-  }>({ checked: false, reachable: false, sqlConfigured: false, sqlHydrated: false });
+    usersCount: number;
+    adminClaimed: boolean;
+  }>({
+    checked: false,
+    reachable: false,
+    sqlConfigured: false,
+    sqlHydrated: false,
+    usersCount: 0,
+    adminClaimed: false
+  });
+  const [inlinePass, setInlinePass] = useState<string>('');
+  const [inlineBusy, setInlineBusy] = useState<boolean>(false);
+  const [inlineError, setInlineError] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -111,13 +132,18 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   useEffect(() => {
     let cancelled = false;
     const checkHealth = async () => {
-      const h = await fetchServerHealthStatus();
+      const [h, st] = await Promise.all([
+        fetchServerHealthStatus(),
+        fetchMerchantAdminStatus(merchantAdminToken)
+      ]);
       if (!cancelled) {
         setServerHealth({
           checked: true,
           reachable: h.reachable,
           sqlConfigured: h.sqlConfigured,
-          sqlHydrated: h.sqlHydrated
+          sqlHydrated: h.sqlHydrated,
+          usersCount: h.usersCount,
+          adminClaimed: Boolean(st?.claimed)
         });
       }
     };
@@ -126,6 +152,60 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       cancelled = true;
     };
   }, [merchantAdminToken, lastServerSyncAt]);
+
+  const effectiveLocalOnlyCount = merchantAdminToken
+    ? localOnlyUserCount
+    : serverHealth.checked && serverHealth.reachable
+    ? Math.max(0, managedUsers.length - serverHealth.usersCount)
+    : 0;
+
+  const handleInlineUnlockAndSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pass = inlinePass.trim();
+    if (pass.length < 4) {
+      setInlineError('Enter at least 4 characters.');
+      return;
+    }
+    setInlineError('');
+    setInlineBusy(true);
+    try {
+      const st = await fetchMerchantAdminStatus();
+      if (!st) {
+        setInlineError(
+          'Backend server is offline on this preview link. Export JSON below & open the live ais-dev link.'
+        );
+        return;
+      }
+      const authRes = !st.claimed
+        ? await claimMerchantAdminPassword(pass)
+        : await loginMerchantAdmin(pass);
+      if (!authRes.ok || !authRes.token) {
+        setInlineError(authRes.error || 'Incorrect Server Admin password.');
+        return;
+      }
+      const tok = authRes.token;
+      onServerTokenObtained?.(tok);
+      const saveRes = await importAdminUsersToServer(tok, managedUsers, requests, supportMessages);
+      if (!saveRes.ok) {
+        setInlineError(saveRes.error || 'Unlocked, but Cloud SQL save failed. Tap Save again.');
+        return;
+      }
+      setInlinePass('');
+      setServerHealth((prev) => ({
+        ...prev,
+        adminClaimed: true,
+        usersCount: saveRes.totalUsers ?? prev.usersCount
+      }));
+      showToast(
+        `Saved ALL permanently to Cloud SQL! ${saveRes.totalUsers ?? managedUsers.length} user(s), +${
+          saveRes.requestsImported ?? 0
+        } req(s), +${saveRes.messagesImported ?? 0} chat(s) — visible on ALL devices without Firebase!`
+      );
+      onRefreshServerUsers();
+    } finally {
+      setInlineBusy(false);
+    }
+  };
 
   const stats = useMemo(() => {
     const paidIds = new Set(tiers.filter((t) => t.minAmount > 0).map((t) => t.id));
@@ -159,11 +239,13 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
       totalUsers: managedUsers.length,
       totalRequests: requests.length,
+      totalSupportMessages: supportMessages.length,
       users: managedUsers.map((u) => ({
         ...u,
         loginPassword: u.loginPassword ? '[REDACTED]' : undefined
       })),
-      requests
+      requests,
+      supportMessages
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -172,7 +254,9 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     a.download = `rgf-users-backup-${stamp}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast(`Downloaded backup JSON (${managedUsers.length} users, ${requests.length} requests).`);
+    showToast(
+      `Downloaded backup JSON (${managedUsers.length} users, ${requests.length} requests, ${supportMessages.length} chats).`
+    );
   };
 
   const handleImportJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -184,6 +268,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       const parsed = JSON.parse(text);
       const rawUsers = Array.isArray(parsed?.users) ? parsed.users : [];
       const rawReqs = Array.isArray(parsed?.requests) ? parsed.requests : [];
+      const rawMsgs = Array.isArray(parsed?.supportMessages) ? parsed.supportMessages : [];
       const validUsers: ManagedUser[] = rawUsers
         .filter((u: Partial<ManagedUser>) => u && typeof u.id === 'string' && u.id.trim().length >= 2)
         .map((u: Partial<ManagedUser>) => ({
@@ -195,7 +280,10 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           totalEarnings: Math.max(0, Number(u.totalEarnings) || 0),
           activePlanId: u.activePlanId ? String(u.activePlanId) : null,
           status: u.status === 'banned' ? 'banned' : 'active',
+          banReason: u.banReason ? String(u.banReason) : undefined,
           createdAt: String(u.createdAt || 'Imported Backup'),
+          fundPassword: u.fundPassword ? String(u.fundPassword) : undefined,
+          avatarLogo: u.avatarLogo ? String(u.avatarLogo) : undefined,
           referralCode: u.referralCode ? String(u.referralCode) : undefined,
           spinCredits: Math.max(0, Number(u.spinCredits) || 0),
           totalSpinsUsed: Math.max(0, Number(u.totalSpinsUsed) || 0),
@@ -205,7 +293,10 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
             ? u.paidSpinPlanIdsClaimed
             : [],
           realName: u.realName ? String(u.realName) : undefined,
-          realNameVerified: Boolean(u.realNameVerified)
+          realNameVerified: Boolean(u.realNameVerified),
+          validReferralsCount: Math.max(0, Number(u.validReferralsCount) || 0),
+          teamSizeCount: Math.max(0, Number(u.teamSizeCount) || 0),
+          managementRole: u.managementRole ? String(u.managementRole) : undefined
         }));
       const validReqs: DepositWithdrawRequest[] = rawReqs
         .filter((r: Partial<DepositWithdrawRequest>) => r && typeof r.id === 'string' && typeof r.userId === 'string')
@@ -218,14 +309,31 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           method: String(r.method || 'DuitNow QR'),
           status: r.status === 'approved' || r.status === 'rejected' ? r.status : 'pending',
           date: String(r.date || ''),
-          reference: r.reference ? String(r.reference) : undefined
+          dateKey: r.dateKey ? String(r.dateKey) : undefined,
+          reference: r.reference ? String(r.reference) : undefined,
+          receiptImage: typeof r.receiptImage === 'string' ? r.receiptImage : undefined
         }));
-      if (validUsers.length === 0 && validReqs.length === 0) {
-        showToast('No valid users or requests found in this JSON file.');
+      const validMsgs: SupportChatMessage[] = rawMsgs
+        .filter((m: Partial<SupportChatMessage>) => m && typeof m.id === 'string' && typeof m.text === 'string')
+        .map((m: Partial<SupportChatMessage>) => ({
+          id: String(m.id),
+          userId: String(m.userId || ''),
+          sender: m.sender === 'admin' ? 'admin' : 'user',
+          senderName: String(m.senderName || 'Member'),
+          text: String(m.text),
+          timestamp: String(m.timestamp || ''),
+          readByAdmin: Boolean(m.readByAdmin),
+          readByUser: Boolean(m.readByUser),
+          isChatInvite: Boolean(m.isChatInvite)
+        }));
+      if (validUsers.length === 0 && validReqs.length === 0 && validMsgs.length === 0) {
+        showToast('No valid users, requests, or chats found in this JSON file.');
         return;
       }
-      onRestoreCloudData(validUsers, validReqs);
-      showToast(`Imported ${validUsers.length} users & ${validReqs.length} requests from JSON backup!`);
+      onRestoreCloudData(validUsers, validReqs, validMsgs);
+      showToast(
+        `Imported ${validUsers.length} users, ${validReqs.length} requests & ${validMsgs.length} chats from JSON backup!`
+      );
     } catch {
       showToast('Invalid JSON backup file. Please select a valid rgf-users-backup JSON file.');
     }
@@ -361,34 +469,118 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         </div>
         <div
           className={`rounded-xl border p-2.5 ${
-            localOnlyUserCount > 0
+            effectiveLocalOnlyCount > 0
               ? 'border-[#fcd34d] bg-[#fffbeb]'
               : 'border-[#e4ece6] bg-[#f7f9f5]'
           }`}
         >
           <p
             className={`text-xl font-extrabold ${
-              localOnlyUserCount > 0 ? 'text-[#b45309]' : 'text-[#5c7264]'
+              effectiveLocalOnlyCount > 0 ? 'text-[#b45309]' : 'text-[#5c7264]'
             }`}
           >
-            {localOnlyUserCount}
+            {effectiveLocalOnlyCount}
           </p>
           <p className="text-[11px] font-bold text-[#5c7264]">Browser-Only</p>
         </div>
       </div>
 
-      {/* Clear Permanent Cloud SQL Save Banner */}
-      {localOnlyUserCount > 0 ? (
+      {/* Clear Permanent Cloud SQL Save / 1-Click Unlock Banner */}
+      {serverHealth.checked && !serverHealth.reachable ? (
+        <div className="rounded-xl border border-[#f59e0b] bg-[#fffbeb] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="text-[11.5px] text-[#78350f]">
+            <p className="font-extrabold flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
+              <span>Preview Link Detected — Cloud SQL Server is Offline Here</span>
+            </p>
+            <p className="text-[#92400e] mt-0.5">
+              To save all {stats.total} users permanently to Cloud SQL: tap <strong>Export Backup (JSON)</strong>, open the live <strong>ais-dev</strong> link, then tap <strong>Import Backup (JSON)</strong>.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleExportUsersBackupJson}
+              className="px-3 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export Backup</span>
+            </button>
+            <a
+              href="https://ais-dev-b5uudfwbreegww6exhq6km-790815882881.asia-southeast1.run.app"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Open Live Link</span>
+            </a>
+          </div>
+        </div>
+      ) : !merchantAdminToken && serverHealth.reachable ? (
+        <form
+          onSubmit={(e) => void handleInlineUnlockAndSave(e)}
+          className="rounded-xl border border-[#f59e0b] bg-[#fffbeb] p-3 space-y-2.5"
+        >
+          <div className="text-[11.5px] text-[#78350f]">
+            <p className="font-extrabold flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
+              <span>
+                {effectiveLocalOnlyCount > 0
+                  ? `${effectiveLocalOnlyCount} user(s) waiting to be saved to Cloud SQL (Live Server currently has ${serverHealth.usersCount})`
+                  : serverHealth.adminClaimed
+                  ? 'Unlock Cloud SQL below to view & auto-save all live users'
+                  : `Set Admin Password once to lock & save ALL ${stats.total} users to Cloud SQL`}
+              </span>
+            </p>
+            <p className="text-[#92400e] mt-0.5">
+              {serverHealth.adminClaimed
+                ? 'Enter your Server Admin password once — all browser users, deposits, withdrawals & chats will immediately save to Cloud SQL.'
+                : 'No password is set on Cloud SQL yet. Choose a password (min 4 chars) and tap the green button — every user & request saves permanently for ALL devices.'}
+            </p>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="password"
+              value={inlinePass}
+              onChange={(e) => setInlinePass(e.target.value)}
+              placeholder={
+                serverHealth.adminClaimed
+                  ? 'Enter Server Admin password'
+                  : 'Set Admin password (min 4 chars)'
+              }
+              className="flex-1 px-3 py-2 rounded-xl border border-[#fcd34d] bg-white text-xs font-mono font-bold text-[#132a1c]"
+            />
+            <button
+              type="submit"
+              disabled={inlineBusy}
+              className="px-4 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0"
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              <span>
+                {inlineBusy
+                  ? 'Saving to Cloud SQL...'
+                  : serverHealth.adminClaimed
+                  ? `Unlock & Save ALL (${stats.total})`
+                  : `Set Password & Save ALL (${stats.total})`}
+              </span>
+            </button>
+          </div>
+          {inlineError && (
+            <p className="text-[11px] font-bold text-[#991b1b]">{inlineError}</p>
+          )}
+        </form>
+      ) : effectiveLocalOnlyCount > 0 ? (
         <div className="rounded-xl border border-[#f59e0b] bg-[#fffbeb] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="text-[11.5px] text-[#78350f]">
             <p className="font-extrabold flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
               <span>
-                {localOnlyUserCount} user(s) are NOT saved in Cloud SQL yet!
+                {effectiveLocalOnlyCount} user(s) are NOT saved in Cloud SQL yet!
               </span>
             </p>
             <p className="text-[#92400e] mt-0.5">
-              Other devices (without Google Cloud Sync) cannot see these users until you save them permanently to Cloud SQL.
+              Auto-save is active — or tap the button to immediately save all users, requests &amp; chats to Cloud SQL for ALL devices.
             </p>
           </div>
           <button
@@ -401,7 +593,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
             <span>
               {serverSyncing
                 ? 'Saving to Cloud SQL...'
-                : `Save ALL (${localOnlyUserCount}) to Cloud SQL`}
+                : `Save ALL (${effectiveLocalOnlyCount}) to Cloud SQL`}
             </span>
           </button>
         </div>
@@ -434,7 +626,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         >
           <CloudUpload className="w-3.5 h-3.5" />
           <span>
-            Rescue Browser Users{localOnlyUserCount > 0 ? ` (${localOnlyUserCount})` : ''}
+            Rescue Browser Users{effectiveLocalOnlyCount > 0 ? ` (${effectiveLocalOnlyCount})` : ''}
           </span>
         </button>
 

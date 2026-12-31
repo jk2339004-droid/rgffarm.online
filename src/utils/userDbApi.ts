@@ -206,7 +206,15 @@ export async function syncUserProfileToServer(
   }
 }
 
-export async function saveRequestToServer(reqItem: DepositWithdrawRequest): Promise<boolean> {
+export async function saveRequestToServerDetailed(
+  reqItem: DepositWithdrawRequest
+): Promise<{
+  ok: boolean;
+  status?: number;
+  error?: string;
+  walletBalance?: number;
+  backendUnavailable?: boolean;
+}> {
   try {
     const res = await fetch('/api/users/requests', {
       method: 'POST',
@@ -214,10 +222,25 @@ export async function saveRequestToServer(reqItem: DepositWithdrawRequest): Prom
       credentials: 'include',
       body: JSON.stringify(reqItem)
     });
-    return res.ok;
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, status: res.status, backendUnavailable: true };
+    }
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      status: res.status,
+      error: typeof data?.error === 'string' ? data.error : undefined,
+      walletBalance: typeof data?.walletBalance === 'number' ? data.walletBalance : undefined
+    };
   } catch {
-    return false;
+    return { ok: false, backendUnavailable: true };
   }
+}
+
+export async function saveRequestToServer(reqItem: DepositWithdrawRequest): Promise<boolean> {
+  const res = await saveRequestToServerDetailed(reqItem);
+  return res.ok;
 }
 
 export async function migrateLegacyPhoneDataToServer(
@@ -755,16 +778,29 @@ export async function resolveAdminRequestOnServer(
   adminToken: string | null,
   reqId: string,
   status: 'approved' | 'rejected'
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{
+  ok: boolean;
+  request?: DepositWithdrawRequest;
+  user?: ManagedUser;
+  status?: number;
+  error?: string;
+}> {
   try {
     const res = await fetch(`/api/admin/requests/${encodeURIComponent(reqId)}/resolve`, {
       method: 'POST',
       headers: buildAdminHeaders(adminToken),
       credentials: 'include',
+      cache: 'no-store',
       body: JSON.stringify({ status })
     });
     const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), error: data?.error };
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      request: data?.request,
+      user: data?.user,
+      status: res.status,
+      error: data?.error
+    };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }

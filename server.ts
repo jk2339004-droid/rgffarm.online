@@ -83,7 +83,7 @@ const ALLOWED_PROVIDERS = new Set<GatewayProvider>([
   'bank',
 ]);
 
-const ORDER_ID_REGEX = /^[A-Za-z0-9_-]{4,64}$/;
+const ORDER_ID_REGEX = /^[A-Za-z0-9_-]{4,80}$/;
 const USER_ID_REGEX = /^[A-Za-z0-9_-]{2,40}$/;
 const MAX_RECEIPT_DATA_URL_LEN = 800_000;
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30-day rolling session
@@ -213,7 +213,10 @@ function readAdminAuthStore(): AdminAuthStore | null {
         salt: parsed.salt,
         hash: parsed.hash,
         claimedAt: typeof parsed.claimedAt === 'number' ? parsed.claimedAt : Date.now(),
-      };
+        ...(typeof (parsed as { updatedAt?: number }).updatedAt === 'number'
+          ? { updatedAt: (parsed as { updatedAt?: number }).updatedAt }
+          : {}),
+      } as AdminAuthStore;
       return adminAuthCache;
     }
     return null;
@@ -622,6 +625,71 @@ const userSessions = new Map<string, { userId: string; expiresAt: number }>();
 function publicUser(u: StoredUser) {
   const { passwordSalt: _s, passwordHash: _h, ...safe } = u;
   return safe;
+}
+
+function findUserById(rawId: string | null | undefined): StoredUser | undefined {
+  const clean = sanitizeText(rawId, 40);
+  if (!clean) return undefined;
+  const direct = usersMap.get(clean);
+  if (direct) return direct;
+  const lower = clean.toLowerCase();
+  for (const u of usersMap.values()) {
+    if (u.id.toLowerCase() === lower) return u;
+  }
+  return undefined;
+}
+
+async function ensureAndCreditUserWallet(
+  userId: string,
+  amountDelta: number,
+  fallbackInfo?: { fullName?: string; phone?: string }
+): Promise<StoredUser | null> {
+  const cleanId = sanitizeText(userId, 40);
+  if (!USER_ID_REGEX.test(cleanId)) return null;
+  const cleanDelta = Number(amountDelta);
+  if (!Number.isFinite(cleanDelta)) return null;
+
+  const now = Date.now();
+  let owner = findUserById(cleanId);
+  if (!owner) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPasswordScrypt('123456', salt);
+    owner = {
+      id: cleanId,
+      fullName: sanitizeText(fallbackInfo?.fullName, 120) || cleanId,
+      email: '',
+      phone: sanitizeText(fallbackInfo?.phone, 40) || '+60',
+      walletBalance: 0,
+      totalEarnings: 0,
+      activePlanId: null,
+      status: 'active',
+      createdAt: new Date(now).toLocaleDateString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      }),
+      registeredAtMs: now,
+      updatedAtMs: now,
+      passwordSalt: salt,
+      passwordHash: hash,
+      fundPassword: '',
+      avatarLogo: '',
+      referralCode: '',
+      boundAccounts: [],
+      spinCredits: 0,
+      totalSpinsUsed: 0,
+      paidSpinPlanIdsClaimed: [],
+      freeTaskUsed: false,
+    };
+    usersMap.set(cleanId, owner);
+  }
+  if (cleanDelta !== 0) {
+    owner.walletBalance = Math.max(0, Number((owner.walletBalance + cleanDelta).toFixed(2)));
+  }
+  owner.updatedAtMs = now;
+  await upsertMemberSql(owner);
+  saveUsers();
+  return owner;
 }
 
 function buildUsersSummary() {
@@ -1571,6 +1639,10 @@ async function startServer(): Promise<void> {
       sqlHydrated,
       usersCount: usersMap.size,
       requestsCount: requestsMap.size,
+      ordersCount: ordersMap.size,
+      supportMessagesCount: supportMessagesList.length,
+      appContentSaved: Boolean(appContent),
+      adminClaimed: Boolean((process.env.ADMIN_PASSCODE || '').trim() || readAdminAuthStore()),
       serverNow: Date.now(),
     });
   });
@@ -2049,8 +2121,22 @@ async function startServer(): Promise<void> {
         res.status(404).json({ ok: false, error: 'Order not found.' });
         return;
       }
-      if (order.status === 'paid' && order.credited) {
-        res.json({ ok: true, alreadyPaid: true, order: publicOrder(order, true) });
+      let alreadyApprovedReq = false;
+      for (const r of requestsMap.values()) {
+        if (r.orderId === order.orderId && r.type === 'deposit' && r.status === 'approved') {
+          alreadyApprovedReq = true;
+          break;
+        }
+      }
+
+      if (order.status === 'paid' && (order.credited || alreadyApprovedReq)) {
+        const existingOwner = findUserById(order.userId);
+        res.json({
+          ok: true,
+          alreadyPaid: true,
+          order: publicOrder(order, true),
+          user: existingOwner ? publicUser(existingOwner) : undefined,
+        });
         return;
       }
       if (order.status === 'rejected' || order.status === 'cancelled') {
@@ -2062,16 +2148,44 @@ async function startServer(): Promise<void> {
       }
 
       const now = Date.now();
+      const wasCredited = Boolean(order.credited || alreadyApprovedReq);
       order.status = 'paid';
       order.credited = true;
-      order.paidAt = now;
+      order.paidAt = order.paidAt || now;
       order.updatedAt = now;
       order.approvalSource = 'admin';
+      // Synchronously sync any matching pending deposit request before awaiting so concurrent /resolve cannot double-credit
+      let matchedReq: StoredRequestItem | null = null;
+      for (const r of requestsMap.values()) {
+        if (r.orderId === order.orderId && r.type === 'deposit' && r.status === 'pending') {
+          r.status = 'approved';
+          matchedReq = r;
+          break;
+        }
+      }
+      const creditAmount = matchedReq ? matchedReq.amount : order.amount;
+      let updatedOwner: StoredUser | null = findUserById(matchedReq?.userId || order.userId) || null;
+      if (!wasCredited && creditAmount > 0) {
+        updatedOwner = await ensureAndCreditUserWallet(
+          matchedReq?.userId || order.userId,
+          creditAmount
+        );
+      }
       await upsertOrderSql(order);
       saveOrders();
+      if (matchedReq) {
+        await upsertRequestSql(matchedReq);
+        saveRequests();
+      }
       emitOrderUpdate(order);
 
-      res.json({ ok: true, order: publicOrder(order, true), serverNow: now });
+      res.json({
+        ok: true,
+        order: publicOrder(order, true),
+        user: updatedOwner ? publicUser(updatedOwner) : undefined,
+        request: matchedReq || undefined,
+        serverNow: now,
+      });
     } catch (err) {
       console.error('[Approve Order Error]', err);
       res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
@@ -2098,8 +2212,20 @@ async function startServer(): Promise<void> {
 
       order.status = 'rejected';
       order.updatedAt = Date.now();
+      let matchedReq: StoredRequestItem | null = null;
+      for (const r of requestsMap.values()) {
+        if (r.orderId === order.orderId && r.type === 'deposit' && r.status === 'pending') {
+          r.status = 'rejected';
+          matchedReq = r;
+          break;
+        }
+      }
       await upsertOrderSql(order);
       saveOrders();
+      if (matchedReq) {
+        await upsertRequestSql(matchedReq);
+        saveRequests();
+      }
       emitOrderUpdate(order);
 
       res.json({ ok: true, order: publicOrder(order, true), serverNow: Date.now() });
@@ -2153,14 +2279,40 @@ async function startServer(): Promise<void> {
           return;
         }
         const now = Date.now();
+        let alreadyApprovedReq = false;
+        for (const r of requestsMap.values()) {
+          if (r.orderId === order.orderId && r.type === 'deposit' && r.status === 'approved') {
+            alreadyApprovedReq = true;
+            break;
+          }
+        }
+        const wasCredited = Boolean(order.credited || alreadyApprovedReq);
         order.status = 'paid';
         order.credited = true;
-        order.paidAt = now;
+        order.paidAt = order.paidAt || now;
         order.updatedAt = now;
         order.approvalSource = 'webhook';
         if (providerRef) order.providerRef = providerRef;
+        let matchedReq: StoredRequestItem | null = null;
+        for (const r of requestsMap.values()) {
+          if (r.orderId === order.orderId && r.type === 'deposit' && r.status === 'pending') {
+            r.status = 'approved';
+            matchedReq = r;
+            break;
+          }
+        }
+        if (!wasCredited) {
+          await ensureAndCreditUserWallet(
+            matchedReq?.userId || order.userId,
+            matchedReq ? matchedReq.amount : order.amount
+          );
+        }
         await upsertOrderSql(order);
         saveOrders();
+        if (matchedReq) {
+          await upsertRequestSql(matchedReq);
+          saveRequests();
+        }
         emitOrderUpdate(order);
         res.json({ ok: true, orderId, status: 'paid' });
         return;
@@ -2170,8 +2322,20 @@ async function startServer(): Promise<void> {
         order.status = statusRaw === 'expired' ? 'expired' : 'rejected';
         order.updatedAt = Date.now();
         if (providerRef) order.providerRef = providerRef;
+        let matchedReq: StoredRequestItem | null = null;
+        for (const r of requestsMap.values()) {
+          if (r.orderId === order.orderId && r.type === 'deposit' && r.status === 'pending') {
+            r.status = 'rejected';
+            matchedReq = r;
+            break;
+          }
+        }
         await upsertOrderSql(order);
         saveOrders();
+        if (matchedReq) {
+          await upsertRequestSql(matchedReq);
+          saveRequests();
+        }
         emitOrderUpdate(order);
         res.json({ ok: true, orderId, status: order.status });
         return;
@@ -2683,20 +2847,50 @@ async function startServer(): Promise<void> {
       }
 
       const cleanAmount = Number(amount.toFixed(2));
+      const matchedOwner = findUserById(userId);
+      const canonicalUserId = matchedOwner ? matchedOwner.id : userId;
+      if (type === 'deposit' && siteControls && siteControls.allowDeposits === false) {
+        res.status(403).json({
+          ok: false,
+          error: 'Deposits are temporarily paused by Admin. Please check back soon.',
+        });
+        return;
+      }
+      if (type === 'deposit' && matchedOwner && matchedOwner.status === 'banned') {
+        res.status(403).json({
+          ok: false,
+          error: matchedOwner.banReason || 'Account restricted. Please contact Live Support.',
+        });
+        return;
+      }
       let updatedWalletBalance: number | undefined;
       if (type === 'withdraw') {
+        if (siteControls && siteControls.allowWithdrawals === false) {
+          res.status(403).json({
+            ok: false,
+            error: 'Withdrawals are temporarily paused by Admin.',
+          });
+          return;
+        }
         const sessionUserId = extractUserSessionUserId(req);
         if (!sessionUserId) {
           res.status(401).json({ ok: false, error: 'Please sign in again before submitting a withdrawal.' });
           return;
         }
-        if (sessionUserId !== userId) {
+        if (sessionUserId.toLowerCase() !== canonicalUserId.toLowerCase()) {
           res.status(403).json({ ok: false, error: 'Withdrawal request must match your signed-in account.' });
           return;
         }
-        const owner = usersMap.get(userId);
+        const owner = findUserById(sessionUserId);
         if (!owner) {
           res.status(404).json({ ok: false, error: 'User account not found.' });
+          return;
+        }
+        if (owner.status === 'banned') {
+          res.status(403).json({
+            ok: false,
+            error: owner.banReason || 'Account restricted. Please contact Live Support.',
+          });
           return;
         }
         if (owner.walletBalance + 0.001 < cleanAmount) {
@@ -2713,7 +2907,7 @@ async function startServer(): Promise<void> {
       const item: StoredRequestItem = {
         id,
         orderId: sanitizeText(req.body?.orderId, 80) || undefined,
-        userId,
+        userId: canonicalUserId,
         type,
         amount: cleanAmount,
         method: sanitizeText(req.body?.method, 100) || 'DuitNow QR',
@@ -2999,16 +3193,38 @@ async function startServer(): Promise<void> {
         const id = sanitizeText(item?.id, 40);
         if (!USER_ID_REGEX.test(id)) continue;
         if (usersMap.has(id)) {
-          // If existing server user is an empty stub (no email/balance/plan) and import has richer cloud data, enrich it
+          // Enrich missing/empty/zero fields on existing server user with richer cloud/restored data (never wipe real server values)
           const existing = usersMap.get(id)!;
+          const incName = sanitizeText(item?.fullName, 120);
+          const incEmail = sanitizeText(item?.email, 160);
+          const incPhone = sanitizeText(item?.phone, 40);
           const incBal = Math.max(0, Number(item?.walletBalance) || 0);
           const incEarn = Math.max(0, Number(item?.totalEarnings) || 0);
           const incPlan = sanitizeText(item?.activePlanId, 64) || null;
-          const incEmail = sanitizeText(item?.email, 160);
           const incBound = Array.isArray(item?.boundAccounts) ? item.boundAccounts.slice(0, 10) : [];
+          const incFundPass = sanitizeText(item?.fundPassword, 64);
+          const incAvatar = sanitizeText(item?.avatarLogo, 512);
+          const incRef = sanitizeText(item?.referralCode, 64);
+          const incRealName = sanitizeText(item?.realName, 120);
+          const incValidRefs = Math.max(0, Math.floor(Number(item?.validReferralsCount) || 0));
+          const incTeamSize = Math.max(0, Math.floor(Number(item?.teamSizeCount) || 0));
+          const incMgmtRole = sanitizeText(item?.managementRole, 120) || null;
+          const incSpinCredits = Math.max(0, Math.floor(Number(item?.spinCredits) || 0));
+          const incTotalSpins = Math.max(0, Math.floor(Number(item?.totalSpinsUsed) || 0));
+          const incClaimedSpins = Array.isArray(item?.paidSpinPlanIdsClaimed)
+            ? item.paidSpinPlanIdsClaimed.slice(0, 20)
+            : [];
           let enriched = false;
+          if ((!existing.fullName || existing.fullName === 'Member' || existing.fullName === id) && incName && incName !== 'Member') {
+            existing.fullName = incName;
+            enriched = true;
+          }
           if (!existing.email && incEmail) {
             existing.email = incEmail;
+            enriched = true;
+          }
+          if ((!existing.phone || existing.phone === '+60') && incPhone && incPhone !== '+60') {
+            existing.phone = incPhone;
             enriched = true;
           }
           if (existing.walletBalance === 0 && incBal > 0) {
@@ -3025,6 +3241,59 @@ async function startServer(): Promise<void> {
           }
           if ((!existing.boundAccounts || existing.boundAccounts.length === 0) && incBound.length > 0) {
             existing.boundAccounts = incBound;
+            enriched = true;
+          }
+          if (!existing.fundPassword && incFundPass) {
+            existing.fundPassword = incFundPass;
+            enriched = true;
+          }
+          if (!existing.avatarLogo && incAvatar) {
+            existing.avatarLogo = incAvatar;
+            enriched = true;
+          }
+          if (!existing.referralCode && incRef) {
+            existing.referralCode = incRef;
+            enriched = true;
+          }
+          if (!existing.realName && incRealName) {
+            existing.realName = incRealName;
+            enriched = true;
+          }
+          if (!existing.realNameVerified && item?.realNameVerified === true) {
+            existing.realNameVerified = true;
+            enriched = true;
+          }
+          if ((existing.validReferralsCount || 0) < incValidRefs) {
+            existing.validReferralsCount = incValidRefs;
+            enriched = true;
+          }
+          if ((existing.teamSizeCount || 0) < incTeamSize) {
+            existing.teamSizeCount = incTeamSize;
+            enriched = true;
+          }
+          if (!existing.managementRole && incMgmtRole) {
+            existing.managementRole = incMgmtRole;
+            enriched = true;
+          }
+          if ((existing.spinCredits || 0) === 0 && incSpinCredits > 0) {
+            existing.spinCredits = incSpinCredits;
+            enriched = true;
+          }
+          if ((existing.totalSpinsUsed || 0) < incTotalSpins) {
+            existing.totalSpinsUsed = incTotalSpins;
+            enriched = true;
+          }
+          if ((!existing.paidSpinPlanIdsClaimed || existing.paidSpinPlanIdsClaimed.length === 0) && incClaimedSpins.length > 0) {
+            existing.paidSpinPlanIdsClaimed = incClaimedSpins;
+            enriched = true;
+          }
+          if (!existing.freeTaskUsed && item?.freeTaskUsed === true) {
+            existing.freeTaskUsed = true;
+            enriched = true;
+          }
+          if (existing.status !== 'banned' && item?.status === 'banned') {
+            existing.status = 'banned';
+            existing.banReason = sanitizeText(item?.banReason, 240) || existing.banReason;
             enriched = true;
           }
           if (enriched) {
@@ -3053,7 +3322,10 @@ async function startServer(): Promise<void> {
           status: item?.status === 'banned' ? 'banned' : 'active',
           banReason: sanitizeText(item?.banReason, 240) || undefined,
           createdAt: sanitizeText(item?.createdAt, 64) || 'Imported',
-          registeredAtMs: now,
+          registeredAtMs:
+            typeof item?.registeredAtMs === 'number' && Number.isFinite(item.registeredAtMs) && item.registeredAtMs > 0
+              ? Math.floor(item.registeredAtMs)
+              : now,
           updatedAtMs: now,
           passwordSalt: salt,
           passwordHash: hash,
@@ -3069,6 +3341,9 @@ async function startServer(): Promise<void> {
           freeTaskUsed: Boolean(item?.freeTaskUsed),
           realName: sanitizeText(item?.realName, 120) || undefined,
           realNameVerified: Boolean(item?.realNameVerified),
+          validReferralsCount: Math.max(0, Math.floor(Number(item?.validReferralsCount) || 0)),
+          teamSizeCount: Math.max(0, Math.floor(Number(item?.teamSizeCount) || 0)),
+          managementRole: sanitizeText(item?.managementRole, 120) || null,
         };
         usersMap.set(id, stored);
         newUsers.push(stored);
@@ -3084,7 +3359,38 @@ async function startServer(): Promise<void> {
         const id = sanitizeText(r?.id, 80);
         const userId = sanitizeText(r?.userId, 40);
         const amount = Number(r?.amount);
-        if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId) || requestsMap.has(id)) continue;
+        if (!ORDER_ID_REGEX.test(id) || !USER_ID_REGEX.test(userId)) continue;
+        if (requestsMap.has(id)) {
+          const existingReq = requestsMap.get(id)!;
+          let reqChanged = false;
+          const incStatus = r?.status === 'approved' || r?.status === 'rejected' ? r.status : 'pending';
+          if (existingReq.status === 'pending' && incStatus !== 'pending') {
+            existingReq.status = incStatus;
+            reqChanged = true;
+          }
+          if (!existingReq.orderId && typeof r?.orderId === 'string') {
+            existingReq.orderId = sanitizeText(r.orderId, 80) || undefined;
+            reqChanged = true;
+          }
+          if (!existingReq.dateKey && typeof r?.dateKey === 'string') {
+            existingReq.dateKey = sanitizeText(r.dateKey, 20) || undefined;
+            reqChanged = true;
+          }
+          if (!existingReq.reference && typeof r?.reference === 'string') {
+            existingReq.reference = sanitizeText(r.reference, 200) || undefined;
+            reqChanged = true;
+          }
+          if (!existingReq.receiptImage && isValidReceiptImage(r?.receiptImage)) {
+            existingReq.receiptImage = r.receiptImage;
+            reqChanged = true;
+          }
+          if (!existingReq.date && typeof r?.date === 'string') {
+            existingReq.date = sanitizeText(r.date, 64);
+            reqChanged = true;
+          }
+          if (reqChanged) newReqs.push(existingReq);
+          continue;
+        }
         if (!Number.isFinite(amount) || amount <= 0) continue;
         const reqItem: StoredRequestItem = {
           id,
@@ -3098,7 +3404,10 @@ async function startServer(): Promise<void> {
           dateKey: sanitizeText(r?.dateKey, 20) || undefined,
           reference: sanitizeText(r?.reference, 200) || undefined,
           receiptImage: isValidReceiptImage(r?.receiptImage) ? r.receiptImage : undefined,
-          createdAtMs: Date.now(),
+          createdAtMs:
+            typeof r?.createdAtMs === 'number' && Number.isFinite(r.createdAtMs) && r.createdAtMs > 0
+              ? Math.floor(r.createdAtMs)
+              : Date.now(),
         };
         requestsMap.set(id, reqItem);
         newReqs.push(reqItem);
@@ -3328,27 +3637,58 @@ async function startServer(): Promise<void> {
         return;
       }
       if (item.status !== 'pending') {
-        res.json({ ok: true, request: item });
+        const existingOwner = findUserById(item.userId);
+        res.json({
+          ok: true,
+          request: item,
+          user: existingOwner ? publicUser(existingOwner) : undefined,
+        });
         return;
       }
+
+      const now = Date.now();
+      const linkedOrder =
+        item.type === 'deposit' && item.orderId ? ordersMap.get(item.orderId) : undefined;
+      const alreadyCreditedByOrder = Boolean(linkedOrder && linkedOrder.credited);
+
+      // Update status synchronously before any await so concurrent calls cannot double-credit
       item.status = status;
+      let updatedUser: StoredUser | null = findUserById(item.userId) || null;
+
+      if (item.type === 'deposit' && status === 'approved') {
+        if (!alreadyCreditedByOrder) {
+          updatedUser = await ensureAndCreditUserWallet(item.userId, item.amount);
+        }
+        if (linkedOrder && linkedOrder.status !== 'rejected' && linkedOrder.status !== 'cancelled') {
+          linkedOrder.status = 'paid';
+          linkedOrder.credited = true;
+          linkedOrder.paidAt = linkedOrder.paidAt || now;
+          linkedOrder.updatedAt = now;
+          linkedOrder.approvalSource = 'admin';
+          await upsertOrderSql(linkedOrder);
+          saveOrders();
+          emitOrderUpdate(linkedOrder);
+        }
+      } else if (item.type === 'deposit' && status === 'rejected') {
+        if (linkedOrder && linkedOrder.status !== 'paid') {
+          linkedOrder.status = 'rejected';
+          linkedOrder.updatedAt = now;
+          await upsertOrderSql(linkedOrder);
+          saveOrders();
+          emitOrderUpdate(linkedOrder);
+        }
+      } else if (item.type === 'withdraw' && status === 'rejected') {
+        updatedUser = await ensureAndCreditUserWallet(item.userId, item.amount);
+      }
+
       await upsertRequestSql(item);
       saveRequests();
-      const u = usersMap.get(item.userId);
-      if (u) {
-        if (item.type === 'deposit' && status === 'approved') {
-          u.walletBalance = Number((u.walletBalance + item.amount).toFixed(2));
-          u.updatedAtMs = Date.now();
-          await upsertMemberSql(u);
-          saveUsers();
-        } else if (item.type === 'withdraw' && status === 'rejected') {
-          u.walletBalance = Number((u.walletBalance + item.amount).toFixed(2));
-          u.updatedAtMs = Date.now();
-          await upsertMemberSql(u);
-          saveUsers();
-        }
-      }
-      res.json({ ok: true, request: item });
+
+      res.json({
+        ok: true,
+        request: item,
+        user: updatedUser ? publicUser(updatedUser) : undefined,
+      });
     } catch (err) {
       console.error('[Admin Resolve Request Error]', err);
       res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });

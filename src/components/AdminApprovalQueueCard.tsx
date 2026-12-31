@@ -212,9 +212,9 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
         </div>
       </div>
 
-      {!serverUnlocked && !cloudSynced && counts.pending > 0 && (
+      {!serverUnlocked && counts.pending > 0 && (
         <div className="bg-[#fef2f2] border border-[#fca5a5] rounded-xl px-3 py-2 text-[11px] font-bold text-[#991b1b]">
-          Connect Google Cloud Sync or unlock Server Admin in Cloud &amp; Server Sync so approvals save permanently and update user phones.
+          Unlock Server Admin inside Cloud &amp; Server Sync first so approvals add deposit RM permanently to Cloud SQL and update user phones.
         </div>
       )}
 

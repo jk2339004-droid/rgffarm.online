@@ -200,6 +200,9 @@ interface AdminPanelProps {
   onSaveSiteControls?: (nextCfg?: SiteConfig, silent?: boolean) => void;
   siteControlsSaving?: boolean;
   siteControlsSyncedAt?: string | null;
+  onSaveCmsContent?: (nextCfg?: SiteConfig, silent?: boolean) => Promise<boolean> | void;
+  cmsSaving?: boolean;
+  cmsSyncedAt?: string | null;
   onAdminRestoreLegacyBalance?: (userId: string) => void;
   onAdminLogout?: () => void;
   onUpdateServerAdminPassword?: (
@@ -282,6 +285,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onSaveSiteControls,
   siteControlsSaving = false,
   siteControlsSyncedAt = null,
+  onSaveCmsContent,
+  cmsSaving = false,
+  cmsSyncedAt = null,
   onAdminRestoreLegacyBalance,
   onAdminLogout,
   onUpdateServerAdminPassword,
@@ -1426,6 +1432,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           )}
 
+        {activeTab !== 'sync' && !merchantAdminToken && (
+          <div className="mb-3 rounded-2xl border border-[#f59e0b] bg-[#fffbeb] px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs text-[#78350f]">
+              <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
+              <span>
+                <strong className="font-extrabold">Cloud SQL Save Ready:</strong>{' '}
+                Unlock once to save all <strong>{managedUsers.length}</strong> users, deposits, withdrawals &amp; chats permanently for ALL devices (without Firebase).
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleTabSelect('sync')}
+              className="px-3 py-1.5 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span>Open &amp; Save to Cloud SQL</span>
+            </button>
+          </div>
+        )}
+
         {/* ==================== TAB 1: ANALYTICS & LIVE DASHBOARD ==================== */}
         {activeTab === 'analytics' && (
           <AdminAnalyticsDashboard
@@ -1731,7 +1757,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       : serverAuthState.claimed && merchantAdminToken
                       ? 'Cloud SQL Password Active'
                       : serverAuthState.claimed
-                      ? 'Set on Server (Unlock to Change)'
+                      ? 'Set on Server — Enter Current Password'
                       : 'Not Set on Server Yet — Set Below'}
                   </span>
                 </div>
@@ -1840,7 +1866,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             setCurrAdminPassInput('');
                             setNewAdminPassInput('');
                             setConfirmAdminPassInput('');
-                            setServerAuthState((prev) => ({ ...prev, claimed: true }));
+                            setServerAuthState((prev) => ({
+                              ...prev,
+                              checked: true,
+                              reachable: true,
+                              claimed: true
+                            }));
+                          } else if (
+                            res.message.toLowerCase().includes('already set on server')
+                          ) {
+                            setServerAuthState((prev) => ({
+                              ...prev,
+                              checked: true,
+                              reachable: true,
+                              claimed: true
+                            }));
                           }
                         } finally {
                           setAdminPassBusy(false);
@@ -4341,6 +4381,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <AdminCloudUsersBar
               managedUsers={managedUsers}
               requests={requests}
+              supportMessages={supportMessages}
               tiers={tiers}
               merchantAdminToken={merchantAdminToken}
               serverUserCount={serverUserCount}
@@ -4353,6 +4394,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               onRestoreCloudData={(members, cloudReqs, cloudMessages) =>
                 onRestoreCloudData?.(members, cloudReqs, cloudMessages)
               }
+              onServerTokenObtained={(tok) => {
+                setMerchantAdminToken(tok);
+                try {
+                  sessionStorage.setItem('rgf_admin_server_token_v1', tok);
+                } catch {
+                  // ignore storage errors
+                }
+              }}
               showToast={showToast}
             />
             <MerchantServerCard
@@ -5879,11 +5928,73 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         })()}
 
         {/* ==================== TAB 5: FRONTEND CMS ==================== */}
-        {activeTab === 'cms' && (
+        {activeTab === 'cms' && (() => {
+          const normalizeGroupLink = (raw?: string): string => {
+            const trimmed = (raw || '').trim();
+            if (!trimmed) return '';
+            if (/^https?:\/\//i.test(trimmed)) return trimmed;
+            if (/^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(trimmed)) {
+              return `https://${trimmed}`;
+            }
+            return trimmed;
+          };
+
+          const handleExplicitSaveCms = async () => {
+            const cleanWa = normalizeGroupLink(siteConfig.whatsappGroupUrl);
+            const cleanTg = normalizeGroupLink(siteConfig.telegramGroupUrl);
+            const nextCfg: SiteConfig = {
+              ...siteConfig,
+              whatsappGroupUrl: cleanWa,
+              telegramGroupUrl: cleanTg
+            };
+            setSiteConfig(nextCfg);
+            if (cleanWa && !sanitizeHttpUrl(cleanWa)) {
+              showToast('Please enter a valid WhatsApp Group URL (starting with https://)');
+              return;
+            }
+            if (cleanTg && !sanitizeHttpUrl(cleanTg)) {
+              showToast('Please enter a valid Telegram Group URL (starting with https://)');
+              return;
+            }
+            await onSaveCmsContent?.(nextCfg, false);
+          };
+
+          return (
           <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-4">
-            <h2 className="text-sm font-extrabold text-[#132a1c] border-b border-[#e4ece6] pb-2.5">
-              Frontend Text, Branding, Hero &amp; Support CMS
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#e4ece6] pb-3">
+              <div>
+                <h2 className="text-sm font-extrabold text-[#132a1c]">
+                  Frontend Text, Branding, Hero &amp; Community Links
+                </h2>
+                <p className="text-[11px] text-[#5c7264] mt-0.5">
+                  {merchantAdminToken
+                    ? cmsSyncedAt
+                      ? `Saved permanently to Cloud SQL · ${cmsSyncedAt}`
+                      : 'Server connected — click Save below anytime to push changes immediately'
+                    : 'Unlock Server Admin in Cloud & Server Sync to save permanently to Cloud SQL'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {!merchantAdminToken && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('sync')}
+                    className="px-3 py-2 rounded-xl bg-[#fef3c7] hover:bg-[#fde68a] border border-[#f59e0b] text-[#92400e] font-extrabold text-[11px]"
+                  >
+                    Unlock Server Admin
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={cmsSaving}
+                  onClick={() => void handleExplicitSaveCms()}
+                  className="px-3.5 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] border-b-2 border-[#052e16] text-white font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition disabled:opacity-60"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{cmsSaving ? 'Saving...' : 'Save CMS & Links'}</span>
+                </button>
+              </div>
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               {(
@@ -6305,6 +6416,42 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
+              {/* Save WhatsApp, Telegram & Banner Action Bar */}
+              <div className="rounded-2xl border border-[#b7dcc5] bg-[#eefbf2] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="text-[11px]">
+                  <p className="font-extrabold text-[#14532d]">
+                    Publish WhatsApp &amp; Telegram Links to All Users
+                  </p>
+                  <p className="text-[#3f5949] mt-0.5">
+                    {merchantAdminToken
+                      ? cmsSyncedAt
+                        ? `Last saved to Cloud SQL at ${cmsSyncedAt}. Users see updated links within seconds.`
+                        : 'Ready — tap Save Links so every user device loads the new WhatsApp / Telegram link.'
+                      : 'Unlock Server Admin first so WhatsApp & Telegram links save permanently to Cloud SQL.'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {!merchantAdminToken && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('sync')}
+                      className="px-3 py-2 rounded-xl bg-white border border-[#f59e0b] text-[#92400e] font-extrabold text-[11px]"
+                    >
+                      Unlock Server
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={cmsSaving}
+                    onClick={() => void handleExplicitSaveCms()}
+                    className="px-4 py-2.5 rounded-xl bg-[#16a34a] hover:bg-[#15803d] border-b-[3px] border-[#052e16] active:translate-y-[1px] active:border-b text-white font-extrabold text-xs inline-flex items-center justify-center gap-1.5 shadow-xs transition disabled:opacity-60"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{cmsSaving ? 'Saving Links...' : 'Save WhatsApp & Community Links'}</span>
+                  </button>
+                </div>
+              </div>
+
               {/* Live Preview */}
               <div className="rounded-2xl border border-dashed border-[#b7d3be] bg-[#f7f9f5] p-3 space-y-2">
                 <p className="text-[10.5px] font-extrabold text-[#3f5949] uppercase tracking-wider">
@@ -6314,7 +6461,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
           </div>
-        )}
+          );
+        })()}
       </main>
       </div>
 
