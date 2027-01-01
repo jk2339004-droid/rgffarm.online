@@ -436,7 +436,7 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
         });
         setLastCheckedLabel(`Checked ${now}`);
       }
-    }, 15000);
+    }, 25000);
     return () => window.clearInterval(pollId);
   }, [paymentPhase, orderId, applyServerOrderState]);
 

@@ -146,18 +146,39 @@ const MAX_RECEIPT_LEN = 800_000;
 let schemaReady = false;
 const kvCache = new Map<string, { value: unknown; exp: number }>();
 const KV_CACHE_TTL_MS: Record<string, number> = {
-  site_controls: 30_000,
-  app_content: 60_000,
-  admin_auth: 60_000,
-  admin_sessions: 30_000,
-  user_sessions: 30_000,
-  user_daily_progress: 15_000,
+  site_controls: 180_000,
+  app_content: 300_000,
+  admin_auth: 300_000,
+  admin_sessions: 120_000,
+  user_sessions: 120_000,
+  user_daily_progress: 30_000,
 };
 let healthCache: { payload: Record<string, unknown>; exp: number } | null = null;
 let adminUsersCache: { payload: Record<string, unknown>; exp: number } | null = null;
 function invalidateAdminUsersCache() {
   adminUsersCache = null;
   healthCache = null;
+}
+
+interface EdgeCacheLike {
+  match(req: Request): Promise<Response | undefined>;
+  put(req: Request, res: Response): Promise<void>;
+  delete(req: Request): Promise<boolean>;
+}
+
+function getEdgeCache(): EdgeCacheLike | null {
+  const c = (globalThis as unknown as { caches?: { default?: EdgeCacheLike } }).caches?.default;
+  return c && typeof c.match === 'function' ? c : null;
+}
+
+async function purgeEdgeCachePath(origin: string, targetPath: string): Promise<void> {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    await cache.delete(new Request(`${origin}${targetPath}`, { method: 'GET' }));
+  } catch {
+    // ignore edge cache delete errors
+  }
 }
 
 function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -353,6 +374,14 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
 
 async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) return;
+  // Fast single-row check avoids running 11 DDL statements on every Worker cold start once tables exist.
+  try {
+    await db.prepare('SELECT 1 FROM rgf_app_store LIMIT 1').first();
+    schemaReady = true;
+    return;
+  } catch {
+    // Table missing — fall through and initialize schema + indexes
+  }
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS rgf_members (
       id TEXT PRIMARY KEY,
@@ -845,6 +874,12 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   try {
     // ---------------- Health ----------------
     if (method === 'GET' && path === '/api/health') {
+      const edgeCache = getEdgeCache();
+      const healthCacheReq = new Request(`${url.origin}/api/health`, { method: 'GET' });
+      if (edgeCache) {
+        const hit = await edgeCache.match(healthCacheReq);
+        if (hit) return hit;
+      }
       if (healthCache && healthCache.exp > Date.now()) {
         return json({ ...healthCache.payload, serverNow: Date.now(), cached: true });
       }
@@ -869,8 +904,20 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         appContentSaved: Boolean(content),
         adminClaimed: Boolean((env.ADMIN_PASSCODE || '').trim() || adminAuth),
       };
-      healthCache = { payload, exp: Date.now() + 30_000 };
-      return json({ ...payload, serverNow: Date.now() });
+      healthCache = { payload, exp: Date.now() + 120_000 };
+      const resp = json(
+        { ...payload, serverNow: Date.now() },
+        200,
+        { 'Cache-Control': 'public, max-age=30, s-maxage=60' }
+      );
+      if (edgeCache) {
+        try {
+          await edgeCache.put(healthCacheReq, resp.clone());
+        } catch {
+          // ignore cache put errors
+        }
+      }
+      return resp;
     }
 
     if (method === 'GET' && path === '/api/payments/health') {
@@ -975,12 +1022,26 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     // ---------------- Site Controls & App Content ----------------
     if (method === 'GET' && path === '/api/site/controls') {
+      const edgeCache = getEdgeCache();
+      const cacheReq = new Request(`${url.origin}/api/site/controls`, { method: 'GET' });
+      if (edgeCache) {
+        const hit = await edgeCache.match(cacheReq);
+        if (hit) return hit;
+      }
       const controls = await getKv<Record<string, unknown>>(db, 'site_controls');
-      return json(
+      const resp = json(
         { ok: true, controls: controls || null },
         200,
-        { 'Cache-Control': 'public, max-age=15, s-maxage=30' }
+        { 'Cache-Control': 'public, max-age=60, s-maxage=180, stale-while-revalidate=300' }
       );
+      if (edgeCache) {
+        try {
+          await edgeCache.put(cacheReq, resp.clone());
+        } catch {
+          // ignore cache put errors
+        }
+      }
+      return resp;
     }
 
     if (method === 'PUT' && path === '/api/admin/site/controls') {
@@ -991,16 +1052,31 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const prev = (await getKv<Record<string, unknown>>(db, 'site_controls')) || {};
       const next = { ...prev, ...body, updatedAtMs: Date.now() };
       await setKv(db, 'site_controls', next);
+      await purgeEdgeCachePath(url.origin, '/api/site/controls');
       return json({ ok: true, controls: next });
     }
 
     if (method === 'GET' && path === '/api/app/content') {
+      const edgeCache = getEdgeCache();
+      const cacheReq = new Request(`${url.origin}/api/app/content`, { method: 'GET' });
+      if (edgeCache) {
+        const hit = await edgeCache.match(cacheReq);
+        if (hit) return hit;
+      }
       const content = await getKv<Record<string, unknown>>(db, 'app_content');
-      return json(
+      const resp = json(
         { ok: true, content: content || null },
         200,
-        { 'Cache-Control': 'public, max-age=15, s-maxage=30' }
+        { 'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600' }
       );
+      if (edgeCache) {
+        try {
+          await edgeCache.put(cacheReq, resp.clone());
+        } catch {
+          // ignore cache put errors
+        }
+      }
+      return resp;
     }
 
     if (method === 'GET' && path === '/api/admin/app/content') {
@@ -1030,6 +1106,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         updatedAtMs: Date.now(),
       };
       await setKv(db, 'app_content', next);
+      await Promise.all([
+        purgeEdgeCachePath(url.origin, '/api/app/content'),
+        purgeEdgeCachePath(url.origin, '/api/health'),
+      ]);
       return json({ ok: true, content: next });
     }
 
@@ -1701,6 +1781,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       content.moderatorApplications = [newApp, ...list.filter((a) => String(a?.id || '') !== newApp.id)].slice(0, 500);
       content.updatedAtMs = Date.now();
       await setKv(db, 'app_content', content);
+      await purgeEdgeCachePath(url.origin, '/api/app/content');
       return json({ ok: true, application: newApp }, 201);
     }
 
@@ -1719,7 +1800,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         summary: buildUsersSummary(users),
         requests,
       };
-      adminUsersCache = { payload, exp: Date.now() + 10_000 };
+      adminUsersCache = { payload, exp: Date.now() + 45_000 };
       return json({ ...payload, serverNow: Date.now() });
     }
 
@@ -2167,6 +2248,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       kvCache.clear();
       invalidateAdminUsersCache();
+      await Promise.all([
+        purgeEdgeCachePath(url.origin, '/api/site/controls'),
+        purgeEdgeCachePath(url.origin, '/api/app/content'),
+        purgeEdgeCachePath(url.origin, '/api/health'),
+      ]);
 
       const totalUsers = Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
 
