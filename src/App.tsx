@@ -80,6 +80,7 @@ import {
   changeMerchantAdminPassword,
   claimMerchantAdminPassword,
   fetchMerchantAdminStatus,
+  getLastMerchantAdminStatusError,
   loginMerchantAdmin,
   logoutMerchantAdmin
 } from './utils/merchantApi';
@@ -1273,10 +1274,13 @@ export default function App() {
       const st = await fetchMerchantAdminStatus(activeToken);
       if (!st) {
         if (!silent) {
+          const errInfo = getLastMerchantAdminStatusError();
           showToast(
             typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
               ? 'Offline Preview Link: Open the live server Admin URL to push controls to Cloud SQL.'
-              : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Push the latest build to GitHub & bind D1 "rgffarm-db" as "DB".`
+              : errInfo?.error && !errInfo.isHtml
+              ? errInfo.error
+              : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check Cloudflare D1 binding "DB" (rgffarm-db).`
           );
         }
         return;
@@ -1348,7 +1352,9 @@ export default function App() {
       }));
     };
     void pullControls();
-    const id = window.setInterval(() => void pullControls(), 30_000);
+    const id = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) void pullControls();
+    }, 120_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
@@ -1367,10 +1373,13 @@ export default function App() {
       const st = await fetchMerchantAdminStatus(activeToken);
       if (!st) {
         if (!silent) {
+          const errInfo = getLastMerchantAdminStatusError();
           showToast(
             typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
               ? 'Offline Preview Link: Open the live server Admin URL so WhatsApp & CMS links save to Cloud SQL.'
-              : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Push the latest build to GitHub & bind D1 "rgffarm-db" as "DB".`
+              : errInfo?.error && !errInfo.isHtml
+              ? errInfo.error
+              : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check Cloudflare D1 binding "DB" (rgffarm-db).`
           );
         }
         return false;
@@ -1462,7 +1471,9 @@ export default function App() {
       }
     };
     void pullContent();
-    const id = window.setInterval(() => void pullContent(), 15_000);
+    const id = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) void pullContent();
+    }, 120_000);
     const onFocus = () => {
       if (typeof document === 'undefined' || !document.hidden) {
         void pullContent();
@@ -1988,8 +1999,12 @@ export default function App() {
     };
 
     void pullMyAccount();
-    const id = window.setInterval(() => void pullMyAccount(), 10_000);
-    const onFocus = () => void pullMyAccount();
+    const id = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) void pullMyAccount();
+    }, 45_000);
+    const onFocus = () => {
+      if (typeof document === 'undefined' || !document.hidden) void pullMyAccount();
+    };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
@@ -2648,7 +2663,9 @@ export default function App() {
       }
     };
     void poll();
-    const id = window.setInterval(() => void poll(), 8000);
+    const id = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) void poll();
+    }, 30_000);
     return () => {
       active = false;
       window.clearInterval(id);
@@ -2666,7 +2683,9 @@ export default function App() {
       }
     };
     void poll();
-    const id = window.setInterval(() => void poll(), 8000);
+    const id = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) void poll();
+    }, 30_000);
     return () => {
       active = false;
       window.clearInterval(id);
@@ -4672,10 +4691,13 @@ export default function App() {
       const st = await fetchMerchantAdminStatus(activeTok);
       if (!st) {
         setServerStatusInfo((prev) => ({ ...prev, checked: true, reachable: false }));
+        const errInfo = getLastMerchantAdminStatusError();
         showToast(
           typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
             ? 'Offline Preview Link: Cannot add client RM from this static preview link. Open the live server Admin URL.'
-            : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Push the latest build to GitHub & bind D1 "rgffarm-db" as "DB".`
+            : errInfo?.error && !errInfo.isHtml
+            ? errInfo.error
+            : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check Cloudflare D1 binding "DB" (rgffarm-db).`
         );
         return;
       }
@@ -4809,10 +4831,13 @@ export default function App() {
       const st = await fetchMerchantAdminStatus(activeTok);
       if (!st) {
         setServerStatusInfo((prev) => ({ ...prev, checked: true, reachable: false }));
+        const errInfo = getLastMerchantAdminStatusError();
         showToast(
           typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
             ? 'Offline Preview Link: Open the live server Admin URL so rejections save to Cloud SQL.'
-            : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Push the latest build to GitHub & bind D1 "rgffarm-db" as "DB".`
+            : errInfo?.error && !errInfo.isHtml
+            ? errInfo.error
+            : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check Cloudflare D1 binding "DB" (rgffarm-db).`
         );
         return;
       }

@@ -161,6 +161,17 @@ async function safeApiJson(res: Response): Promise<{ ok: boolean; [k: string]: u
   }
 }
 
+let lastMerchantAdminStatusError: {
+  httpStatus?: number;
+  error?: string;
+  code?: string;
+  isHtml?: boolean;
+} | null = null;
+
+export function getLastMerchantAdminStatusError() {
+  return lastMerchantAdminStatusError;
+}
+
 export async function fetchMerchantAdminStatus(
   token?: string | null
 ): Promise<MerchantAdminStatus | null> {
@@ -178,16 +189,34 @@ export async function fetchMerchantAdminStatus(
         await new Promise((r) => setTimeout(r, 450));
         continue;
       }
-      if (!res.ok) return null;
       const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!ct.includes('application/json')) return null;
+      if (!ct.includes('application/json')) {
+        lastMerchantAdminStatusError = {
+          httpStatus: res.status,
+          isHtml: true,
+          error: `Backend returned non-JSON response (HTTP ${res.status}).`,
+        };
+        return null;
+      }
       const data = await res.json();
-      return data?.ok ? (data as MerchantAdminStatus) : null;
+      if (!res.ok || !data?.ok) {
+        lastMerchantAdminStatusError = {
+          httpStatus: res.status,
+          code: typeof data?.code === 'string' ? data.code : undefined,
+          error: typeof data?.error === 'string' ? data.error : `Server error (HTTP ${res.status}).`,
+        };
+        return null;
+      }
+      lastMerchantAdminStatusError = null;
+      return data as MerchantAdminStatus;
     } catch {
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 450));
         continue;
       }
+      lastMerchantAdminStatusError = {
+        error: 'Network error contacting backend API. Please check your connection and retry.',
+      };
       return null;
     }
   }

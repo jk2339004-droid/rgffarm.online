@@ -424,6 +424,7 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
   useEffect(() => {
     if (paymentPhase !== 'idle' && paymentPhase !== 'tracking') return;
     const pollId = window.setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const res = await fetchServerOrder(orderId);
       if (res.ok && res.order) {
         applyServerOrderState(res.order);
@@ -435,7 +436,7 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
         });
         setLastCheckedLabel(`Checked ${now}`);
       }
-    }, 8000);
+    }, 15000);
     return () => window.clearInterval(pollId);
   }, [paymentPhase, orderId, applyServerOrderState]);
 

@@ -142,6 +142,21 @@ const ALLOWED_PROVIDERS = new Set<GatewayProvider>(['duitnow', 'tng', 'maybank',
 const MAX_RECEIPT_LEN = 800_000;
 
 let schemaReady = false;
+const kvCache = new Map<string, { value: unknown; exp: number }>();
+const KV_CACHE_TTL_MS: Record<string, number> = {
+  site_controls: 30_000,
+  app_content: 60_000,
+  admin_auth: 60_000,
+  admin_sessions: 30_000,
+  user_sessions: 30_000,
+  user_daily_progress: 15_000,
+};
+let healthCache: { payload: Record<string, unknown>; exp: number } | null = null;
+let adminUsersCache: { payload: Record<string, unknown>; exp: number } | null = null;
+function invalidateAdminUsersCache() {
+  adminUsersCache = null;
+  healthCache = null;
+}
 
 function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   const headers: Record<string, string> = {
@@ -378,21 +393,40 @@ async function ensureSchema(db: D1Database): Promise<void> {
       data TEXT NOT NULL DEFAULT '{}',
       updated_at_ms INTEGER NOT NULL DEFAULT 0
     )`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_id ON rgf_members (LOWER(id))`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_email ON rgf_members (LOWER(email))`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_lower_user_id ON rgf_requests (LOWER(user_id))`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_lower_user_id ON rgf_support_messages (LOWER(user_id), created_at_ms ASC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_orders_lower_user_id ON rgf_orders (LOWER(user_id))`),
   ]);
   schemaReady = true;
 }
 
 async function getKv<T>(db: D1Database, key: string): Promise<T | null> {
+  const ttl = KV_CACHE_TTL_MS[key];
+  if (ttl) {
+    const cached = kvCache.get(key);
+    if (cached && cached.exp > Date.now()) {
+      return cached.value as T | null;
+    }
+  }
   const row = await db
     .prepare('SELECT data FROM rgf_app_store WHERE key = ?')
     .bind(key)
     .first<{ data: string }>();
-  if (!row?.data) return null;
-  try {
-    return JSON.parse(row.data) as T;
-  } catch {
-    return null;
+  let parsed: T | null = null;
+  if (row?.data) {
+    try {
+      parsed = JSON.parse(row.data) as T;
+    } catch {
+      parsed = null;
+    }
   }
+  if (ttl) {
+    kvCache.set(key, { value: parsed, exp: Date.now() + ttl });
+  }
+  return parsed;
 }
 
 async function setKv(db: D1Database, key: string, value: unknown): Promise<void> {
@@ -403,6 +437,15 @@ async function setKv(db: D1Database, key: string, value: unknown): Promise<void>
     )
     .bind(key, JSON.stringify(value), Date.now())
     .run();
+  const ttl = KV_CACHE_TTL_MS[key];
+  if (ttl) {
+    kvCache.set(key, { value, exp: Date.now() + ttl });
+  } else {
+    kvCache.delete(key);
+  }
+  if (key === 'app_content' || key === 'admin_auth') {
+    healthCache = null;
+  }
 }
 
 function publicUser(u: StoredUser): Record<string, unknown> {
@@ -414,6 +457,21 @@ async function getMember(db: D1Database, userId: string): Promise<StoredUser | n
   const row = await db
     .prepare('SELECT data FROM rgf_members WHERE LOWER(id) = LOWER(?) LIMIT 1')
     .bind(userId)
+    .first<{ data: string }>();
+  if (!row?.data) return null;
+  try {
+    return JSON.parse(row.data) as StoredUser;
+  } catch {
+    return null;
+  }
+}
+
+async function getMemberByEmail(db: D1Database, email: string): Promise<StoredUser | null> {
+  const clean = email.trim().toLowerCase();
+  if (!clean) return null;
+  const row = await db
+    .prepare('SELECT data FROM rgf_members WHERE LOWER(email) = LOWER(?) LIMIT 1')
+    .bind(clean)
     .first<{ data: string }>();
   if (!row?.data) return null;
   try {
@@ -438,6 +496,7 @@ async function upsertMember(db: D1Database, u: StoredUser): Promise<void> {
     )
     .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs)
     .run();
+  invalidateAdminUsersCache();
 }
 
 async function listMembers(db: D1Database): Promise<StoredUser[]> {
@@ -484,6 +543,7 @@ async function upsertRequest(db: D1Database, r: StoredRequest): Promise<void> {
     )
     .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), Date.now())
     .run();
+  invalidateAdminUsersCache();
 }
 
 async function listRequests(db: D1Database, userId?: string): Promise<StoredRequest[]> {
@@ -779,6 +839,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   try {
     // ---------------- Health ----------------
     if (method === 'GET' && path === '/api/health') {
+      if (healthCache && healthCache.exp > Date.now()) {
+        return json({ ...healthCache.payload, serverNow: Date.now(), cached: true });
+      }
       const [uCnt, rCnt, oCnt, mCnt, content, adminAuth] = await Promise.all([
         db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>(),
         db.prepare('SELECT COUNT(*) as c FROM rgf_requests').first<{ c: number }>(),
@@ -787,7 +850,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         getKv(db, 'app_content'),
         getAdminAuth(db),
       ]);
-      return json({
+      const payload = {
         ok: true,
         service: 'rgf-cloudflare-d1',
         sqlConfigured: true,
@@ -799,8 +862,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         supportMessagesCount: Number(mCnt?.c) || 0,
         appContentSaved: Boolean(content),
         adminClaimed: Boolean((env.ADMIN_PASSCODE || '').trim() || adminAuth),
-        serverNow: Date.now(),
-      });
+      };
+      healthCache = { payload, exp: Date.now() + 30_000 };
+      return json({ ...payload, serverNow: Date.now() });
     }
 
     if (method === 'GET' && path === '/api/payments/health') {
@@ -906,7 +970,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     // ---------------- Site Controls & App Content ----------------
     if (method === 'GET' && path === '/api/site/controls') {
       const controls = await getKv<Record<string, unknown>>(db, 'site_controls');
-      return json({ ok: true, controls: controls || null });
+      return json(
+        { ok: true, controls: controls || null },
+        200,
+        { 'Cache-Control': 'public, max-age=15, s-maxage=30' }
+      );
     }
 
     if (method === 'PUT' && path === '/api/admin/site/controls') {
@@ -922,7 +990,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     if (method === 'GET' && path === '/api/app/content') {
       const content = await getKv<Record<string, unknown>>(db, 'app_content');
-      return json({ ok: true, content: content || null });
+      return json(
+        { ok: true, content: content || null },
+        200,
+        { 'Cache-Control': 'public, max-age=15, s-maxage=30' }
+      );
     }
 
     if (method === 'GET' && path === '/api/admin/app/content') {
@@ -1134,13 +1206,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (await getMember(db, id)) {
         return json({ ok: false, code: 'ID_EXISTS', error: 'Member ID already exists.' }, 409);
       }
-      const normPhone = normalizePhoneDigits(phone);
-      const existingAll = await listMembers(db);
-      if (normPhone.length >= 8 && existingAll.some((u) => normalizePhoneDigits(u.phone) === normPhone)) {
-        return json({ ok: false, code: 'PHONE_EXISTS', error: 'Phone number is already registered.' }, 409);
-      }
-      if (email && existingAll.some((u) => (u.email || '').toLowerCase() === email)) {
+      if (email && (await getMemberByEmail(db, email))) {
         return json({ ok: false, code: 'EMAIL_EXISTS', error: 'Email is already registered.' }, 409);
+      }
+      const normPhone = normalizePhoneDigits(phone);
+      if (normPhone.length >= 8) {
+        const existingPhones = await db.prepare('SELECT phone FROM rgf_members LIMIT 5000').all<{ phone: string }>();
+        if ((existingPhones.results || []).some((row) => normalizePhoneDigits(row.phone) === normPhone)) {
+          return json({ ok: false, code: 'PHONE_EXISTS', error: 'Phone number is already registered.' }, 409);
+        }
       }
       const salt = randomHex(16);
       const hash = await hashPasswordPbkdf2(password, salt);
@@ -1249,13 +1323,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
       const lower = identifier.toLowerCase();
       const normPhone = normalizePhoneDigits(identifier);
-      const members = await listMembers(db);
-      const user = members.find(
-        (u) =>
-          u.id.toLowerCase() === lower ||
-          (u.email && u.email.toLowerCase() === lower) ||
-          (normPhone.length >= 8 && normalizePhoneDigits(u.phone) === normPhone)
-      );
+      let user: StoredUser | null = await getMember(db, identifier);
+      if (!user && lower.includes('@')) {
+        user = await getMemberByEmail(db, lower);
+      }
+      if (!user && normPhone.length >= 8) {
+        const members = await listMembers(db);
+        user = members.find((u) => normalizePhoneDigits(u.phone) === normPhone) || null;
+      }
       if (!user) return json({ ok: false, error: 'Account not found.' }, 404);
       if (user.status === 'banned') {
         return json({ ok: false, error: user.banReason || 'Account restricted. Please contact Live Support.' }, 403);
@@ -1628,14 +1703,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!(await isValidAdminSession(req, db))) {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
+      if (adminUsersCache && adminUsersCache.exp > Date.now()) {
+        return json({ ...adminUsersCache.payload, serverNow: Date.now(), cached: true });
+      }
       const [users, requests] = await Promise.all([listMembers(db), listRequests(db)]);
-      return json({
+      const payload = {
         ok: true,
         users: users.map(publicUser),
         summary: buildUsersSummary(users),
         requests,
-        serverNow: Date.now(),
-      });
+      };
+      adminUsersCache = { payload, exp: Date.now() + 10_000 };
+      return json({ ...payload, serverNow: Date.now() });
     }
 
     if (method === 'POST' && path === '/api/admin/users/import') {
@@ -1833,6 +1912,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         db.prepare('DELETE FROM rgf_requests WHERE LOWER(user_id) = LOWER(?)').bind(userId),
         db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId),
       ]);
+      invalidateAdminUsersCache();
       return json({ ok: true });
     }
 
@@ -1864,6 +1944,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         )
         .bind(status, JSON.stringify(item), Date.now(), reqId)
         .run();
+      invalidateAdminUsersCache();
       if (!updRes.meta?.changes) {
         const owner = await getMember(db, item.userId);
         const latest = await getRequestById(db, reqId);
@@ -1905,6 +1986,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
       const reqId = decodeURIComponent(adminReqDeleteMatch[1]);
       await db.prepare('DELETE FROM rgf_requests WHERE id = ?').bind(reqId).run();
+      invalidateAdminUsersCache();
       return json({ ok: true });
     }
 
@@ -1941,12 +2023,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const uid = await getSessionUserId(req, db);
       if (!uid) return json({ ok: false, error: 'User session required.' }, 401);
       const list = await listSupportMessages(db, uid);
+      const stmts: D1PreparedStatement[] = [];
       for (const m of list) {
         if (m.sender === 'admin' && !m.readByUser) {
           m.readByUser = true;
-          await upsertSupportMessage(db, m);
+          stmts.push(
+            db
+              .prepare(`UPDATE rgf_support_messages SET read_by_user = 1, data = ? WHERE id = ?`)
+              .bind(JSON.stringify(m), m.id)
+          );
         }
       }
+      if (stmts.length > 0) await db.batch(stmts);
       return json({ ok: true });
     }
 
@@ -1988,12 +2076,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const body = await readJsonBody(req);
       const userId = sanitizeText(body.userId, 40);
       const list = await listSupportMessages(db, userId || undefined);
+      const stmts: D1PreparedStatement[] = [];
       for (const m of list) {
         if (m.sender === 'user' && !m.readByAdmin) {
           m.readByAdmin = true;
-          await upsertSupportMessage(db, m);
+          stmts.push(
+            db
+              .prepare(`UPDATE rgf_support_messages SET read_by_admin = 1, data = ? WHERE id = ?`)
+              .bind(JSON.stringify(m), m.id)
+          );
         }
       }
+      if (stmts.length > 0) await db.batch(stmts);
       return json({ ok: true });
     }
 
@@ -2009,7 +2103,33 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     return json({ ok: false, error: 'API route not found.' }, 404);
   } catch (err) {
-    console.error('[RGF D1 API Error]', err);
-    return json({ ok: false, error: 'Database request failed. Please try again.' }, 500);
+    const rawMsg = err instanceof Error ? err.message : String(err || 'Unknown D1 error');
+    const shortMsg = rawMsg.replace(/[\x00-\x1F\x7F]/g, ' ').trim().slice(0, 220);
+    const lower = shortMsg.toLowerCase();
+    if (lower.includes('no such table')) {
+      schemaReady = false;
+    }
+    console.error('[RGF D1 API Error]', shortMsg);
+    if (lower.includes('exceeded') || lower.includes('quota') || lower.includes('row read') || lower.includes('rows read') || lower.includes('daily limit')) {
+      return json(
+        {
+          ok: false,
+          code: 'D1_LIMIT_EXCEEDED',
+          error:
+            'Cloudflare D1 daily read/write limit reached. Upgrade Cloudflare D1 to Workers Paid ($5/mo) or wait for the daily UTC reset.',
+          detail: shortMsg,
+        },
+        429
+      );
+    }
+    return json(
+      {
+        ok: false,
+        code: 'D1_ERROR',
+        error: `Database request failed: ${shortMsg}`,
+        detail: shortMsg,
+      },
+      500
+    );
   }
 }

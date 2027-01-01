@@ -86,8 +86,10 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
   useEffect(() => {
     if (!isAuthed) return;
     const id = window.setInterval(() => {
-      void loadStatusAndOrders(merchantAdminToken);
-    }, 10000);
+      if (typeof document === 'undefined' || !document.hidden) {
+        void loadStatusAndOrders(merchantAdminToken);
+      }
+    }, 30000);
     return () => window.clearInterval(id);
   }, [isAuthed, merchantAdminToken, loadStatusAndOrders]);
 
