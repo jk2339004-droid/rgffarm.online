@@ -792,7 +792,11 @@ export async function fetchServerHealthStatus(): Promise<{
   contentType?: string;
 }> {
   const attempt = async () => {
-    const res = await fetch('/api/health', {
+    const base = typeof window !== 'undefined' ? window.location.origin : '';
+    const endpoint = base.includes('rgffarm.online') || base.includes('ais-pre-') || base.includes('ais-dev-') 
+      ? '/api/health' 
+      : `${base}/api/health`;
+    const res = await fetch(endpoint, {
       credentials: 'include',
       cache: 'no-store'
     });
