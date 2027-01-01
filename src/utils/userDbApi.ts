@@ -387,7 +387,7 @@ export async function completeTaskOnServer(payload: {
     return {
       ok: Boolean(res.ok && data?.ok),
       status: res.status,
-      credited: data?.credited,
+      credited: data?.credited ?? data?.reward,
       user: data?.user,
       dailyProgress: data?.dailyProgress,
       error: data?.error

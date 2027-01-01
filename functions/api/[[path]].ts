@@ -1005,6 +1005,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const salt = randomHex(16);
       const hash = await hashPasswordPbkdf2(newPass, salt);
       await setKv(db, 'admin_auth', { salt, hash, claimedAt: stored?.claimedAt || Date.now(), updatedAt: Date.now() });
+      await setKv(db, 'admin_sessions', {});
       const sess = await createAdminSession(db);
       return json({ ok: true, token: sess.token }, 200, { 'Set-Cookie': sess.cookie });
     }
@@ -1148,6 +1149,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     if (method === 'GET' && path === '/api/payments/orders') {
+      if (!(await isValidAdminSession(req, db))) {
+        return json({ ok: false, error: 'Admin authorization required' }, 401);
+      }
       const orders = await listOrders(db);
       return json({ ok: true, orders });
     }
@@ -1534,10 +1538,17 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Deposits are temporarily paused by Admin.' }, 403);
       }
       if (type === 'withdraw') {
+        const sessUid = await getSessionUserId(req, db);
+        if (!sessUid) {
+          return json({ ok: false, error: 'Please sign in to submit a withdrawal request.' }, 401);
+        }
         if (controls.allowWithdrawals === false) {
           return json({ ok: false, error: 'Withdrawals are temporarily paused by Admin.' }, 403);
         }
         if (!owner) return json({ ok: false, error: 'User account not found.' }, 404);
+        if (sessUid.toLowerCase() !== owner.id.toLowerCase()) {
+          return json({ ok: false, error: 'You can only withdraw from your own account.' }, 403);
+        }
         if (owner.status === 'banned') {
           return json({ ok: false, error: owner.banReason || 'Account restricted.' }, 403);
         }
@@ -1668,7 +1679,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const appContent = await getKv<Record<string, unknown>>(db, 'app_content');
       const plan = findServerTier(appContent, u.activePlanId);
       const body = await readJsonBody(req);
-      const requested = Math.max(0, Number(body.reward) || 0);
+      const requested = Math.max(0, Number(body.reward ?? body.amount) || 0);
       const prog = await getUserDailyProgress(db, u.id);
       const maxRounds = Math.max(1, Number(plan?.maxRounds) || 1);
       const taskReward = Math.max(0, Number(plan?.taskReward) || 1.5);
@@ -1688,7 +1699,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       };
       await upsertMember(db, u);
       await saveUserDailyProgress(db, u.id, nextProg);
-      return json({ ok: true, reward, user: publicUser(u), dailyProgress: nextProg });
+      return json({ ok: true, reward, credited: reward, user: publicUser(u), dailyProgress: nextProg });
     }
 
     if (method === 'POST' && path === '/api/users/spin') {
@@ -1749,6 +1760,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       u.walletBalance = Number((u.walletBalance + bonus).toFixed(2));
       u.totalEarnings = Number((u.totalEarnings + bonus).toFixed(2));
       await setKv(db, 'app_content', content);
+      await purgeEdgeCachePath(url.origin, '/api/app/content');
       await upsertMember(db, u);
       return json({ ok: true, code, bonus, walletBalance: u.walletBalance, totalEarnings: u.totalEarnings });
     }
@@ -1923,6 +1935,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         messagesImported++;
       }
 
+      invalidateAdminUsersCache();
       const totalUsers = Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
       return json({
         ok: true,

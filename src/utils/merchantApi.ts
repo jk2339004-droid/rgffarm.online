@@ -316,7 +316,11 @@ export async function fetchAdminServerOrders(
       headers,
       credentials: 'include',
     });
-    return await res.json();
+    return (await safeApiJson(res)) as {
+      ok: boolean;
+      orders?: ServerMerchantOrder[];
+      error?: string;
+    };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }
