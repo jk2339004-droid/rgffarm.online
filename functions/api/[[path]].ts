@@ -15,40 +15,10 @@ interface D1Database {
   batch(statements: D1PreparedStatement[]): Promise<unknown[]>;
 }
 
-import {
-  resolveSupabaseConfig,
-  sbBulkUpsert,
-  sbCountMembers,
-  sbDeleteMemberCascade,
-  sbDeleteRequest,
-  sbDeleteSupportMessagesByUser,
-  sbGetKv,
-  sbGetMember,
-  sbGetMemberByEmail,
-  sbGetOrderById,
-  sbGetRequestById,
-  sbHealthCounts,
-  sbListMemberPhones,
-  sbListMembers,
-  sbListOrders,
-  sbListRequests,
-  sbListSupportMessages,
-  sbResolveRequestAtomic,
-  sbSetKv,
-  sbUpsertMember,
-  sbUpsertOrder,
-  sbUpsertRequest,
-  sbUpsertSupportMessage,
-  type SupabaseConfig,
-} from './supabaseDb';
-
-type DbHandle = D1Database & { __sb?: SupabaseConfig };
+type DbHandle = D1Database;
 
 interface PagesEnv {
   DB?: D1Database;
-  SUPABASE_URL?: string;
-  SUPABASE_SECRET_KEY?: string;
-  SUPABASE_SERVICE_ROLE_KEY?: string;
   ADMIN_PASSCODE?: string;
   MERCHANT_PROVIDER?: string;
   MERCHANT_WEBHOOK_SECRET?: string;
@@ -435,8 +405,8 @@ async function ensureSchema(db: D1Database): Promise<void> {
   schemaReady = true;
 }
 
-function cacheKey(db: DbHandle, key: string): string {
-  return `${db.__sb ? 'sb' : 'd1'}:${key}`;
+function cacheKey(_db: DbHandle, key: string): string {
+  return `d1:${key}`;
 }
 
 async function getKv<T>(db: DbHandle, key: string): Promise<T | null> {
@@ -449,19 +419,15 @@ async function getKv<T>(db: DbHandle, key: string): Promise<T | null> {
     }
   }
   let parsed: T | null = null;
-  if (db.__sb) {
-    parsed = await sbGetKv<T>(db.__sb, key);
-  } else {
-    const row = await db
-      .prepare('SELECT data FROM rgf_app_store WHERE key = ?')
-      .bind(key)
-      .first<{ data: string }>();
-    if (row?.data) {
-      try {
-        parsed = JSON.parse(row.data) as T;
-      } catch {
-        parsed = null;
-      }
+  const row = await db
+    .prepare('SELECT data FROM rgf_app_store WHERE key = ?')
+    .bind(key)
+    .first<{ data: string }>();
+  if (row?.data) {
+    try {
+      parsed = JSON.parse(row.data) as T;
+    } catch {
+      parsed = null;
     }
   }
   if (ttl) {
@@ -471,17 +437,13 @@ async function getKv<T>(db: DbHandle, key: string): Promise<T | null> {
 }
 
 async function setKv(db: DbHandle, key: string, value: unknown): Promise<void> {
-  if (db.__sb) {
-    await sbSetKv(db.__sb, key, value);
-  } else {
-    await db
-      .prepare(
-        `INSERT INTO rgf_app_store (key, data, updated_at_ms) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET data = excluded.data, updated_at_ms = excluded.updated_at_ms`
-      )
-      .bind(key, JSON.stringify(value), Date.now())
-      .run();
-  }
+  await db
+    .prepare(
+      `INSERT INTO rgf_app_store (key, data, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET data = excluded.data, updated_at_ms = excluded.updated_at_ms`
+    )
+    .bind(key, JSON.stringify(value), Date.now())
+    .run();
   const ttl = KV_CACHE_TTL_MS[key];
   const ck = cacheKey(db, key);
   if (ttl) {
@@ -500,7 +462,6 @@ function publicUser(u: StoredUser): Record<string, unknown> {
 }
 
 async function getMember(db: DbHandle, userId: string): Promise<StoredUser | null> {
-  if (db.__sb) return sbGetMember<StoredUser>(db.__sb, userId);
   const row = await db
     .prepare('SELECT data FROM rgf_members WHERE LOWER(id) = LOWER(?) LIMIT 1')
     .bind(userId)
@@ -514,7 +475,6 @@ async function getMember(db: DbHandle, userId: string): Promise<StoredUser | nul
 }
 
 async function getMemberByEmail(db: DbHandle, email: string): Promise<StoredUser | null> {
-  if (db.__sb) return sbGetMemberByEmail<StoredUser>(db.__sb, email);
   const clean = email.trim().toLowerCase();
   if (!clean) return null;
   const row = await db
@@ -531,31 +491,23 @@ async function getMemberByEmail(db: DbHandle, email: string): Promise<StoredUser
 
 async function upsertMember(db: DbHandle, u: StoredUser): Promise<void> {
   u.updatedAtMs = Date.now();
-  if (db.__sb) {
-    await sbUpsertMember(db.__sb, u);
-  } else {
-    await db
-      .prepare(
-        `INSERT INTO rgf_members (id, full_name, email, phone, data, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           full_name = excluded.full_name,
-           email = excluded.email,
-           phone = excluded.phone,
-           data = excluded.data,
-           updated_at_ms = excluded.updated_at_ms`
-      )
-      .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs)
-      .run();
-  }
+  await db
+    .prepare(
+      `INSERT INTO rgf_members (id, full_name, email, phone, data, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         full_name = excluded.full_name,
+         email = excluded.email,
+         phone = excluded.phone,
+         data = excluded.data,
+         updated_at_ms = excluded.updated_at_ms`
+    )
+    .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs)
+    .run();
   invalidateAdminUsersCache();
 }
 
 async function listMembers(db: DbHandle): Promise<StoredUser[]> {
-  if (db.__sb) {
-    const out = await sbListMembers<StoredUser>(db.__sb);
-    return out.sort((a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0));
-  }
   const res = await db
     .prepare('SELECT data FROM rgf_members ORDER BY updated_at_ms DESC LIMIT 5000')
     .all<{ data: string }>();
@@ -571,7 +523,6 @@ async function listMembers(db: DbHandle): Promise<StoredUser[]> {
 }
 
 async function getRequestById(db: DbHandle, id: string): Promise<StoredRequest | null> {
-  if (db.__sb) return sbGetRequestById<StoredRequest>(db.__sb, id);
   const row = await db
     .prepare('SELECT data FROM rgf_requests WHERE id = ? LIMIT 1')
     .bind(id)
@@ -585,33 +536,25 @@ async function getRequestById(db: DbHandle, id: string): Promise<StoredRequest |
 }
 
 async function upsertRequest(db: DbHandle, r: StoredRequest): Promise<void> {
-  if (db.__sb) {
-    await sbUpsertRequest(db.__sb, r);
-  } else {
-    await db
-      .prepare(
-        `INSERT INTO rgf_requests (id, user_id, type, status, amount, date_label, data, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           user_id = excluded.user_id,
-           type = excluded.type,
-           status = excluded.status,
-           amount = excluded.amount,
-           date_label = excluded.date_label,
-           data = excluded.data,
-           updated_at_ms = excluded.updated_at_ms`
-      )
-      .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), Date.now())
-      .run();
-  }
+  await db
+    .prepare(
+      `INSERT INTO rgf_requests (id, user_id, type, status, amount, date_label, data, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         user_id = excluded.user_id,
+         type = excluded.type,
+         status = excluded.status,
+         amount = excluded.amount,
+         date_label = excluded.date_label,
+         data = excluded.data,
+         updated_at_ms = excluded.updated_at_ms`
+    )
+    .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), Date.now())
+    .run();
   invalidateAdminUsersCache();
 }
 
 async function listRequests(db: DbHandle, userId?: string): Promise<StoredRequest[]> {
-  if (db.__sb) {
-    const out = await sbListRequests<StoredRequest>(db.__sb, userId);
-    return out.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-  }
   const res = userId
     ? await db
         .prepare('SELECT data FROM rgf_requests WHERE LOWER(user_id) = LOWER(?) ORDER BY updated_at_ms DESC LIMIT 100')
@@ -632,7 +575,6 @@ async function listRequests(db: DbHandle, userId?: string): Promise<StoredReques
 }
 
 async function getOrderById(db: DbHandle, orderId: string): Promise<StoredOrder | null> {
-  if (db.__sb) return sbGetOrderById<StoredOrder>(db.__sb, orderId);
   const row = await db
     .prepare('SELECT data FROM rgf_orders WHERE order_id = ? LIMIT 1')
     .bind(orderId)
@@ -646,10 +588,6 @@ async function getOrderById(db: DbHandle, orderId: string): Promise<StoredOrder 
 }
 
 async function upsertOrder(db: DbHandle, o: StoredOrder): Promise<void> {
-  if (db.__sb) {
-    await sbUpsertOrder(db.__sb, o);
-    return;
-  }
   await db
     .prepare(
       `INSERT INTO rgf_orders (order_id, request_id, user_id, status, amount, created_at_ms, data)
@@ -666,7 +604,6 @@ async function upsertOrder(db: DbHandle, o: StoredOrder): Promise<void> {
 }
 
 async function listOrders(db: DbHandle): Promise<StoredOrder[]> {
-  if (db.__sb) return sbListOrders<StoredOrder>(db.__sb);
   const res = await db
     .prepare('SELECT data FROM rgf_orders ORDER BY created_at_ms DESC LIMIT 1000')
     .all<{ data: string }>();
@@ -682,10 +619,6 @@ async function listOrders(db: DbHandle): Promise<StoredOrder[]> {
 }
 
 async function upsertSupportMessage(db: DbHandle, m: SupportMsg): Promise<void> {
-  if (db.__sb) {
-    await sbUpsertSupportMessage(db.__sb, m);
-    return;
-  }
   await db
     .prepare(
       `INSERT INTO rgf_support_messages (id, user_id, sender, read_by_admin, read_by_user, data, created_at_ms)
@@ -708,7 +641,6 @@ async function upsertSupportMessage(db: DbHandle, m: SupportMsg): Promise<void> 
 }
 
 async function listSupportMessages(db: DbHandle, userId?: string): Promise<SupportMsg[]> {
-  if (db.__sb) return sbListSupportMessages<SupportMsg>(db.__sb, userId);
   const res = userId
     ? await db
         .prepare('SELECT data FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?) ORDER BY created_at_ms ASC LIMIT 300')
@@ -890,25 +822,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return new Response(null, { status: 204 });
   }
 
-  const sbCfg = resolveSupabaseConfig(env);
-  let db: DbHandle;
-  if (sbCfg) {
-    db = {
-      __sb: sbCfg,
-      prepare: () => {
-        throw new Error('Unexpected direct D1 query while Supabase backend is active.');
-      },
-      exec: async () => ({}),
-      batch: async () => [],
-    } as DbHandle;
-  } else if (env.DB) {
-    db = env.DB as DbHandle;
-    try {
-      await ensureSchema(db);
-    } catch (err) {
-      return json({ ok: false, error: 'D1 schema init failed.', detail: String(err) }, 500);
-    }
-  } else {
+  if (!env.DB) {
     return json(
       {
         ok: false,
@@ -916,57 +830,42 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         d1Configured: false,
         sqlConfigured: false,
         sqlHydrated: false,
-        error:
-          'No database configured yet. Add SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY (recommended) or bind D1 "rgffarm-db" as "DB".',
+        error: 'Cloudflare D1 binding "DB" is not connected yet. Bind D1 database "rgffarm-db" as "DB".',
       },
       503
     );
+  }
+  const db: DbHandle = env.DB;
+  try {
+    await ensureSchema(db);
+  } catch (err) {
+    return json({ ok: false, error: 'D1 schema init failed.', detail: String(err) }, 500);
   }
 
   try {
     // ---------------- Health ----------------
     if (method === 'GET' && path === '/api/health') {
-      if (healthCache && healthCache.exp > Date.now() && healthCache.payload.dbEngine === (db.__sb ? 'supabase' : 'd1')) {
+      if (healthCache && healthCache.exp > Date.now()) {
         return json({ ...healthCache.payload, serverNow: Date.now(), cached: true });
       }
-      let usersCount = 0;
-      let requestsCount = 0;
-      let ordersCount = 0;
-      let supportMessagesCount = 0;
-      if (db.__sb) {
-        const counts = await sbHealthCounts(db.__sb);
-        usersCount = counts.usersCount;
-        requestsCount = counts.requestsCount;
-        ordersCount = counts.ordersCount;
-        supportMessagesCount = counts.supportMessagesCount;
-      } else {
-        const [uCnt, rCnt, oCnt, mCnt] = await Promise.all([
-          db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>(),
-          db.prepare('SELECT COUNT(*) as c FROM rgf_requests').first<{ c: number }>(),
-          db.prepare('SELECT COUNT(*) as c FROM rgf_orders').first<{ c: number }>(),
-          db.prepare('SELECT COUNT(*) as c FROM rgf_support_messages').first<{ c: number }>(),
-        ]);
-        usersCount = Number(uCnt?.c) || 0;
-        requestsCount = Number(rCnt?.c) || 0;
-        ordersCount = Number(oCnt?.c) || 0;
-        supportMessagesCount = Number(mCnt?.c) || 0;
-      }
-      const [content, adminAuth] = await Promise.all([
+      const [uCnt, rCnt, oCnt, mCnt, content, adminAuth] = await Promise.all([
+        db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>(),
+        db.prepare('SELECT COUNT(*) as c FROM rgf_requests').first<{ c: number }>(),
+        db.prepare('SELECT COUNT(*) as c FROM rgf_orders').first<{ c: number }>(),
+        db.prepare('SELECT COUNT(*) as c FROM rgf_support_messages').first<{ c: number }>(),
         getKv(db, 'app_content'),
         getAdminAuth(db),
       ]);
       const payload = {
         ok: true,
-        service: db.__sb ? 'rgf-supabase-postgres' : 'rgf-cloudflare-d1',
-        dbEngine: db.__sb ? 'supabase' : 'd1',
-        d1Available: Boolean(env.DB),
+        service: 'rgf-cloudflare-d1',
         sqlConfigured: true,
         sqlHydrated: true,
-        d1Configured: Boolean(env.DB),
-        usersCount,
-        requestsCount,
-        ordersCount,
-        supportMessagesCount,
+        d1Configured: true,
+        usersCount: Number(uCnt?.c) || 0,
+        requestsCount: Number(rCnt?.c) || 0,
+        ordersCount: Number(oCnt?.c) || 0,
+        supportMessagesCount: Number(mCnt?.c) || 0,
         appContentSaved: Boolean(content),
         adminClaimed: Boolean((env.ADMIN_PASSCODE || '').trim() || adminAuth),
       };
@@ -1318,9 +1217,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
       const normPhone = normalizePhoneDigits(phone);
       if (normPhone.length >= 8) {
-        const phones = db.__sb
-          ? await sbListMemberPhones(db.__sb)
-          : ((await db.prepare('SELECT phone FROM rgf_members LIMIT 5000').all<{ phone: string }>()).results || []).map((row) => row.phone);
+        const phones = ((await db.prepare('SELECT phone FROM rgf_members LIMIT 5000').all<{ phone: string }>()).results || []).map((row) => row.phone);
         if (phones.some((p) => normalizePhoneDigits(p) === normPhone)) {
           return json({ ok: false, code: 'PHONE_EXISTS', error: 'Phone number is already registered.' }, 409);
         }
@@ -1945,128 +1842,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         messagesImported++;
       }
 
-      const totalUsers = db.__sb
-        ? await sbCountMembers(db.__sb)
-        : Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
+      const totalUsers = Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
       return json({
         ok: true,
         imported,
         requestsImported,
         messagesImported,
         totalUsers,
-      });
-    }
-
-    // One-click migration: copy ALL 5 tables from Cloudflare D1 (rgf-db) straight into Supabase PostgreSQL
-    if (method === 'POST' && path === '/api/admin/migrate-d1-to-supabase') {
-      if (!(await isValidAdminSession(req, db))) {
-        return json({ ok: false, error: 'Admin authorization required' }, 401);
-      }
-      if (!db.__sb) {
-        return json(
-          { ok: false, error: 'Supabase is not active yet. Add SUPABASE_URL and SUPABASE_SECRET_KEY in Cloudflare Worker settings first.' },
-          400
-        );
-      }
-      if (!env.DB) {
-        return json(
-          { ok: false, error: 'Cloudflare D1 binding "DB" is not attached to this Worker.' },
-          400
-        );
-      }
-      const d1 = env.DB;
-      const [mRes, rRes, oRes, sRes, kRes] = await Promise.all([
-        d1.prepare('SELECT id, full_name, email, phone, data, updated_at_ms FROM rgf_members LIMIT 5000').all<Record<string, unknown>>(),
-        d1.prepare('SELECT id, user_id, type, status, amount, date_label, data, updated_at_ms FROM rgf_requests LIMIT 5000').all<Record<string, unknown>>(),
-        d1.prepare('SELECT order_id, request_id, user_id, status, amount, created_at_ms, data FROM rgf_orders LIMIT 5000').all<Record<string, unknown>>(),
-        d1.prepare('SELECT id, user_id, sender, read_by_admin, read_by_user, data, created_at_ms FROM rgf_support_messages LIMIT 5000').all<Record<string, unknown>>(),
-        d1.prepare('SELECT key, data, updated_at_ms FROM rgf_app_store LIMIT 500').all<Record<string, unknown>>(),
-      ]);
-
-      const safeParse = (raw: unknown): Record<string, unknown> => {
-        if (raw && typeof raw === 'object') return raw as Record<string, unknown>;
-        if (typeof raw === 'string') {
-          try {
-            return JSON.parse(raw) as Record<string, unknown>;
-          } catch {
-            return {};
-          }
-        }
-        return {};
-      };
-
-      const membersRows = (mRes.results || []).map((row) => ({
-        id: String(row.id || ''),
-        full_name: String(row.full_name || 'Member'),
-        email: String(row.email || ''),
-        phone: String(row.phone || ''),
-        data: safeParse(row.data),
-        updated_at_ms: Number(row.updated_at_ms) || Date.now(),
-      })).filter((r) => r.id);
-
-      const reqRows = (rRes.results || []).map((row) => ({
-        id: String(row.id || ''),
-        user_id: String(row.user_id || ''),
-        type: String(row.type || 'deposit'),
-        status: String(row.status || 'pending'),
-        amount: Number(row.amount) || 0,
-        date_label: String(row.date_label || ''),
-        data: safeParse(row.data),
-        updated_at_ms: Number(row.updated_at_ms) || Date.now(),
-      })).filter((r) => r.id);
-
-      const orderRows = (oRes.results || []).map((row) => ({
-        order_id: String(row.order_id || ''),
-        request_id: String(row.request_id || ''),
-        user_id: String(row.user_id || ''),
-        status: String(row.status || 'created'),
-        amount: Number(row.amount) || 0,
-        created_at_ms: Number(row.created_at_ms) || Date.now(),
-        data: safeParse(row.data),
-      })).filter((r) => r.order_id);
-
-      const supportRows = (sRes.results || []).map((row) => ({
-        id: String(row.id || ''),
-        user_id: String(row.user_id || ''),
-        sender: String(row.sender || 'user'),
-        read_by_admin: Number(row.read_by_admin) ? 1 : 0,
-        read_by_user: Number(row.read_by_user) ? 1 : 0,
-        data: safeParse(row.data),
-        created_at_ms: Number(row.created_at_ms) || Date.now(),
-      })).filter((r) => r.id);
-
-      const existingSbAdminAuth = await sbGetKv(db.__sb, 'admin_auth');
-      const kvRows = (kRes.results || [])
-        .map((row) => ({
-          key: String(row.key || ''),
-          data: safeParse(row.data),
-          updated_at_ms: Number(row.updated_at_ms) || Date.now(),
-        }))
-        .filter((r) => {
-          if (!r.key) return false;
-          if (r.key === 'admin_sessions' || r.key === 'user_sessions') return false;
-          if (r.key === 'admin_auth' && existingSbAdminAuth) return false;
-          return true;
-        });
-
-      const [members, requests, orders, supportMessages, appStoreKeys] = await Promise.all([
-        sbBulkUpsert(db.__sb, 'rgf_members', 'id', membersRows),
-        sbBulkUpsert(db.__sb, 'rgf_requests', 'id', reqRows),
-        sbBulkUpsert(db.__sb, 'rgf_orders', 'order_id', orderRows),
-        sbBulkUpsert(db.__sb, 'rgf_support_messages', 'id', supportRows),
-        sbBulkUpsert(db.__sb, 'rgf_app_store', 'key', kvRows),
-      ]);
-
-      kvCache.clear();
-      invalidateAdminUsersCache();
-
-      return json({
-        ok: true,
-        members,
-        requests,
-        orders,
-        supportMessages,
-        appStoreKeys,
       });
     }
 
@@ -2087,7 +1869,6 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         ok: true,
         version: 2,
         exportedAt: new Date().toISOString(),
-        dbEngine: db.__sb ? 'supabase' : 'd1',
         containsPasswordHashes: true,
         counts: {
           users: users.length,
@@ -2287,168 +2068,91 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
 
       const nowMs = Date.now();
-      let usersRestored = 0;
-      let requestsRestored = 0;
-      let ordersRestored = 0;
-      let messagesRestored = 0;
+      const chunkRun = async (stmts: D1PreparedStatement[]) => {
+        for (let i = 0; i < stmts.length; i += 50) {
+          await db.batch(stmts.slice(i, i + 50));
+        }
+      };
 
-      if (db.__sb) {
-        const [uN, rN, oN, mN] = await Promise.all([
-          memberItems.length > 0
-            ? sbBulkUpsert(
-                db.__sb,
-                'rgf_members',
-                'id',
-                memberItems.map((u) => ({
-                  id: u.id,
-                  full_name: u.fullName || 'Member',
-                  email: u.email || '',
-                  phone: u.phone || '',
-                  data: u,
-                  updated_at_ms: u.updatedAtMs || nowMs,
-                }))
-              )
-            : Promise.resolve(0),
-          reqItems.length > 0
-            ? sbBulkUpsert(
-                db.__sb,
-                'rgf_requests',
-                'id',
-                reqItems.map((r) => ({
-                  id: r.id,
-                  user_id: r.userId,
-                  type: r.type,
-                  status: r.status,
-                  amount: r.amount,
-                  date_label: r.date || '',
-                  data: r,
-                  updated_at_ms: nowMs,
-                }))
-              )
-            : Promise.resolve(0),
-          orderItems.length > 0
-            ? sbBulkUpsert(
-                db.__sb,
-                'rgf_orders',
-                'order_id',
-                orderItems.map((o) => ({
-                  order_id: o.orderId,
-                  request_id: o.requestId || '',
-                  user_id: o.userId,
-                  status: o.status,
-                  amount: o.amount,
-                  created_at_ms: o.createdAt || nowMs,
-                  data: o,
-                }))
-              )
-            : Promise.resolve(0),
-          msgItems.length > 0
-            ? sbBulkUpsert(
-                db.__sb,
-                'rgf_support_messages',
-                'id',
-                msgItems.map((m) => ({
-                  id: m.id,
-                  user_id: m.userId,
-                  sender: m.sender,
-                  read_by_admin: m.readByAdmin ? 1 : 0,
-                  read_by_user: m.readByUser ? 1 : 0,
-                  data: m,
-                  created_at_ms: m.createdAtMs || nowMs,
-                }))
-              )
-            : Promise.resolve(0),
-        ]);
-        usersRestored = uN;
-        requestsRestored = rN;
-        ordersRestored = oN;
-        messagesRestored = mN;
-      } else {
-        const chunkRun = async (stmts: D1PreparedStatement[]) => {
-          for (let i = 0; i < stmts.length; i += 50) {
-            await db.batch(stmts.slice(i, i + 50));
-          }
-        };
-        await chunkRun(
-          memberItems.map((u) =>
-            db
-              .prepare(
-                `INSERT INTO rgf_members (id, full_name, email, phone, data, updated_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET
-                   full_name = excluded.full_name,
-                   email = excluded.email,
-                   phone = excluded.phone,
-                   data = excluded.data,
-                   updated_at_ms = excluded.updated_at_ms`
-              )
-              .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs || nowMs)
-          )
-        );
-        usersRestored = memberItems.length;
+      await chunkRun(
+        memberItems.map((u) =>
+          db
+            .prepare(
+              `INSERT INTO rgf_members (id, full_name, email, phone, data, updated_at_ms)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 full_name = excluded.full_name,
+                 email = excluded.email,
+                 phone = excluded.phone,
+                 data = excluded.data,
+                 updated_at_ms = excluded.updated_at_ms`
+            )
+            .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs || nowMs)
+        )
+      );
+      const usersRestored = memberItems.length;
 
-        await chunkRun(
-          reqItems.map((r) =>
-            db
-              .prepare(
-                `INSERT INTO rgf_requests (id, user_id, type, status, amount, date_label, data, updated_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET
-                   user_id = excluded.user_id,
-                   type = excluded.type,
-                   status = excluded.status,
-                   amount = excluded.amount,
-                   date_label = excluded.date_label,
-                   data = excluded.data,
-                   updated_at_ms = excluded.updated_at_ms`
-              )
-              .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), nowMs)
-          )
-        );
-        requestsRestored = reqItems.length;
+      await chunkRun(
+        reqItems.map((r) =>
+          db
+            .prepare(
+              `INSERT INTO rgf_requests (id, user_id, type, status, amount, date_label, data, updated_at_ms)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 user_id = excluded.user_id,
+                 type = excluded.type,
+                 status = excluded.status,
+                 amount = excluded.amount,
+                 date_label = excluded.date_label,
+                 data = excluded.data,
+                 updated_at_ms = excluded.updated_at_ms`
+            )
+            .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), nowMs)
+        )
+      );
+      const requestsRestored = reqItems.length;
 
-        await chunkRun(
-          orderItems.map((o) =>
-            db
-              .prepare(
-                `INSERT INTO rgf_orders (order_id, request_id, user_id, status, amount, created_at_ms, data)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(order_id) DO UPDATE SET
-                   request_id = excluded.request_id,
-                   user_id = excluded.user_id,
-                   status = excluded.status,
-                   amount = excluded.amount,
-                   data = excluded.data`
-              )
-              .bind(o.orderId, o.requestId || '', o.userId, o.status, o.amount, o.createdAt || nowMs, JSON.stringify(o))
-          )
-        );
-        ordersRestored = orderItems.length;
+      await chunkRun(
+        orderItems.map((o) =>
+          db
+            .prepare(
+              `INSERT INTO rgf_orders (order_id, request_id, user_id, status, amount, created_at_ms, data)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(order_id) DO UPDATE SET
+                 request_id = excluded.request_id,
+                 user_id = excluded.user_id,
+                 status = excluded.status,
+                 amount = excluded.amount,
+                 data = excluded.data`
+            )
+            .bind(o.orderId, o.requestId || '', o.userId, o.status, o.amount, o.createdAt || nowMs, JSON.stringify(o))
+        )
+      );
+      const ordersRestored = orderItems.length;
 
-        await chunkRun(
-          msgItems.map((m) =>
-            db
-              .prepare(
-                `INSERT INTO rgf_support_messages (id, user_id, sender, read_by_admin, read_by_user, data, created_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET
-                   read_by_admin = excluded.read_by_admin,
-                   read_by_user = excluded.read_by_user,
-                   data = excluded.data`
-              )
-              .bind(
-                m.id,
-                m.userId,
-                m.sender,
-                m.readByAdmin ? 1 : 0,
-                m.readByUser ? 1 : 0,
-                JSON.stringify(m),
-                m.createdAtMs || nowMs
-              )
-          )
-        );
-        messagesRestored = msgItems.length;
-      }
+      await chunkRun(
+        msgItems.map((m) =>
+          db
+            .prepare(
+              `INSERT INTO rgf_support_messages (id, user_id, sender, read_by_admin, read_by_user, data, created_at_ms)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 read_by_admin = excluded.read_by_admin,
+                 read_by_user = excluded.read_by_user,
+                 data = excluded.data`
+            )
+            .bind(
+              m.id,
+              m.userId,
+              m.sender,
+              m.readByAdmin ? 1 : 0,
+              m.readByUser ? 1 : 0,
+              JSON.stringify(m),
+              m.createdAtMs || nowMs
+            )
+        )
+      );
+      const messagesRestored = msgItems.length;
 
       let appContentRestored = false;
       if (body.appContent && typeof body.appContent === 'object' && !Array.isArray(body.appContent)) {
@@ -2464,9 +2168,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       kvCache.clear();
       invalidateAdminUsersCache();
 
-      const totalUsers = db.__sb
-        ? await sbCountMembers(db.__sb)
-        : Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
+      const totalUsers = Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
 
       return json({
         ok: true,
@@ -2543,15 +2245,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const userId = decodeURIComponent(adminUserMatch[1]);
-      if (db.__sb) {
-        await sbDeleteMemberCascade(db.__sb, userId);
-      } else {
-        await db.batch([
-          db.prepare('DELETE FROM rgf_members WHERE LOWER(id) = LOWER(?)').bind(userId),
-          db.prepare('DELETE FROM rgf_requests WHERE LOWER(user_id) = LOWER(?)').bind(userId),
-          db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId),
-        ]);
-      }
+      await db.batch([
+        db.prepare('DELETE FROM rgf_members WHERE LOWER(id) = LOWER(?)').bind(userId),
+        db.prepare('DELETE FROM rgf_requests WHERE LOWER(user_id) = LOWER(?)').bind(userId),
+        db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId),
+      ]);
       invalidateAdminUsersCache();
       return json({ ok: true });
     }
@@ -2578,18 +2276,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       // Atomic conditional update prevents concurrent double-credit
       item.status = status;
-      let changed = false;
-      if (db.__sb) {
-        changed = await sbResolveRequestAtomic(db.__sb, reqId, status, item);
-      } else {
-        const updRes = await db
-          .prepare(
-            `UPDATE rgf_requests SET status = ?, data = ?, updated_at_ms = ? WHERE id = ? AND status = 'pending'`
-          )
-          .bind(status, JSON.stringify(item), Date.now(), reqId)
-          .run();
-        changed = Boolean(updRes.meta?.changes);
-      }
+      const updRes = await db
+        .prepare(
+          `UPDATE rgf_requests SET status = ?, data = ?, updated_at_ms = ? WHERE id = ? AND status = 'pending'`
+        )
+        .bind(status, JSON.stringify(item), Date.now(), reqId)
+        .run();
+      const changed = Boolean(updRes.meta?.changes);
       invalidateAdminUsersCache();
       if (!changed) {
         const owner = await getMember(db, item.userId);
@@ -2631,11 +2324,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const reqId = decodeURIComponent(adminReqDeleteMatch[1]);
-      if (db.__sb) {
-        await sbDeleteRequest(db.__sb, reqId);
-      } else {
-        await db.prepare('DELETE FROM rgf_requests WHERE id = ?').bind(reqId).run();
-      }
+      await db.prepare('DELETE FROM rgf_requests WHERE id = ?').bind(reqId).run();
       invalidateAdminUsersCache();
       return json({ ok: true });
     }
@@ -2676,30 +2365,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const updated = list.filter((m) => m.sender === 'admin' && !m.readByUser);
       for (const m of updated) m.readByUser = true;
       if (updated.length > 0) {
-        if (db.__sb) {
-          await sbBulkUpsert(
-            db.__sb,
-            'rgf_support_messages',
-            'id',
-            updated.map((m) => ({
-              id: m.id,
-              user_id: m.userId,
-              sender: m.sender,
-              read_by_admin: m.readByAdmin ? 1 : 0,
-              read_by_user: 1,
-              data: m,
-              created_at_ms: m.createdAtMs || Date.now(),
-            }))
-          );
-        } else {
-          await db.batch(
-            updated.map((m) =>
-              db
-                .prepare(`UPDATE rgf_support_messages SET read_by_user = 1, data = ? WHERE id = ?`)
-                .bind(JSON.stringify(m), m.id)
-            )
-          );
-        }
+        await db.batch(
+          updated.map((m) =>
+            db
+              .prepare(`UPDATE rgf_support_messages SET read_by_user = 1, data = ? WHERE id = ?`)
+              .bind(JSON.stringify(m), m.id)
+          )
+        );
       }
       return json({ ok: true });
     }
@@ -2745,30 +2417,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const updated = list.filter((m) => m.sender === 'user' && !m.readByAdmin);
       for (const m of updated) m.readByAdmin = true;
       if (updated.length > 0) {
-        if (db.__sb) {
-          await sbBulkUpsert(
-            db.__sb,
-            'rgf_support_messages',
-            'id',
-            updated.map((m) => ({
-              id: m.id,
-              user_id: m.userId,
-              sender: m.sender,
-              read_by_admin: 1,
-              read_by_user: m.readByUser ? 1 : 0,
-              data: m,
-              created_at_ms: m.createdAtMs || Date.now(),
-            }))
-          );
-        } else {
-          await db.batch(
-            updated.map((m) =>
-              db
-                .prepare(`UPDATE rgf_support_messages SET read_by_admin = 1, data = ? WHERE id = ?`)
-                .bind(JSON.stringify(m), m.id)
-            )
-          );
-        }
+        await db.batch(
+          updated.map((m) =>
+            db
+              .prepare(`UPDATE rgf_support_messages SET read_by_admin = 1, data = ? WHERE id = ?`)
+              .bind(JSON.stringify(m), m.id)
+          )
+        );
       }
       return json({ ok: true });
     }
@@ -2779,11 +2434,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const userId = decodeURIComponent(adminDelSupportMatch[1]);
-      if (db.__sb) {
-        await sbDeleteSupportMessagesByUser(db.__sb, userId);
-      } else {
-        await db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId).run();
-      }
+      await db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId).run();
       return json({ ok: true });
     }
 

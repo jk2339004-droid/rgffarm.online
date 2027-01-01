@@ -24,7 +24,6 @@ import {
   exportFullServerBackup,
   fetchServerHealthStatus,
   importAdminUsersToServer,
-  migrateD1ToSupabase,
   restoreFullServerBackup
 } from '../utils/userDbApi';
 
@@ -72,8 +71,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     reachable: boolean;
     sqlConfigured: boolean;
     sqlHydrated: boolean;
-    dbEngine?: 'supabase' | 'd1';
-    d1Available?: boolean;
     usersCount: number;
     adminClaimed: boolean;
     httpStatus?: number;
@@ -83,8 +80,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     reachable: false,
     sqlConfigured: false,
     sqlHydrated: false,
-    dbEngine: undefined,
-    d1Available: false,
     usersCount: 0,
     adminClaimed: false,
     httpStatus: undefined,
@@ -93,7 +88,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   const [inlinePass, setInlinePass] = useState<string>('');
   const [inlineBusy, setInlineBusy] = useState<boolean>(false);
   const [inlineError, setInlineError] = useState<string>('');
-  const [migratingD1, setMigratingD1] = useState<boolean>(false);
   const [exportingBackup, setExportingBackup] = useState<boolean>(false);
   const [restoringBackup, setRestoringBackup] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -111,8 +105,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           reachable: h.reachable,
           sqlConfigured: h.sqlConfigured,
           sqlHydrated: h.sqlHydrated,
-          dbEngine: h.dbEngine,
-          d1Available: h.d1Available,
           usersCount: h.usersCount,
           adminClaimed: Boolean(st?.claimed),
           httpStatus: h.httpStatus,
@@ -369,27 +361,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     }
   };
 
-  const handleMigrateD1 = async () => {
-    if (!merchantAdminToken) {
-      showToast('Unlock Admin first before migrating D1 data to Supabase.');
-      return;
-    }
-    setMigratingD1(true);
-    try {
-      const res = await migrateD1ToSupabase(merchantAdminToken);
-      if (!res.ok) {
-        showToast(res.error || 'D1 → Supabase migration failed. Retry after midnight UTC reset.');
-        return;
-      }
-      showToast(
-        `Migrated ALL from Cloudflare D1 → Supabase! ${res.members ?? 0} users, ${res.requests ?? 0} requests, ${res.orders ?? 0} orders, ${res.supportMessages ?? 0} chats, ${res.appStoreKeys ?? 0} settings.`
-      );
-      onRefreshServerUsers();
-    } finally {
-      setMigratingD1(false);
-    }
-  };
-
   return (
     <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5">
       {/* Header */}
@@ -417,27 +388,13 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               <Database className="w-3.5 h-3.5" />
               <span>
                 {serverHealth.reachable && serverHealth.sqlConfigured
-                  ? serverHealth.dbEngine === 'supabase'
-                    ? 'Supabase PostgreSQL Live'
-                    : serverHealth.sqlHydrated
+                  ? serverHealth.sqlHydrated
                     ? 'Cloudflare D1 Live'
                     : 'Database Configured'
                   : serverHealth.reachable
                   ? 'Server Live (File DB)'
                   : 'Preview Mode (Server Offline)'}
               </span>
-            </span>
-          )}
-          {serverHealth.checked && serverHealth.reachable && serverHealth.dbEngine === 'supabase' && (
-            <span
-              className={`px-2.5 py-1 rounded-lg inline-flex items-center gap-1 ${
-                serverHealth.d1Available
-                  ? 'bg-[#e0f2fe] text-[#0369a1]'
-                  : 'bg-[#f1f5f9] text-[#475569]'
-              }`}
-            >
-              <Database className="w-3.5 h-3.5" />
-              <span>{serverHealth.d1Available ? 'D1 Backup Attached' : 'D1 Not Attached'}</span>
             </span>
           )}
           {merchantAdminToken ? (
@@ -678,17 +635,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           <Upload className={`w-3.5 h-3.5 text-[#16a34a] ${restoringBackup ? 'animate-pulse' : ''}`} />
           <span>{restoringBackup ? 'Restoring Backup...' : 'Restore Backup (JSON)'}</span>
         </button>
-        {serverHealth.dbEngine === 'supabase' && serverHealth.d1Available && (
-          <button
-            type="button"
-            onClick={() => void handleMigrateD1()}
-            disabled={!merchantAdminToken || migratingD1}
-            className="px-3 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5"
-          >
-            <Database className={`w-3.5 h-3.5 ${migratingD1 ? 'animate-spin' : ''}`} />
-            <span>{migratingD1 ? 'Migrating D1 → Supabase...' : 'Migrate D1 → Supabase'}</span>
-          </button>
-        )}
         <input
           ref={fileInputRef}
           type="file"

@@ -786,8 +786,6 @@ export async function fetchServerHealthStatus(): Promise<{
   reachable: boolean;
   sqlConfigured: boolean;
   sqlHydrated: boolean;
-  dbEngine?: 'supabase' | 'd1';
-  d1Available?: boolean;
   usersCount: number;
   requestsCount: number;
   httpStatus?: number;
@@ -828,8 +826,6 @@ export async function fetchServerHealthStatus(): Promise<{
       reachable: true,
       sqlConfigured: Boolean(data?.sqlConfigured),
       sqlHydrated: Boolean(data?.sqlHydrated),
-      dbEngine: data?.dbEngine === 'supabase' ? ('supabase' as const) : ('d1' as const),
-      d1Available: Boolean(data?.d1Available),
       usersCount: Number(data?.usersCount) || 0,
       requestsCount: Number(data?.requestsCount) || 0,
       httpStatus: res.status,
@@ -852,45 +848,9 @@ export async function fetchServerHealthStatus(): Promise<{
   }
 }
 
-export async function migrateD1ToSupabase(adminToken: string | null): Promise<{
-  ok: boolean;
-  members?: number;
-  requests?: number;
-  orders?: number;
-  supportMessages?: number;
-  appStoreKeys?: number;
-  error?: string;
-}> {
-  try {
-    const res = await fetch('/api/admin/migrate-d1-to-supabase', {
-      method: 'POST',
-      headers: buildAdminHeaders(adminToken),
-      credentials: 'include'
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) {
-      return {
-        ok: false,
-        error: typeof data?.error === 'string' ? data.error : `Migration failed (HTTP ${res.status}).`
-      };
-    }
-    return {
-      ok: true,
-      members: Number(data.members) || 0,
-      requests: Number(data.requests) || 0,
-      orders: Number(data.orders) || 0,
-      supportMessages: Number(data.supportMessages) || 0,
-      appStoreKeys: Number(data.appStoreKeys) || 0
-    };
-  } catch {
-    return { ok: false, error: 'Server unreachable while migrating D1 data to Supabase.' };
-  }
-}
-
 export interface FullServerBackupPayload {
   version: number;
   exportedAt: string;
-  dbEngine?: 'supabase' | 'd1';
   containsPasswordHashes?: boolean;
   counts?: {
     users: number;
@@ -934,7 +894,6 @@ export async function exportFullServerBackup(adminToken: string | null): Promise
       backup: {
         version: Number(data.version) || 2,
         exportedAt: String(data.exportedAt || new Date().toISOString()),
-        dbEngine: data.dbEngine === 'supabase' ? 'supabase' : 'd1',
         containsPasswordHashes: Boolean(data.containsPasswordHashes),
         counts: data.counts,
         users: Array.isArray(data.users) ? data.users : [],
