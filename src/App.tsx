@@ -1282,7 +1282,7 @@ export default function App() {
           showToast(
             typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
               ? 'Offline Preview Link: Open the live server Admin URL to push controls to Cloud SQL.'
-              : errInfo?.error && !errInfo.isHtml
+              : errInfo?.error && (!errInfo.isHtml || errInfo.code === 'CF_RATE_LIMITED')
               ? errInfo.error
               : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check Cloudflare D1 binding "DB" (rgffarm-db).`
           );
@@ -1381,7 +1381,7 @@ export default function App() {
           showToast(
             typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
               ? 'Offline Preview Link: Open the live server Admin URL so WhatsApp & CMS links save to Cloud SQL.'
-              : errInfo?.error && !errInfo.isHtml
+              : errInfo?.error && (!errInfo.isHtml || errInfo.code === 'CF_RATE_LIMITED')
               ? errInfo.error
               : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check Cloudflare D1 binding "DB" (rgffarm-db).`
           );
@@ -4715,7 +4715,7 @@ export default function App() {
         showToast(
           typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
             ? 'Offline Preview Link: Cannot add client RM from this static preview link. Open the live server Admin URL.'
-            : errInfo?.error && !errInfo.isHtml
+            : errInfo?.error && (!errInfo.isHtml || errInfo.code === 'CF_RATE_LIMITED')
             ? errInfo.error
             : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check Cloudflare D1 binding "DB" (rgffarm-db).`
         );
@@ -4855,7 +4855,7 @@ export default function App() {
         showToast(
           typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
             ? 'Offline Preview Link: Open the live server Admin URL so rejections save to Cloud SQL.'
-            : errInfo?.error && !errInfo.isHtml
+            : errInfo?.error && (!errInfo.isHtml || errInfo.code === 'CF_RATE_LIMITED')
             ? errInfo.error
             : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check Cloudflare D1 binding "DB" (rgffarm-db).`
         );

@@ -191,10 +191,15 @@ export async function fetchMerchantAdminStatus(
       }
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (!ct.includes('application/json')) {
+        const snippet = (await res.text().catch(() => '')).slice(0, 4000).toLowerCase();
+        const isCfRateLimit = snippet.includes('error 1027') || snippet.includes('temporarily rate limited');
         lastMerchantAdminStatusError = {
           httpStatus: res.status,
+          code: isCfRateLimit ? 'CF_RATE_LIMITED' : undefined,
           isHtml: true,
-          error: `Backend returned non-JSON response (HTTP ${res.status}).`,
+          error: isCfRateLimit
+            ? 'Cloudflare Free Plan daily request limit reached (Error 1027). Wait until midnight UTC (6:00 AM BD / 8:00 AM MY) or upgrade Workers Paid ($5/mo).'
+            : `Backend returned non-JSON response (HTTP ${res.status}).`,
         };
         return null;
       }

@@ -799,14 +799,19 @@ export async function fetchServerHealthStatus(): Promise<{
     });
     const ct = res.headers.get('content-type') || '';
     if (!ct.includes('application/json')) {
+      const snippet = (await res.text().catch(() => '')).slice(0, 4000).toLowerCase();
+      const isCfRateLimit = snippet.includes('error 1027') || snippet.includes('temporarily rate limited');
       return {
         reachable: false,
         sqlConfigured: false,
         sqlHydrated: false,
         usersCount: 0,
         requestsCount: 0,
-        httpStatus: res.status,
-        contentType: ct
+        httpStatus: isCfRateLimit ? 429 : res.status,
+        contentType: ct,
+        serverError: isCfRateLimit
+          ? 'Cloudflare Free Plan daily request limit reached (Error 1027). Wait until midnight UTC (6:00 AM BD / 8:00 AM MY) or upgrade Workers Paid ($5/mo).'
+          : undefined
       };
     }
     const data = await res.json().catch(() => ({}));
@@ -834,7 +839,7 @@ export async function fetchServerHealthStatus(): Promise<{
   };
   try {
     const first = await attempt();
-    if (first.reachable || first.httpStatus === 429 || first.httpStatus === 401 || first.httpStatus === 403) {
+    if (first.reachable || first.httpStatus === 429 || first.httpStatus === 401 || first.httpStatus === 403 || first.serverError) {
       return first;
     }
   } catch {

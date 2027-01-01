@@ -57,7 +57,11 @@ import {
   DYNAMIC_BANNER_STYLE_OPTIONS,
   sanitizeHttpUrl
 } from './ThemeAndCommunityBars';
-import { fetchMerchantAdminStatus, ServerMerchantOrder } from '../utils/merchantApi';
+import {
+  fetchMerchantAdminStatus,
+  getLastMerchantAdminStatusError,
+  ServerMerchantOrder
+} from '../utils/merchantApi';
 import {
   SiteConfig,
   InvestmentTier,
@@ -1538,7 +1542,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 ) : (
                   <>
                     <strong className="font-extrabold">Backend API Unreachable on {typeof window !== 'undefined' ? window.location.hostname : 'this domain'}:</strong>{' '}
-                    <span className="font-mono">/api/health</span> is not returning JSON yet. Push this latest build to GitHub so Cloudflare Pages deploys the D1 API, then bind <span className="font-mono">rgffarm-db</span> as <span className="font-mono">DB</span>.
+                    {getLastMerchantAdminStatusError()?.error || (
+                      <>
+                        <span className="font-mono">/api/health</span> is not returning JSON yet. Check Cloudflare Workers limits or bind <span className="font-mono">rgffarm-db</span> as <span className="font-mono">DB</span>.
+                      </>
+                    )}
                   </>
                 )}
               </span>
