@@ -132,7 +132,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         setInlineError(
           typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
             ? 'Backend server is offline on this preview link. Export JSON below & open the live ais-dev link.'
-            : `Backend API (/api) is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check that your host runs the Node.js server.`
+            : `Backend API (/api) is not active on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'} yet. Push this latest build to GitHub & bind D1 "rgffarm-db" as "DB".`
         );
         return;
       }

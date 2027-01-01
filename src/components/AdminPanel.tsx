@@ -1538,7 +1538,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 ) : (
                   <>
                     <strong className="font-extrabold">Backend API Unreachable on {typeof window !== 'undefined' ? window.location.hostname : 'this domain'}:</strong>{' '}
-                    <span className="font-mono">/api/health</span> is not returning JSON here. Ensure your Cloudflare domain routes to the running Node server (<span className="font-mono">npm run build</span> + <span className="font-mono">npm run start</span>), not static-only hosting.
+                    <span className="font-mono">/api/health</span> is not returning JSON yet. Push this latest build to GitHub so Cloudflare Pages deploys the D1 API, then bind <span className="font-mono">rgffarm-db</span> as <span className="font-mono">DB</span>.
                   </>
                 )}
               </span>
@@ -4418,7 +4418,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <div className="bg-[#fef2f2] border border-[#f87171] rounded-xl px-3.5 py-2.5 text-xs font-bold text-[#991b1b]">
                   {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
                     ? 'Static Preview Link: Approvals cannot update Cloud SQL from ais-pre. Open your live Full-Stack Admin URL (ais-dev).'
-                    : `Backend API (/api) is not responding JSON on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check that your Cloudflare domain points to the running Node.js server.`}
+                    : `Backend API (/api) is not active on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'} yet. Push this latest build to GitHub & bind D1 "rgffarm-db" as "DB".`}
                 </div>
               )}
               {serverStatusChecked && serverReachable && !merchantAdminToken && (
