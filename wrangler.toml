@@ -1,0 +1,12 @@
+name = "rgf-royal-goat-farm"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-01-01"
+
+# Attach your Cloudflare D1 database in Cloudflare Pages Dashboard:
+# Settings > Bindings > Add > D1 database > Variable name: DB
+# Or uncomment below with your real D1 database_id from Cloudflare:
+#
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "rgffarm-db"
+# database_id = "YOUR_D1_DATABASE_ID"

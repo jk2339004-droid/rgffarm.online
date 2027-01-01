@@ -790,18 +790,15 @@ export async function fetchServerHealthStatus(): Promise<{
   requestsCount: number;
   httpStatus?: number;
   contentType?: string;
+  serverError?: string;
 }> {
   const attempt = async () => {
-    const base = typeof window !== 'undefined' ? window.location.origin : '';
-    const endpoint = base.includes('rgffarm.online') || base.includes('ais-pre-') || base.includes('ais-dev-') 
-      ? '/api/health' 
-      : `${base}/api/health`;
-    const res = await fetch(endpoint, {
+    const res = await fetch('/api/health', {
       credentials: 'include',
       cache: 'no-store'
     });
     const ct = res.headers.get('content-type') || '';
-    if (!res.ok || !ct.includes('application/json')) {
+    if (!ct.includes('application/json')) {
       return {
         reachable: false,
         sqlConfigured: false,
@@ -813,8 +810,20 @@ export async function fetchServerHealthStatus(): Promise<{
       };
     }
     const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return {
+        reachable: false,
+        sqlConfigured: Boolean(data?.sqlConfigured),
+        sqlHydrated: Boolean(data?.sqlHydrated),
+        usersCount: Number(data?.usersCount) || 0,
+        requestsCount: Number(data?.requestsCount) || 0,
+        httpStatus: res.status,
+        contentType: ct,
+        serverError: typeof data?.error === 'string' ? data.error : undefined
+      };
+    }
     return {
-      reachable: Boolean(data?.ok),
+      reachable: true,
       sqlConfigured: Boolean(data?.sqlConfigured),
       sqlHydrated: Boolean(data?.sqlHydrated),
       usersCount: Number(data?.usersCount) || 0,

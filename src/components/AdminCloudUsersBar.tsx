@@ -69,6 +69,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     usersCount: number;
     adminClaimed: boolean;
     httpStatus?: number;
+    serverError?: string;
   }>({
     checked: false,
     reachable: false,
@@ -76,7 +77,8 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     sqlHydrated: false,
     usersCount: 0,
     adminClaimed: false,
-    httpStatus: undefined
+    httpStatus: undefined,
+    serverError: undefined
   });
   const [inlinePass, setInlinePass] = useState<string>('');
   const [inlineBusy, setInlineBusy] = useState<boolean>(false);
@@ -98,7 +100,8 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           sqlHydrated: h.sqlHydrated,
           usersCount: h.usersCount,
           adminClaimed: Boolean(st?.claimed),
-          httpStatus: h.httpStatus
+          httpStatus: h.httpStatus,
+          serverError: h.serverError
         });
       }
     };
@@ -398,13 +401,15 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               </span>
             </p>
             <p className="text-[#92400e] mt-0.5">
-              {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-') ? (
+              {serverHealth.serverError ? (
+                <span>{serverHealth.serverError}</span>
+              ) : typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-') ? (
                 <>
                   Open the live full-stack <strong>ais-dev</strong> link so all changes connect directly to Cloud SQL.
                 </>
               ) : (
                 <>
-                  <span className="font-mono">/api/health</span> is not returning JSON. Check that your Cloudflare domain forwards traffic to the running Node server (<span className="font-mono">npm run build</span> + <span className="font-mono">npm run start</span>), not static-only hosting.
+                  Push this repo to GitHub so Cloudflare Pages deploys the built-in D1 API (<span className="font-mono">/api/*</span>), then bind your D1 database as <span className="font-mono">DB</span>.
                 </>
               )}
             </p>
