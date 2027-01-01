@@ -62,7 +62,11 @@ export function hasWithdrawnToday(
 ): boolean {
   const todayKey = getMalaysiaDateKey(now);
   return requests.some((r) => {
-    if (r.type !== 'withdraw' || r.userId !== userId || r.status === 'rejected') {
+    if (
+      r.type !== 'withdraw' ||
+      String(r.userId || '').toLowerCase() !== String(userId || '').toLowerCase() ||
+      r.status === 'rejected'
+    ) {
       return false;
     }
     if (r.dateKey) {

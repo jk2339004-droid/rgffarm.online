@@ -46,7 +46,6 @@ import {
   MessageSquare,
   LogOut
 } from 'lucide-react';
-import firebaseConfig from '../../firebase-applet-config.json';
 import { MerchantServerCard } from './MerchantServerCard';
 import { AdminCloudUsersBar } from './AdminCloudUsersBar';
 import { AdminApprovalQueueCard } from './AdminApprovalQueueCard';
@@ -125,9 +124,9 @@ interface AdminPanelProps {
   onMarkSupportReadByAdmin: (userId?: string) => void;
   onClearSupportChat: (userId?: string) => void;
   onAdminCreditDebit: (amount: number, mode: 'credit' | 'debit', userId?: string) => void;
-  onAdminAssignPlan: (planId: string | null) => void;
+  onAdminAssignPlan: (planId: string | null, userId?: string) => void;
   onAdminResetUserToZero: () => void;
-  onAdminResetDailyProgress: () => void;
+  onAdminResetDailyProgress: (userId?: string) => void;
   onAdminAdjustSpinCredits: (userId: string, mode: 'add1' | 'add3' | 'reset') => void;
   activeSpinCredits: number;
   activeTotalSpinsUsed: number;
@@ -193,10 +192,6 @@ interface AdminPanelProps {
     cloudReqs: DepositWithdrawRequest[],
     cloudMessages?: SupportChatMessage[]
   ) => void;
-  fbAdminEmail?: string | null;
-  fbSyncConnecting?: boolean;
-  fbUnauthorizedHost?: string | null;
-  onConnectFirebaseAdmin?: () => void;
   onSaveSiteControls?: (nextCfg?: SiteConfig, silent?: boolean) => void;
   siteControlsSaving?: boolean;
   siteControlsSyncedAt?: string | null;
@@ -280,10 +275,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onRefreshServerUsers,
   onRescueLocalUsers,
   onRestoreCloudData,
-  fbAdminEmail = null,
-  fbSyncConnecting = false,
-  fbUnauthorizedHost = null,
-  onConnectFirebaseAdmin,
   onSaveSiteControls,
   siteControlsSaving = false,
   siteControlsSyncedAt = null,
@@ -366,7 +357,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [merchantAdminToken]);
+  }, [merchantAdminToken, activeTab]);
 
   // Plan editor state
   const [editingPlan, setEditingPlan] = useState<InvestmentTier | null>(null);
@@ -772,9 +763,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     },
     {
       id: 'sync' as const,
-      label: 'Cloud & Server Sync',
+      label: 'Cloud SQL & Sync',
       step: 4,
-      desc: 'Firebase Backup, Server Unlock & Orders',
+      desc: 'Cloud SQL Database, Server Unlock & Orders',
       icon: Cloud
     },
     {
@@ -1310,23 +1301,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {fbAdminEmail ? (
+              {merchantAdminToken ? (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#dcfce7] border border-[#86efac] text-[10.5px] font-extrabold text-[#14532d]">
                   <span className="w-2 h-2 rounded-full bg-[#16a34a]" />
-                  <span>Live Cloud Sync: {fbAdminEmail}</span>
+                  <span>Cloud SQL Live ({serverUserCount ?? managedUsers.length} users)</span>
                 </span>
               ) : (
-                onConnectFirebaseAdmin && (
-                  <button
-                    type="button"
-                    disabled={fbSyncConnecting}
-                    onClick={onConnectFirebaseAdmin}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-[10.5px] font-extrabold shadow-xs transition"
-                  >
-                    <LogIn className="w-3 h-3" />
-                    <span>{fbSyncConnecting ? 'Connecting...' : 'Connect Cloud Sync (Google)'}</span>
-                  </button>
-                )
+                <button
+                  type="button"
+                  onClick={() => (onRequestServerUnlock ? onRequestServerUnlock() : handleTabSelect('sync'))}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#fef3c7] hover:bg-[#fde68a] border border-[#f59e0b] text-[#92400e] text-[10.5px] font-extrabold shadow-xs transition"
+                >
+                  <Lock className="w-3 h-3" />
+                  <span>Unlock Cloud SQL</span>
+                </button>
               )}
               <span className="text-[11px] font-semibold text-[#5c7264]">
                 Active Preview User: <strong className="text-[#14532d]">{activeSessionUserId}</strong>
@@ -1699,7 +1687,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {String(siteConfig.adminPasscode || '').trim() === '1234' && (
+              {!serverAuthState.claimed && String(siteConfig.adminPasscode || '').trim() === '1234' && (
                 <div className="md:col-span-2 bg-[#fffbeb] border border-[#f59e0b] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400e]">
                   <div>
                     <strong className="block font-extrabold">
@@ -2154,7 +2142,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={onAdminResetDailyProgress}
+                    onClick={() => onAdminResetDailyProgress(effectiveSelectedUserId)}
                     className="px-2.5 py-1.5 rounded-lg bg-[#fef3c7] hover:bg-[#fde68a] border border-[#f59e0b] text-[#78350f] text-[10.5px] font-extrabold transition"
                   >
                     Reset Paid Task Progress
@@ -3549,33 +3537,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
 
               {!merchantAdminToken && (
-                fbAdminEmail ? (
-                  <div className="bg-[#f0fdf4] border border-[#86efac] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-[#14532d]">
-                      Google Cloud Live Sync active ({fbAdminEmail}) — All new registrations, deposits, withdrawals &amp; edits sync across your devices automatically.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleTabSelect('sync')}
-                      className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
-                    >
-                      Cloud &amp; Server Sync →
-                    </button>
-                  </div>
-                ) : (
-                  <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-[#92400e]">
-                      Connect Google Cloud Sync or unlock Server Admin in Cloud &amp; Server Sync so all user registrations, deposits &amp; edits sync across every phone.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleTabSelect('sync')}
-                      className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
-                    >
-                      Open Cloud Sync →
-                    </button>
-                  </div>
-                )
+                <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[#92400e]">
+                    Unlock Cloud SQL Server Admin once so all user edits, balance updates &amp; registrations save live across every phone.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => (onRequestServerUnlock ? onRequestServerUnlock() : handleTabSelect('sync'))}
+                    className="px-3 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white text-[11px] font-extrabold shrink-0"
+                  >
+                    Unlock Cloud SQL →
+                  </button>
+                </div>
               )}
 
               {/* Step 1: Status Filter + Search */}
@@ -4165,11 +4138,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               <div className="space-y-2 text-xs pt-1 border-t border-[#e4ece6]">
                 <label className="font-bold text-[#3f5949] block">
-                  Assign Active Plan (Current Preview Session: {activeSessionUserId})
+                  Assign Active Plan for {effectiveSelectedUserId}
                 </label>
                 <select
-                  value={activePlanId || ''}
-                  onChange={(e) => onAdminAssignPlan(e.target.value || null)}
+                  value={
+                    selectedManagedUser
+                      ? selectedManagedUser.activePlanId || ''
+                      : activePlanId || ''
+                  }
+                  onChange={(e) =>
+                    onAdminAssignPlan(e.target.value || null, effectiveSelectedUserId)
+                  }
                   className="w-full px-3 py-2 rounded-xl border border-[#cde0d1] bg-[#f7f9f5] font-bold"
                 >
                   <option value="">-- No Active Plan (Locked) --</option>
@@ -4184,7 +4163,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex flex-wrap gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={onAdminResetDailyProgress}
+                  onClick={() => onAdminResetDailyProgress(effectiveSelectedUserId)}
                   className="px-3 py-2 rounded-xl bg-[#edf6ef] border border-[#cde0d1] text-[#14532d] text-xs font-bold inline-flex items-center gap-1"
                 >
                   <Unlock className="w-3.5 h-3.5" />
@@ -4323,9 +4302,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               {serverReachable && !merchantAdminToken && (
                 <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-[#92400e]">
-                    {fbAdminEmail
-                      ? `Google Inbox (${fbAdminEmail}) is showing requests, but Cloud SQL Server Admin is locked — unlock once so Approve credits client phones!`
-                      : 'Unlock Cloud SQL Server Admin once so approvals credit client wallets across all phones.'}
+                    Unlock Cloud SQL Server Admin once so approvals credit client wallets across all phones.
                   </span>
                   <button
                     type="button"
@@ -4348,7 +4325,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               serverUnlocked={Boolean(merchantAdminToken)}
               serverReachable={serverReachable}
               onRequestServerUnlock={onRequestServerUnlock}
-              cloudSynced={Boolean(fbAdminEmail)}
               onCopyText={(_text, label) => showToast(label)}
               controlledStatusFilter={queueStatusFilter}
               onStatusFilterChange={setQueueStatusFilter}
@@ -4358,17 +4334,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         )}
 
-        {/* ==================== TAB 4: CLOUD BACKUP & LIVE SERVER SYNC ==================== */}
+        {/* ==================== TAB 4: CLOUD SQL DATABASE & LIVE SERVER SYNC ==================== */}
         {activeTab === 'sync' && (
           <div className="space-y-4">
             <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
                 <h2 className="text-sm sm:text-base font-extrabold text-[#132a1c] flex items-center gap-2">
-                  <Cloud className="w-4 h-4 text-[#0284c7]" />
-                  <span>Cloud &amp; Server Sync Center</span>
+                  <Cloud className="w-4 h-4 text-[#16a34a]" />
+                  <span>Cloud SQL &amp; Live Server Center</span>
                 </h2>
                 <p className="text-[11px] text-[#5c7264] mt-0.5">
-                  Step 1: Backup / Restore Users &amp; Requests with Firebase Google Sync · Step 2: Unlock Server &amp; Check Live QR Orders
+                  All 271+ users, deposits, withdrawals, support chats &amp; settings run directly on Cloud SQL across every admin device.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">

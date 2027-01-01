@@ -126,7 +126,7 @@ async function safeApiJson(res: Response): Promise<{ ok: boolean; [k: string]: u
     return {
       ok: false,
       error:
-        'Backend API unavailable on this link (received HTML instead of JSON). Open the live Development/Full-Stack URL or use Firebase Cloud Backup.'
+        'Backend API unavailable on this link (received HTML instead of JSON). Open the live Development/Full-Stack URL to connect Cloud SQL.'
     };
   }
   try {

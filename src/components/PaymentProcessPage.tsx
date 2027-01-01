@@ -586,9 +586,11 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
         'pending',
         receiptImage || undefined
       );
-      if (createdId) {
-        setTrackedRequestId(createdId);
+      if (!createdId) {
+        setPaymentPhase('idle');
+        return;
       }
+      setTrackedRequestId(createdId);
       applyServerOrderState(serverRes.order);
       return;
     }
@@ -606,9 +608,11 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
       'pending',
       receiptImage || undefined
     );
-    if (createdId) {
-      setTrackedRequestId(createdId);
+    if (!createdId) {
+      setPaymentPhase('idle');
+      return;
     }
+    setTrackedRequestId(createdId);
 
     setPaymentPhase('tracking');
     setLastCheckedLabel('Pending · Auto-tracking live');

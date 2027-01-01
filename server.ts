@@ -53,6 +53,7 @@ interface AdminAuthStore {
   salt: string;
   hash: string;
   claimedAt: number;
+  updatedAt?: number;
 }
 
 interface RawBodyRequest extends Request {
@@ -236,10 +237,10 @@ function safeEqualText(a: string, b: string): boolean {
 }
 
 function verifyAdminPassword(candidate: string): boolean {
-  const trimmed = candidate.trim();
+  const trimmed = sanitizeText(candidate, 128);
   if (!trimmed) return false;
 
-  const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+  const envPasscode = sanitizeText(process.env.ADMIN_PASSCODE || '', 128);
   if (envPasscode) {
     return safeEqualText(trimmed, envPasscode);
   }
@@ -1241,11 +1242,11 @@ const DEFAULT_SERVER_TIERS: ServerTierRule[] = [
   { id: 'r2', name: 'R2 · Royal Dairy Herd', minAmount: 450, maxRounds: 10, taskReward: 1.5, durationDays: 365, enabled: true, locked: false },
   { id: 'r3', name: 'R3 · Royal Goat Estate', minAmount: 1350, maxRounds: 20, taskReward: 2.25, durationDays: 365, enabled: true, locked: false },
   { id: 'r4', name: 'R4 · Crowned Milk Estate', minAmount: 4480, maxRounds: 40, taskReward: 4.0, durationDays: 365, enabled: true, locked: true },
-  { id: 'r5', name: 'R5 · Sovereign Herd Reserve', minAmount: 11800, maxRounds: 60, taskReward: 7.0, durationDays: 365, enabled: true, locked: true },
-  { id: 'r6', name: 'R6 · Imperial Goat Sanctuary', minAmount: 28000, maxRounds: 80, taskReward: 12.5, durationDays: 365, enabled: true, locked: true },
-  { id: 'b1', name: 'B1 · Alpine Breeding Pair', minAmount: 300, maxRounds: 8, taskReward: 1.5, durationDays: 365, enabled: true, locked: false },
-  { id: 'b2', name: 'B2 · Boer Pedigree Stud', minAmount: 900, maxRounds: 15, taskReward: 2.4, durationDays: 365, enabled: true, locked: false },
-  { id: 'b3', name: 'B3 · Royal Breeding Ranch', minAmount: 2700, maxRounds: 25, taskReward: 4.5, durationDays: 365, enabled: true, locked: false },
+  { id: 'r5', name: 'R5 · Emerald Pasture Reserve', minAmount: 13440, maxRounds: 80, taskReward: 6.0, durationDays: 365, enabled: true, locked: true },
+  { id: 'r6', name: 'R6 · Imperial Dairy Sanctuary', minAmount: 32400, maxRounds: 150, taskReward: 8.0, durationDays: 365, enabled: true, locked: true },
+  { id: 'g1', name: 'Breeding G1: Boer Kid Rearing', minAmount: 450, maxRounds: 10, taskReward: 1.5, durationDays: 60, enabled: true, locked: true },
+  { id: 'g2', name: 'Breeding G2: Royal Boer Flock', minAmount: 1350, maxRounds: 20, taskReward: 2.25, durationDays: 150, enabled: true, locked: true },
+  { id: 'g3', name: 'Breeding G3: Imperial Goat Reserve', minAmount: 4480, maxRounds: 40, taskReward: 4.0, durationDays: 300, enabled: true, locked: true },
 ];
 
 interface UserDailyProgress {
@@ -1269,9 +1270,101 @@ function getMalaysiaDateKeyServer(): string {
   }
 }
 
+const SERVER_WEEKDAY_MAP: Record<string, number> = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
+
+function getMalaysiaDayIndexServer(date: Date = new Date()): number {
+  try {
+    const shortName = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kuala_Lumpur',
+      weekday: 'short',
+    })
+      .format(date)
+      .slice(0, 3)
+      .toLowerCase();
+    return SERVER_WEEKDAY_MAP[shortName] ?? date.getDay();
+  } catch {
+    return date.getDay();
+  }
+}
+
+function getClosedDayServerState(now: Date = new Date()): {
+  isClosedNow: boolean;
+  incomeBlocked: boolean;
+  withdrawBlocked: boolean;
+  message: string;
+} {
+  const enabled = siteControls ? siteControls.closedDaysEnabled !== false : false;
+  const days =
+    siteControls && Array.isArray(siteControls.closedDaysOfWeek)
+      ? siteControls.closedDaysOfWeek
+      : [0, 6];
+  const dayIndex = getMalaysiaDayIndexServer(now);
+  const isScheduledClosed = enabled && days.includes(dayIndex);
+  const isForcedClosed = Boolean(siteControls && siteControls.closedDaysForceNow);
+  const isClosedNow = isForcedClosed || isScheduledClosed;
+  const blockIncome = siteControls ? siteControls.closedDaysBlockIncome !== false : true;
+  const blockWithdraw = siteControls ? siteControls.closedDaysBlockWithdraw !== false : true;
+  const message =
+    (siteControls?.closedDaysMessage || '').trim() ||
+    'Closed Day active. Daily tasks, income, and withdrawals are temporarily paused.';
+  return {
+    isClosedNow,
+    incomeBlocked: isClosedNow && blockIncome,
+    withdrawBlocked: isClosedNow && blockWithdraw,
+    message,
+  };
+}
+
+function hasUserWithdrawnTodayServer(userId: string, todayKey: string = getMalaysiaDateKeyServer()): boolean {
+  const targetLower = userId.toLowerCase();
+  for (const r of requestsMap.values()) {
+    if (r.type !== 'withdraw' || r.status === 'rejected') continue;
+    if (String(r.userId || '').toLowerCase() !== targetLower) continue;
+    if (r.dateKey) {
+      if (r.dateKey === todayKey) return true;
+      continue;
+    }
+    const match = /^REQ-(\d{12,})/.exec(r.id || '');
+    if (match) {
+      const ts = Number(match[1]);
+      if (Number.isFinite(ts) && ts > 0) {
+        try {
+          const dk = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kuala_Lumpur',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          }).format(new Date(ts));
+          if (dk === todayKey) return true;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function getUserDailyProgress(userId: string): UserDailyProgress {
   const today = getMalaysiaDateKeyServer();
-  const existing = userDailyProgressMap.get(userId);
+  let existing = userDailyProgressMap.get(userId);
+  if (!existing) {
+    const lower = userId.toLowerCase();
+    for (const [k, v] of userDailyProgressMap.entries()) {
+      if (k.toLowerCase() === lower) {
+        existing = v;
+        break;
+      }
+    }
+  }
   if (!existing || existing.dateKey !== today) {
     return { dateKey: today, earned: 0, roundsDone: 0 };
   }
@@ -1485,6 +1578,7 @@ async function ensureSqlHydrated(): Promise<void> {
           salt: parsedAuth.salt,
           hash: parsedAuth.hash,
           claimedAt: typeof parsedAuth.claimedAt === 'number' ? parsedAuth.claimedAt : now,
+          ...(typeof parsedAuth.updatedAt === 'number' ? { updatedAt: parsedAuth.updatedAt } : {}),
         };
         writeJsonAtomic(ADMIN_AUTH_FILE, adminAuthCache);
       } else {
@@ -1736,7 +1830,7 @@ async function startServer(): Promise<void> {
         });
         return;
       }
-      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+      const passcode = sanitizeText(req.body?.passcode, 128);
       if (!verifyAdminPassword(passcode)) {
         res.status(401).json({ ok: false, error: 'Invalid admin passcode.' });
         return;
@@ -1760,7 +1854,7 @@ async function startServer(): Promise<void> {
         });
         return;
       }
-      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const currentPassword = sanitizeText(req.body?.currentPassword, 128);
       const newPassword = sanitizeText(req.body?.newPassword, 128);
       if (!verifyAdminPassword(currentPassword)) {
         res.status(401).json({ ok: false, error: 'Current server password is incorrect.' });
@@ -1770,19 +1864,17 @@ async function startServer(): Promise<void> {
         res.status(400).json({ ok: false, error: 'New password must be at least 4 characters.' });
         return;
       }
+      const now = Date.now();
+      const prevClaimedAt = adminAuthCache?.claimedAt || now;
       const salt = crypto.randomBytes(16).toString('hex');
       const hash = hashPasswordScrypt(newPassword, salt);
-      const authRecord = {
+      const authRecord: AdminAuthStore = {
         salt,
         hash,
-        claimedAt: Date.now(),
-        updatedAt: Date.now(),
+        claimedAt: prevClaimedAt,
+        updatedAt: now,
       };
-      adminAuthCache = {
-        salt: authRecord.salt,
-        hash: authRecord.hash,
-        claimedAt: authRecord.claimedAt,
-      };
+      adminAuthCache = authRecord;
       writeJsonAtomic(ADMIN_AUTH_FILE, authRecord);
       await saveStoreKvSql('admin_auth', authRecord);
       // Revoke all previous sessions across other devices when password changes
@@ -1849,7 +1941,7 @@ async function startServer(): Promise<void> {
 
       const existing = ordersMap.get(orderId);
       if (existing) {
-        if (existing.userId !== userId) {
+        if (existing.userId.toLowerCase() !== userId.toLowerCase()) {
           res.status(409).json({ ok: false, error: 'Order ID already exists.' });
           return;
         }
@@ -1914,8 +2006,9 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const requestedLower = requestedUserId.toLowerCase();
     const list = Array.from(ordersMap.values())
-      .filter((order) => (isAdmin ? true : order.userId === requestedUserId))
+      .filter((order) => (isAdmin ? true : order.userId.toLowerCase() === requestedLower))
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, isAdmin ? 200 : 50)
       .map((order) => publicOrder(order, isAdmin));
@@ -2000,7 +2093,7 @@ async function startServer(): Promise<void> {
         return;
       }
       const claimedBy = sanitizeText(req.body?.userId, 40);
-      if (claimedBy && claimedBy !== order.userId) {
+      if (claimedBy && claimedBy.toLowerCase() !== order.userId.toLowerCase()) {
         res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
         return;
       }
@@ -2054,7 +2147,7 @@ async function startServer(): Promise<void> {
         return;
       }
       const actor = sanitizeText(req.body?.userId, 40);
-      if (actor && actor !== order.userId) {
+      if (actor && actor.toLowerCase() !== order.userId.toLowerCase()) {
         res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
         return;
       }
@@ -2086,7 +2179,7 @@ async function startServer(): Promise<void> {
         return;
       }
       const actor = sanitizeText(req.body?.userId, 40);
-      if (actor && actor !== order.userId) {
+      if (actor && actor.toLowerCase() !== order.userId.toLowerCase()) {
         res.status(403).json({ ok: false, error: 'Order belongs to another member.' });
         return;
       }
@@ -2664,8 +2757,9 @@ async function startServer(): Promise<void> {
       clearRateLimit('user_login', ip);
       const token = createUserSession(res, found.id);
       await saveUserSessionsToSql();
+      const foundLower = found.id.toLowerCase();
       const myRequests = Array.from(requestsMap.values())
-        .filter((r) => r.userId === found.id)
+        .filter((r) => r.userId.toLowerCase() === foundLower)
         .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
         .slice(0, 50);
       res.json({
@@ -2688,7 +2782,7 @@ async function startServer(): Promise<void> {
         res.status(401).json({ ok: false, error: 'Please sign in again to change your password.' });
         return;
       }
-      const u = usersMap.get(sessionUserId);
+      const u = findUserById(sessionUserId);
       if (!u) {
         res.status(404).json({ ok: false, error: 'User account not found.' });
         return;
@@ -2741,20 +2835,20 @@ async function startServer(): Promise<void> {
       res.status(401).json({ ok: false, error: 'User session required.' });
       return;
     }
-    const u = usersMap.get(sessionUserId);
+    const u = findUserById(sessionUserId);
     if (!u) {
       res.status(404).json({ ok: false, error: 'User not found.' });
       return;
     }
     const myRequests = Array.from(requestsMap.values())
-      .filter((r) => r.userId === sessionUserId)
+      .filter((r) => r.userId.toLowerCase() === u.id.toLowerCase())
       .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
       .slice(0, 50);
     res.json({
       ok: true,
       user: publicUser(u),
       requests: myRequests,
-      dailyProgress: getUserDailyProgress(sessionUserId),
+      dailyProgress: getUserDailyProgress(u.id),
       serverNow: Date.now(),
     });
   });
@@ -2766,7 +2860,7 @@ async function startServer(): Promise<void> {
         res.status(401).json({ ok: false, error: 'User session required.' });
         return;
       }
-      const u = usersMap.get(sessionUserId);
+      const u = findUserById(sessionUserId);
       if (!u) {
         res.status(404).json({ ok: false, error: 'User not found.' });
         return;
@@ -2841,7 +2935,7 @@ async function startServer(): Promise<void> {
       }
       const existing = requestsMap.get(id);
       if (existing) {
-        const owner = usersMap.get(existing.userId);
+        const owner = findUserById(existing.userId);
         res.json({ ok: true, request: existing, walletBalance: owner?.walletBalance });
         return;
       }
@@ -2856,6 +2950,14 @@ async function startServer(): Promise<void> {
         });
         return;
       }
+      const minDeposit = siteControls ? Math.max(1, Number(siteControls.minDeposit) || 100) : 100;
+      if (type === 'deposit' && cleanAmount + 0.001 < minDeposit) {
+        res.status(400).json({
+          ok: false,
+          error: `Minimum deposit is RM ${minDeposit.toFixed(2)}.`,
+        });
+        return;
+      }
       if (type === 'deposit' && matchedOwner && matchedOwner.status === 'banned') {
         res.status(403).json({
           ok: false,
@@ -2864,11 +2966,28 @@ async function startServer(): Promise<void> {
         return;
       }
       let updatedWalletBalance: number | undefined;
+      const todayKey = getMalaysiaDateKeyServer();
       if (type === 'withdraw') {
         if (siteControls && siteControls.allowWithdrawals === false) {
           res.status(403).json({
             ok: false,
             error: 'Withdrawals are temporarily paused by Admin.',
+          });
+          return;
+        }
+        const closedState = getClosedDayServerState();
+        if (closedState.withdrawBlocked) {
+          res.status(403).json({
+            ok: false,
+            error: closedState.message,
+          });
+          return;
+        }
+        const minWithdraw = siteControls ? Math.max(1, Number(siteControls.minWithdraw) || 10) : 10;
+        if (cleanAmount + 0.001 < minWithdraw) {
+          res.status(400).json({
+            ok: false,
+            error: `Minimum withdrawal is RM ${minWithdraw.toFixed(2)}.`,
           });
           return;
         }
@@ -2893,6 +3012,13 @@ async function startServer(): Promise<void> {
           });
           return;
         }
+        if (hasUserWithdrawnTodayServer(owner.id, todayKey)) {
+          res.status(409).json({
+            ok: false,
+            error: 'Daily limit reached: You can only withdraw once per day (MYT).',
+          });
+          return;
+        }
         if (owner.walletBalance + 0.001 < cleanAmount) {
           res.status(400).json({ ok: false, error: 'Insufficient wallet balance for withdrawal.' });
           return;
@@ -2913,7 +3039,7 @@ async function startServer(): Promise<void> {
         method: sanitizeText(req.body?.method, 100) || 'DuitNow QR',
         status: 'pending',
         date: sanitizeText(req.body?.date, 64),
-        dateKey: sanitizeText(req.body?.dateKey, 20) || undefined,
+        dateKey: sanitizeText(req.body?.dateKey, 20) || todayKey,
         reference: sanitizeText(req.body?.reference, 200) || undefined,
         receiptImage: isValidReceiptImage(req.body?.receiptImage) ? req.body.receiptImage : undefined,
         createdAtMs: Date.now(),
@@ -2936,9 +3062,13 @@ async function startServer(): Promise<void> {
         res.status(401).json({ ok: false, error: 'Please sign in to activate a plan.' });
         return;
       }
-      const u = usersMap.get(sessionUserId);
+      const u = findUserById(sessionUserId);
       if (!u) {
         res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      if (u.status === 'banned') {
+        res.status(403).json({ ok: false, error: u.banReason || 'Account restricted. Please contact Live Support.' });
         return;
       }
       const tierId = sanitizeText(req.body?.tierId, 64);
@@ -3011,7 +3141,7 @@ async function startServer(): Promise<void> {
 
       u.updatedAtMs = Date.now();
       const today = getMalaysiaDateKeyServer();
-      userDailyProgressMap.set(sessionUserId, { dateKey: today, earned: 0, roundsDone: 0 });
+      userDailyProgressMap.set(u.id, { dateKey: today, earned: 0, roundsDone: 0 });
       await upsertMemberSql(u);
       await saveStoreKvSql('user_daily_progress', serializeDailyProgressMap());
       saveUsers();
@@ -3037,15 +3167,24 @@ async function startServer(): Promise<void> {
         res.status(401).json({ ok: false, error: 'Please sign in to complete tasks.' });
         return;
       }
-      const u = usersMap.get(sessionUserId);
+      const u = findUserById(sessionUserId);
       if (!u) {
         res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      if (u.status === 'banned') {
+        res.status(403).json({ ok: false, error: u.banReason || 'Account restricted. Please contact Live Support.' });
+        return;
+      }
+      const closedState = getClosedDayServerState();
+      if (closedState.incomeBlocked) {
+        res.status(403).json({ ok: false, error: closedState.message });
         return;
       }
       const activePlan = findServerTier(u.activePlanId);
       const isPaidPlan = Boolean(activePlan && Number(activePlan.minAmount) > 0);
       const today = getMalaysiaDateKeyServer();
-      const prog = getUserDailyProgress(sessionUserId);
+      const prog = getUserDailyProgress(u.id);
 
       if (!isPaidPlan) {
         if (u.freeTaskUsed) {
@@ -3062,7 +3201,7 @@ async function startServer(): Promise<void> {
         }
         u.updatedAtMs = Date.now();
         const nextProg: UserDailyProgress = { dateKey: today, earned: credited, roundsDone: 1 };
-        userDailyProgressMap.set(sessionUserId, nextProg);
+        userDailyProgressMap.set(u.id, nextProg);
         await upsertMemberSql(u);
         await saveStoreKvSql('user_daily_progress', serializeDailyProgressMap());
         saveUsers();
@@ -3072,7 +3211,12 @@ async function startServer(): Promise<void> {
 
       const dailyCap = Number(((Number(activePlan!.maxRounds) || 1) * (Number(activePlan!.taskReward) || 0)).toFixed(2));
       const remaining = Math.max(0, Number((dailyCap - prog.earned).toFixed(2)));
-      const mode = req.body?.mode === 'claim' ? 'claim' : 'task';
+      const mode =
+        req.body?.mode === 'claim'
+          ? 'claim'
+          : req.body?.mode === 'ranch_task'
+          ? 'ranch_task'
+          : 'task';
       const requestedAmt = Number(req.body?.amount);
       const rawReward =
         mode === 'claim'
@@ -3087,12 +3231,16 @@ async function startServer(): Promise<void> {
         u.totalEarnings = Number((u.totalEarnings + credited).toFixed(2));
       }
       u.updatedAtMs = Date.now();
+      const nextRoundsDone =
+        mode === 'task'
+          ? Math.min(Number(activePlan!.maxRounds) || 100, prog.roundsDone + 1)
+          : prog.roundsDone;
       const nextProg: UserDailyProgress = {
         dateKey: today,
         earned: Number(Math.min(dailyCap, prog.earned + credited).toFixed(2)),
-        roundsDone: Math.min(Number(activePlan!.maxRounds) || 100, prog.roundsDone + 1),
+        roundsDone: nextRoundsDone,
       };
-      userDailyProgressMap.set(sessionUserId, nextProg);
+      userDailyProgressMap.set(u.id, nextProg);
       await upsertMemberSql(u);
       await saveStoreKvSql('user_daily_progress', serializeDailyProgressMap());
       saveUsers();
@@ -3112,9 +3260,18 @@ async function startServer(): Promise<void> {
         res.status(401).json({ ok: false, error: 'Please sign in to spin.' });
         return;
       }
-      const u = usersMap.get(sessionUserId);
+      const u = findUserById(sessionUserId);
       if (!u) {
         res.status(404).json({ ok: false, error: 'User account not found.' });
+        return;
+      }
+      if (u.status === 'banned') {
+        res.status(403).json({ ok: false, error: u.banReason || 'Account restricted. Please contact Live Support.' });
+        return;
+      }
+      const closedState = getClosedDayServerState();
+      if (closedState.incomeBlocked) {
+        res.status(403).json({ ok: false, error: closedState.message });
         return;
       }
       if (siteControls && siteControls.dailySpinEnabled === false) {
@@ -3469,7 +3626,7 @@ async function startServer(): Promise<void> {
   app.patch('/api/admin/users/:userId', requireAdminAuth, async (req, res) => {
     try {
       const userId = sanitizeText(req.params.userId, 40);
-      const u = usersMap.get(userId);
+      const u = findUserById(userId);
       if (!u) {
         res.status(404).json({ ok: false, error: 'User not found.' });
         return;
@@ -3496,7 +3653,16 @@ async function startServer(): Promise<void> {
       if (typeof req.body?.totalSpinsUsed === 'number' && Number.isFinite(req.body.totalSpinsUsed)) {
         u.totalSpinsUsed = Math.max(0, Math.floor(req.body.totalSpinsUsed));
       }
+      if (Array.isArray(req.body?.paidSpinPlanIdsClaimed)) {
+        u.paidSpinPlanIdsClaimed = req.body.paidSpinPlanIdsClaimed
+          .filter((x: unknown): x is string => typeof x === 'string')
+          .map((x: string) => sanitizeText(x, 64))
+          .filter(Boolean)
+          .slice(0, 50);
+      }
       if (typeof req.body?.freeTaskUsed === 'boolean') u.freeTaskUsed = req.body.freeTaskUsed;
+      if (typeof req.body?.avatarLogo === 'string') u.avatarLogo = sanitizeText(req.body.avatarLogo, 512);
+      if (typeof req.body?.referralCode === 'string') u.referralCode = sanitizeText(req.body.referralCode, 64);
       if (typeof req.body?.validReferralsCount === 'number' && Number.isFinite(req.body.validReferralsCount)) {
         u.validReferralsCount = Math.max(0, Math.floor(req.body.validReferralsCount));
       }
@@ -3546,6 +3712,26 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/admin/users/:userId/reset-daily', requireAdminAuth, async (req, res) => {
+    try {
+      const userId = sanitizeText(req.params.userId, 40);
+      const u = findUserById(userId);
+      const targetId = u ? u.id : userId;
+      if (!targetId || !USER_ID_REGEX.test(targetId)) {
+        res.status(400).json({ ok: false, error: 'Invalid userId.' });
+        return;
+      }
+      const today = getMalaysiaDateKeyServer();
+      const resetProg: UserDailyProgress = { dateKey: today, earned: 0, roundsDone: 0 };
+      userDailyProgressMap.set(targetId, resetProg);
+      await saveStoreKvSql('user_daily_progress', serializeDailyProgressMap());
+      res.json({ ok: true, dailyProgress: resetProg });
+    } catch (err) {
+      console.error('[Admin Reset Daily Error]', err);
+      res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
+    }
+  });
+
   app.delete('/api/admin/users/:userId', requireAdminAuth, async (req, res) => {
     try {
       const userId = sanitizeText(req.params.userId, 40);
@@ -3553,19 +3739,21 @@ async function startServer(): Promise<void> {
         res.status(400).json({ ok: false, error: 'Invalid user ID.' });
         return;
       }
-      if (!usersMap.has(userId)) {
-        // Still clean any orphaned requests/chats if present
-        await deleteRequestsForUserSql(userId);
-        await deleteSupportMessagesForUserSql(userId);
+      const existingUser = findUserById(userId);
+      const canonicalId = existingUser ? existingUser.id : userId;
+      const canonicalLower = canonicalId.toLowerCase();
+      if (!existingUser) {
+        await deleteRequestsForUserSql(canonicalId);
+        await deleteSupportMessagesForUserSql(canonicalId);
         let removedOrphans = 0;
         for (const [rid, r] of requestsMap.entries()) {
-          if (r.userId === userId) {
+          if (r.userId.toLowerCase() === canonicalLower) {
             requestsMap.delete(rid);
             removedOrphans += 1;
           }
         }
         const beforeMsgs = supportMessagesList.length;
-        supportMessagesList = supportMessagesList.filter((m) => m.userId !== userId);
+        supportMessagesList = supportMessagesList.filter((m) => m.userId.toLowerCase() !== canonicalLower);
         if (removedOrphans > 0) saveRequests();
         if (supportMessagesList.length !== beforeMsgs) saveSupportMessages();
         res.json({ ok: true, totalUsers: usersMap.size, deletedOrphans: removedOrphans });
@@ -3573,30 +3761,30 @@ async function startServer(): Promise<void> {
       }
 
       await Promise.all([
-        deleteMemberSql(userId),
-        deleteRequestsForUserSql(userId),
-        deleteSupportMessagesForUserSql(userId),
+        deleteMemberSql(canonicalId),
+        deleteRequestsForUserSql(canonicalId),
+        deleteSupportMessagesForUserSql(canonicalId),
       ]);
-      usersMap.delete(userId);
+      usersMap.delete(canonicalId);
 
       let deletedRequests = 0;
       for (const [rid, r] of requestsMap.entries()) {
-        if (r.userId === userId) {
+        if (r.userId.toLowerCase() === canonicalLower) {
           requestsMap.delete(rid);
           deletedRequests += 1;
         }
       }
       const prevSupportLen = supportMessagesList.length;
-      supportMessagesList = supportMessagesList.filter((m) => m.userId !== userId);
+      supportMessagesList = supportMessagesList.filter((m) => m.userId.toLowerCase() !== canonicalLower);
 
       let revokedSessions = 0;
       for (const [hash, s] of userSessions.entries()) {
-        if (s.userId === userId) {
+        if (s.userId.toLowerCase() === canonicalLower) {
           userSessions.delete(hash);
           revokedSessions += 1;
         }
       }
-      userDailyProgressMap.delete(userId);
+      userDailyProgressMap.delete(canonicalId);
 
       saveUsers();
       if (deletedRequests > 0) saveRequests();
@@ -3650,6 +3838,10 @@ async function startServer(): Promise<void> {
       const linkedOrder =
         item.type === 'deposit' && item.orderId ? ordersMap.get(item.orderId) : undefined;
       const alreadyCreditedByOrder = Boolean(linkedOrder && linkedOrder.credited);
+      if (item.type === 'deposit' && status === 'rejected' && linkedOrder && linkedOrder.status === 'paid') {
+        res.status(409).json({ ok: false, error: 'Deposit order is already paid and cannot be rejected.' });
+        return;
+      }
 
       // Update status synchronously before any await so concurrent calls cannot double-credit
       item.status = status;
@@ -3718,16 +3910,17 @@ async function startServer(): Promise<void> {
         res.status(400).json({ ok: false, error: 'Message text required.' });
         return;
       }
-      const u = usersMap.get(sessionUserId);
+      const u = findUserById(sessionUserId);
+      const canonicalUserId = u ? u.id : sessionUserId;
       const nowTime =
         sanitizeText(req.body?.timestamp, 24) ||
         new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
       const id = sanitizeText(req.body?.id, 80) || `msg-${Date.now()}-${Math.floor(Math.random() * 999)}`;
       const msg: StoredSupportMessage = {
         id,
-        userId: sessionUserId,
+        userId: canonicalUserId,
         sender: 'user',
-        senderName: `${u?.fullName || 'Member'} (${sessionUserId})`,
+        senderName: `${u?.fullName || 'Member'} (${canonicalUserId})`,
         text,
         timestamp: nowTime,
         readByAdmin: false,
@@ -3938,7 +4131,7 @@ async function startServer(): Promise<void> {
         res.status(403).json({ ok: false, error: 'Cash Code redemption is temporarily paused by Admin.' });
         return;
       }
-      const u = usersMap.get(sessionUserId);
+      const u = findUserById(sessionUserId);
       if (!u) {
         res.status(404).json({ ok: false, error: 'User account not found.' });
         return;
@@ -3948,9 +4141,44 @@ async function startServer(): Promise<void> {
         res.status(400).json({ ok: false, error: 'Please enter a valid Cash Code.' });
         return;
       }
-      if (!appContent || !Array.isArray(appContent.cashCodes)) {
-        res.status(404).json({ ok: false, error: `Cash Code "${normalized}" not found.` });
-        return;
+      if (!appContent) {
+        appContent = {
+          gateways: [],
+          tiers: [],
+          ranchTasks: [],
+          cashCodes: [
+            {
+              id: 'cash-welcome-10',
+              code: 'RGF-CASH10',
+              bonusAmount: 10,
+              maxUses: 50,
+              usedCount: 0,
+              redeemedByUserIds: [],
+              enabled: true,
+              note: 'Starter Royal Cash Code Bonus',
+              createdAt: 'Official',
+            },
+          ],
+          moderatorApplications: [],
+          managementRanks: [],
+          planUpgradeReturns: [],
+          publicCms: {},
+          updatedAtMs: Date.now(),
+        };
+      } else if (!Array.isArray(appContent.cashCodes) || appContent.cashCodes.length === 0) {
+        appContent.cashCodes = [
+          {
+            id: 'cash-welcome-10',
+            code: 'RGF-CASH10',
+            bonusAmount: 10,
+            maxUses: 50,
+            usedCount: 0,
+            redeemedByUserIds: [],
+            enabled: true,
+            note: 'Starter Royal Cash Code Bonus',
+            createdAt: 'Official',
+          },
+        ];
       }
       const target = appContent.cashCodes.find((c) => String(c.code || '').trim().toUpperCase() === normalized);
       if (!target) {
@@ -4004,7 +4232,7 @@ async function startServer(): Promise<void> {
         res.status(403).json({ ok: false, error: 'Moderator applications are paused by Admin.' });
         return;
       }
-      const u = usersMap.get(sessionUserId);
+      const u = findUserById(sessionUserId);
       if (!u) {
         res.status(404).json({ ok: false, error: 'User account not found.' });
         return;

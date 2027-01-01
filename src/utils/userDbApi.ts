@@ -301,7 +301,6 @@ export async function fetchMyServerAccount(): Promise<{
   dailyProgress?: UserDailyProgressPayload;
   status?: number;
 }> {
-  if (!getStoredUserSessionToken()) return { ok: false };
   try {
     const res = await fetch('/api/users/me', {
       headers: buildUserHeaders(),
@@ -325,6 +324,7 @@ export async function fetchMyServerAccount(): Promise<{
 
 export async function activatePlanOnServer(tierId: string): Promise<{
   ok: boolean;
+  status?: number;
   user?: ManagedUser;
   closeReturnAmount?: number;
   spinsAwarded?: number;
@@ -332,7 +332,6 @@ export async function activatePlanOnServer(tierId: string): Promise<{
   error?: string;
   backendUnavailable?: boolean;
 }> {
-  if (!getStoredUserSessionToken()) return { ok: false, backendUnavailable: true };
   try {
     const res = await fetch('/api/users/plan/activate', {
       method: 'POST',
@@ -343,11 +342,12 @@ export async function activatePlanOnServer(tierId: string): Promise<{
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      return { ok: false, backendUnavailable: true };
+      return { ok: false, status: res.status, backendUnavailable: true };
     }
     const data = await res.json().catch(() => ({}));
     return {
       ok: Boolean(res.ok && data?.ok),
+      status: res.status,
       user: data?.user,
       closeReturnAmount: data?.closeReturnAmount,
       spinsAwarded: data?.spinsAwarded,
@@ -361,16 +361,16 @@ export async function activatePlanOnServer(tierId: string): Promise<{
 
 export async function completeTaskOnServer(payload: {
   amount?: number;
-  mode?: 'task' | 'claim';
+  mode?: 'task' | 'ranch_task' | 'claim';
 }): Promise<{
   ok: boolean;
+  status?: number;
   credited?: number;
   user?: ManagedUser;
   dailyProgress?: UserDailyProgressPayload;
   error?: string;
   backendUnavailable?: boolean;
 }> {
-  if (!getStoredUserSessionToken()) return { ok: false, backendUnavailable: true };
   try {
     const res = await fetch('/api/users/tasks/complete', {
       method: 'POST',
@@ -381,11 +381,12 @@ export async function completeTaskOnServer(payload: {
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      return { ok: false, backendUnavailable: true };
+      return { ok: false, status: res.status, backendUnavailable: true };
     }
     const data = await res.json().catch(() => ({}));
     return {
       ok: Boolean(res.ok && data?.ok),
+      status: res.status,
       credited: data?.credited,
       user: data?.user,
       dailyProgress: data?.dailyProgress,
@@ -398,12 +399,12 @@ export async function completeTaskOnServer(payload: {
 
 export async function spinWheelOnServer(requestedPrize?: number): Promise<{
   ok: boolean;
+  status?: number;
   bonus?: number;
   user?: ManagedUser;
   error?: string;
   backendUnavailable?: boolean;
 }> {
-  if (!getStoredUserSessionToken()) return { ok: false, backendUnavailable: true };
   try {
     const res = await fetch('/api/users/spin', {
       method: 'POST',
@@ -414,11 +415,12 @@ export async function spinWheelOnServer(requestedPrize?: number): Promise<{
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      return { ok: false, backendUnavailable: true };
+      return { ok: false, status: res.status, backendUnavailable: true };
     }
     const data = await res.json().catch(() => ({}));
     return {
       ok: Boolean(res.ok && data?.ok),
+      status: res.status,
       bonus: data?.bonus,
       user: data?.user,
       error: data?.error
@@ -953,3 +955,24 @@ export async function clearAdminSupportChatOnServer(
   }
 }
 
+export async function resetAdminUserDailyOnServer(
+  adminToken: string | null,
+  userId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!adminToken) return { ok: false, error: 'Unlock Server Admin first.' };
+  try {
+    const res = await fetch(
+      `/api/admin/users/${encodeURIComponent(userId)}/reset-daily`,
+      {
+        method: 'POST',
+        headers: buildAdminHeaders(adminToken),
+        credentials: 'include',
+        cache: 'no-store'
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data?.ok), error: data?.error };
+  } catch {
+    return { ok: false, error: 'Server unreachable.' };
+  }
+}

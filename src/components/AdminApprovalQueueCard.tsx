@@ -23,7 +23,6 @@ interface AdminApprovalQueueCardProps {
   serverUnlocked?: boolean;
   serverReachable?: boolean;
   onRequestServerUnlock?: () => void;
-  cloudSynced?: boolean;
   onCopyText?: (text: string, label: string) => void;
   controlledStatusFilter?: 'pending' | 'approved' | 'rejected' | 'all';
   onStatusFilterChange?: (status: 'pending' | 'approved' | 'rejected' | 'all') => void;
@@ -40,7 +39,6 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
   serverUnlocked = true,
   serverReachable = true,
   onRequestServerUnlock,
-  cloudSynced = false,
   onCopyText,
   controlledStatusFilter,
   onStatusFilterChange,

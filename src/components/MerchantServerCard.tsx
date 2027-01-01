@@ -256,12 +256,12 @@ export const MerchantServerCard: React.FC<MerchantServerCardProps> = ({
                 </p>
                 <p className="text-[11px] leading-relaxed">
                   Ei link-e shudhu static website cholche (jemon Cloudflare Pages ba static preview), tai{' '}
-                  <strong>Live Payment &amp; User Server</strong> unlock kora jacche na.
+                  <strong>Cloud SQL Server</strong> unlock kora jacche na.
                 </p>
                 <p className="text-[11px] leading-relaxed">
-                  • <strong>Firebase Cloud Firestore (139+ users)</strong> o <strong>Export / Import JSON</strong> upore 100% kaj korche.<br />
+                  • <strong>Export / Import JSON</strong> upore 100% kaj korche.<br />
                   • <strong>Full-Stack Server + Cloud SQL</strong> chalate hole live Node server link (ba Cloud Run Publish) open kore{' '}
-                  <strong>Set &amp; Unlock</strong> + <strong>Restore from Cloud</strong> click korun.
+                  <strong>Unlock</strong> click korun.
                 </p>
               </div>
               <button

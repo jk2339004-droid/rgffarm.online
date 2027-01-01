@@ -1,34 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
-  Cloud,
-  CloudDownload,
   CloudUpload,
-  Copy,
   Database,
   Download,
   ExternalLink,
-  LogIn,
-  LogOut,
   RefreshCw,
   ShieldCheck,
   Upload
 } from 'lucide-react';
-import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   DepositWithdrawRequest,
   InvestmentTier,
   ManagedUser,
   SupportChatMessage
 } from '../types/rgf';
-import {
-  backupAllUsersToFirestore,
-  restoreUsersFromFirestore,
-  signInFirebaseAdminWithGoogle,
-  signOutFirebaseAdmin,
-  subscribeFirebaseAdminAuth
-} from '../lib/firebase';
 import {
   claimMerchantAdminPassword,
   fetchMerchantAdminStatus,
@@ -58,30 +44,6 @@ interface AdminCloudUsersBarProps {
   showToast: (msg: string) => void;
 }
 
-function parseFriendlyError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('auth/unauthorized-domain')) {
-    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
-    return `Domain not authorized for Google Sign-In (${host}). Add this domain in Firebase Console -> Authentication -> Settings -> Authorized domains, or open the main ais-dev app link.`;
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed?.error) {
-      if (String(parsed.error).includes('permission')) {
-        return 'Access denied: Sign in with your verified Admin Google account (jk2339004@gmail.com).';
-      }
-      return String(parsed.error);
-    }
-  } catch {
-    // not JSON
-  }
-  if (raw.includes('popup-closed-by-user')) return 'Google sign-in popup was closed.';
-  if (raw.includes('insufficient permissions')) {
-    return 'Access denied: Sign in with your verified Admin Google account (jk2339004@gmail.com).';
-  }
-  return raw.slice(0, 180);
-}
-
 export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   managedUsers,
   requests,
@@ -99,11 +61,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   onServerTokenObtained,
   showToast
 }) => {
-  const [fbUser, setFbUser] = useState<User | null>(null);
-  const [cloudBusy, setCloudBusy] = useState<'signin' | 'backup' | 'restore' | null>(null);
-  const [cloudError, setCloudError] = useState<string>('');
-  const [unauthorizedHost, setUnauthorizedHost] = useState<string>('');
-  const [lastCloudInfo, setLastCloudInfo] = useState<string>('');
   const [serverHealth, setServerHealth] = useState<{
     checked: boolean;
     reachable: boolean;
@@ -123,11 +80,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   const [inlineBusy, setInlineBusy] = useState<boolean>(false);
   const [inlineError, setInlineError] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    const unsub = subscribeFirebaseAdminAuth((u) => setFbUser(u));
-    return () => unsub();
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -180,7 +132,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         ? await claimMerchantAdminPassword(pass)
         : await loginMerchantAdmin(pass);
       if (!authRes.ok || !authRes.token) {
-        setInlineError(authRes.error || 'Incorrect Server Admin password.');
+        setInlineError(authRes.error || 'Incorrect Admin password.');
         return;
       }
       const tok = authRes.token;
@@ -199,7 +151,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       showToast(
         `Saved ALL permanently to Cloud SQL! ${saveRes.totalUsers ?? managedUsers.length} user(s), +${
           saveRes.requestsImported ?? 0
-        } req(s), +${saveRes.messagesImported ?? 0} chat(s) — visible on ALL devices without Firebase!`
+        } req(s), +${saveRes.messagesImported ?? 0} chat(s) — live on ALL devices!`
       );
       onRefreshServerUsers();
     } finally {
@@ -226,17 +178,11 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     };
   }, [managedUsers, tiers]);
 
-  const copyText = (value: string, label: string) => {
-    navigator.clipboard?.writeText(value).catch(() => {});
-    showToast(`${label} copied!`);
-  };
-
   const handleExportUsersBackupJson = () => {
     const stamp = new Date().toISOString().slice(0, 10);
     const payload = {
       exportedAt: new Date().toISOString(),
-      firebaseProjectId: firebaseConfig.projectId,
-      firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+      source: 'Cloud SQL Live Database',
       totalUsers: managedUsers.length,
       totalRequests: requests.length,
       totalSupportMessages: supportMessages.length,
@@ -339,54 +285,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     }
   };
 
-  const handleGoogleSignIn = async () => {
-    setCloudError('');
-    setUnauthorizedHost('');
-    setCloudBusy('signin');
-    try {
-      const u = await signInFirebaseAdminWithGoogle();
-      showToast(`Connected Google Cloud Admin: ${u.email || u.displayName || 'Admin'}`);
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : String(err);
-      if (raw.includes('auth/unauthorized-domain') && typeof window !== 'undefined') {
-        setUnauthorizedHost(window.location.hostname);
-      }
-      setCloudError(parseFriendlyError(err));
-    } finally {
-      setCloudBusy(null);
-    }
-  };
-
-  const handleCloudBackup = async () => {
-    setCloudError('');
-    setCloudBusy('backup');
-    try {
-      const res = await backupAllUsersToFirestore(managedUsers, requests);
-      const stamp = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-      setLastCloudInfo(`Backed up ${res.memberCount} users & ${res.requestCount} requests at ${stamp}`);
-      showToast(`Cloud backup complete! Saved ${res.memberCount} users to Firebase Firestore.`);
-    } catch (err) {
-      setCloudError(parseFriendlyError(err));
-    } finally {
-      setCloudBusy(null);
-    }
-  };
-
-  const handleCloudRestore = async () => {
-    setCloudError('');
-    setCloudBusy('restore');
-    try {
-      const res = await restoreUsersFromFirestore();
-      onRestoreCloudData(res.members, res.requests, res.supportMessages);
-      const stamp = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-      setLastCloudInfo(`Restored ${res.members.length} users & ${res.requests.length} requests at ${stamp}`);
-    } catch (err) {
-      setCloudError(parseFriendlyError(err));
-    } finally {
-      setCloudBusy(null);
-    }
-  };
-
   return (
     <div className="bg-white border border-[#cde0d1] rounded-2xl p-4 space-y-3.5">
       {/* Header */}
@@ -394,21 +292,13 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         <div>
           <h2 className="text-sm font-extrabold text-[#132a1c] flex items-center gap-2">
             <Database className="w-4 h-4 text-[#16a34a]" />
-            <span>Registered Users, Requests &amp; Backup Center</span>
+            <span>Cloud SQL Live Database &amp; Backup Center</span>
           </h2>
           <p className="text-[11px] text-[#5c7264] mt-0.5">
-            All registrations, deposits, withdrawals, support messages, and settings save directly to the live database.
+            Direct Cloud SQL storage — all users, deposits, withdrawals, chats &amp; settings sync across every admin device automatically.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
-          <span
-            className={`px-2.5 py-1 rounded-lg inline-flex items-center gap-1 ${
-              fbUser ? 'bg-[#e0f2fe] text-[#0369a1]' : 'bg-[#f1f5f9] text-[#475569]'
-            }`}
-          >
-            <Cloud className="w-3.5 h-3.5" />
-            <span>{fbUser ? 'Cloud Firestore Connected' : 'Cloud Sign-In Needed'}</span>
-          </span>
           {serverHealth.checked && (
             <span
               className={`px-2.5 py-1 rounded-lg inline-flex items-center gap-1 ${
@@ -416,7 +306,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
                   ? 'bg-[#dcfce7] text-[#15803d]'
                   : serverHealth.reachable
                   ? 'bg-[#fef3c7] text-[#92400e]'
-                  : 'bg-[#f1f5f9] text-[#475569]'
+                  : 'bg-[#fef2f2] text-[#991b1b]'
               }`}
             >
               <Database className="w-3.5 h-3.5" />
@@ -427,19 +317,19 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
                     : 'Cloud SQL Configured'
                   : serverHealth.reachable
                   ? 'Server Live (File DB)'
-                  : 'Cloud-Only Mode'}
+                  : 'Preview Mode (Server Offline)'}
               </span>
             </span>
           )}
           {merchantAdminToken ? (
             <span className="px-2.5 py-1 rounded-lg bg-[#dcfce7] text-[#15803d] inline-flex items-center gap-1">
               <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Admin Unlocked ({serverUserCount ?? stats.total})</span>
+              <span>Admin Connected ({serverUserCount ?? stats.total})</span>
             </span>
           ) : (
             <span className="px-2.5 py-1 rounded-lg bg-[#fef3c7] text-[#92400e] inline-flex items-center gap-1">
               <AlertTriangle className="w-3.5 h-3.5" />
-              <span>Unlock Admin below</span>
+              <span>Unlock Cloud SQL below</span>
             </span>
           )}
         </div>
@@ -481,7 +371,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           >
             {effectiveLocalOnlyCount}
           </p>
-          <p className="text-[11px] font-bold text-[#5c7264]">Browser-Only</p>
+          <p className="text-[11px] font-bold text-[#5c7264]">Pending Sync</p>
         </div>
       </div>
 
@@ -494,7 +384,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               <span>Preview Link Detected — Cloud SQL Server is Offline Here</span>
             </p>
             <p className="text-[#92400e] mt-0.5">
-              To save all {stats.total} users permanently to Cloud SQL: tap <strong>Export Backup (JSON)</strong>, open the live <strong>ais-dev</strong> link, then tap <strong>Import Backup (JSON)</strong>.
+              Open the live full-stack <strong>ais-dev</strong> link so all changes connect directly to Cloud SQL.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -527,16 +417,16 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
               <span>
                 {effectiveLocalOnlyCount > 0
-                  ? `${effectiveLocalOnlyCount} user(s) waiting to be saved to Cloud SQL (Live Server currently has ${serverHealth.usersCount})`
+                  ? `${effectiveLocalOnlyCount} user(s) waiting to sync to Cloud SQL (Live Server currently has ${serverHealth.usersCount})`
                   : serverHealth.adminClaimed
-                  ? 'Unlock Cloud SQL below to view & auto-save all live users'
-                  : `Set Admin Password once to lock & save ALL ${stats.total} users to Cloud SQL`}
+                  ? 'Unlock Cloud SQL below to view & manage all live users'
+                  : `Set Admin Password once to connect Cloud SQL (${stats.total} users ready)`}
               </span>
             </p>
             <p className="text-[#92400e] mt-0.5">
               {serverHealth.adminClaimed
-                ? 'Enter your Server Admin password once — all browser users, deposits, withdrawals & chats will immediately save to Cloud SQL.'
-                : 'No password is set on Cloud SQL yet. Choose a password (min 4 chars) and tap the green button — every user & request saves permanently for ALL devices.'}
+                ? 'Enter your Cloud SQL Admin password once to unlock live multi-device management.'
+                : 'No password is saved on Cloud SQL yet. Choose a password (min 4 chars) to lock Admin & sync all devices.'}
             </p>
           </div>
           <div className="flex flex-col sm:flex-row gap-2">
@@ -546,7 +436,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               onChange={(e) => setInlinePass(e.target.value)}
               placeholder={
                 serverHealth.adminClaimed
-                  ? 'Enter Server Admin password'
+                  ? 'Enter Cloud SQL Admin password'
                   : 'Set Admin password (min 4 chars)'
               }
               className="flex-1 px-3 py-2 rounded-xl border border-[#fcd34d] bg-white text-xs font-mono font-bold text-[#132a1c]"
@@ -559,10 +449,10 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               <CloudUpload className="w-3.5 h-3.5" />
               <span>
                 {inlineBusy
-                  ? 'Saving to Cloud SQL...'
+                  ? 'Connecting Cloud SQL...'
                   : serverHealth.adminClaimed
-                  ? `Unlock & Save ALL (${stats.total})`
-                  : `Set Password & Save ALL (${stats.total})`}
+                  ? 'Unlock Cloud SQL Now'
+                  : 'Set Password & Connect Cloud SQL'}
               </span>
             </button>
           </div>
@@ -575,12 +465,10 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           <div className="text-[11.5px] text-[#78350f]">
             <p className="font-extrabold flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
-              <span>
-                {effectiveLocalOnlyCount} user(s) are NOT saved in Cloud SQL yet!
-              </span>
+              <span>{effectiveLocalOnlyCount} user(s) waiting to sync to Cloud SQL!</span>
             </p>
             <p className="text-[#92400e] mt-0.5">
-              Auto-save is active — or tap the button to immediately save all users, requests &amp; chats to Cloud SQL for ALL devices.
+              Tap Save ALL to immediately sync every user, request &amp; chat to Cloud SQL across all devices.
             </p>
           </div>
           <button
@@ -601,12 +489,12 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         <div className="rounded-xl border border-[#86efac] bg-[#f0fdf4] px-3 py-2 text-[11.5px] font-bold text-[#14532d] flex items-center gap-2">
           <ShieldCheck className="w-4 h-4 text-[#16a34a] shrink-0" />
           <span>
-            All {serverUserCount} users are saved permanently in Cloud SQL — visible from ANY device without Google Cloud Sync!
+            Cloud SQL Connected — All {serverUserCount} users, requests &amp; settings are live across every admin device!
           </span>
         </div>
       ) : null}
 
-      {/* Server & JSON Backup Action Buttons */}
+      {/* Cloud SQL & JSON Backup Action Buttons */}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
@@ -626,7 +514,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
         >
           <CloudUpload className="w-3.5 h-3.5" />
           <span>
-            Rescue Browser Users{effectiveLocalOnlyCount > 0 ? ` (${effectiveLocalOnlyCount})` : ''}
+            Sync Browser Users{effectiveLocalOnlyCount > 0 ? ` (${effectiveLocalOnlyCount})` : ''}
           </span>
         </button>
 
@@ -657,7 +545,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
 
         {lastServerSyncAt && (
           <span className="text-[11px] text-[#5c7264] font-semibold ml-auto">
-            Last server sync: {lastServerSyncAt}
+            Last Cloud SQL sync: {lastServerSyncAt}
           </span>
         )}
       </div>
@@ -665,93 +553,6 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       {serverSyncError && (
         <div className="text-[11px] font-bold text-[#991b1b] bg-[#fef2f2] border border-[#fecaca] rounded-xl px-3 py-2">
           {serverSyncError}
-        </div>
-      )}
-
-      {/* Firebase Cloud Firestore Backup / Restore Row */}
-      <div className="border-t border-[#e4ece6] pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <div className="flex items-center gap-2 min-w-0">
-          <Cloud className="w-4 h-4 text-[#0284c7] shrink-0" />
-          <div className="min-w-0">
-            <p className="text-xs font-extrabold text-[#132a1c] truncate">
-              Firebase Cloud Firestore Backup &amp; Restore
-              {fbUser ? ` · ${fbUser.email || 'Signed In'}` : ''}
-            </p>
-            <p className="text-[11px] text-[#5c7264] truncate">
-              {lastCloudInfo ||
-                'Works directly from browser even if server backend is offline (zero passwords stored in cloud).'}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!fbUser ? (
-            <button
-              type="button"
-              onClick={() => void handleGoogleSignIn()}
-              disabled={cloudBusy !== null}
-              className="px-3 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center gap-1.5"
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              <span>{cloudBusy === 'signin' ? 'Connecting...' : 'Google Admin Sign In'}</span>
-            </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => void handleCloudBackup()}
-                disabled={cloudBusy !== null}
-                className="px-3 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center gap-1.5"
-              >
-                <CloudUpload className="w-3.5 h-3.5" />
-                <span>{cloudBusy === 'backup' ? 'Backing Up...' : 'Backup to Cloud'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCloudRestore()}
-                disabled={cloudBusy !== null}
-                className="px-3 py-2 rounded-xl bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] disabled:opacity-60 text-[#0c4a6e] text-xs font-extrabold inline-flex items-center gap-1.5"
-              >
-                <CloudDownload className="w-3.5 h-3.5" />
-                <span>{cloudBusy === 'restore' ? 'Restoring...' : 'Restore from Cloud'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void signOutFirebaseAdmin()}
-                title="Sign out of Google Cloud Admin"
-                className="p-2 rounded-xl bg-[#f1f5f9] hover:bg-[#e2e8f0] text-[#475569]"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-
-      {cloudError && (
-        <div className="text-[11px] font-bold text-[#991b1b] bg-[#fef2f2] border border-[#fecaca] rounded-xl px-3 py-2.5 space-y-2">
-          <p>{cloudError}</p>
-          {unauthorizedHost && (
-            <div className="flex flex-wrap items-center gap-2 pt-0.5">
-              <button
-                type="button"
-                onClick={() => copyText(unauthorizedHost, 'Domain name')}
-                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#fee2e2] border border-[#fca5a5] text-[#991b1b] text-[10.5px] font-extrabold inline-flex items-center gap-1"
-              >
-                <Copy className="w-3 h-3" />
-                <span>Copy Domain ({unauthorizedHost})</span>
-              </button>
-              <a
-                href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-2.5 py-1.5 rounded-lg bg-[#991b1b] hover:bg-[#7f1d1d] text-white text-[10.5px] font-extrabold inline-flex items-center gap-1"
-              >
-                <ExternalLink className="w-3 h-3" />
-                <span>Add in Firebase Authorized Domains</span>
-              </a>
-            </div>
-          )}
         </div>
       )}
     </div>
