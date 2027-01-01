@@ -764,7 +764,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         sqlConfigured: false,
         sqlHydrated: false,
         error:
-          'Cloudflare D1 database binding "DB" is not configured yet. Go to Cloudflare Pages > Settings > Bindings > Add D1 Database with variable name "DB", then redeploy.',
+          'Cloudflare D1 database binding "DB" is not configured yet. Go to Cloudflare Workers & Pages > goatinvestmant > Settings > Bindings > Add D1 Database (rgffarm-db) with variable name "DB", then redeploy.',
       },
       503
     );

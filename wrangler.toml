@@ -1,12 +1,22 @@
-name = "rgf-royal-goat-farm"
-pages_build_output_dir = "dist"
+name = "goatinvestmant"
+main = "worker.ts"
 compatibility_date = "2026-01-01"
+keep_vars = true
 
-# Attach your Cloudflare D1 database in Cloudflare Pages Dashboard:
-# Settings > Bindings > Add > D1 database > Variable name: DB
-# Or uncomment below with your real D1 database_id from Cloudflare:
+[build]
+command = "npm run build"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api", "/api/*"]
+
+# Connect your Cloudflare D1 database (rgffarm-db) so every deploy keeps it bound:
+# Find your Database ID in Cloudflare Dashboard > Storage & Databases > D1 > rgffarm-db
+# Uncomment the 4 lines below and replace PASTE_YOUR_D1_DATABASE_ID_HERE with that UUID:
 #
 # [[d1_databases]]
 # binding = "DB"
 # database_name = "rgffarm-db"
-# database_id = "YOUR_D1_DATABASE_ID"
+# database_id = "PASTE_YOUR_D1_DATABASE_ID_HERE"
