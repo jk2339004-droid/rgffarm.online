@@ -15,8 +15,40 @@ interface D1Database {
   batch(statements: D1PreparedStatement[]): Promise<unknown[]>;
 }
 
+import {
+  resolveSupabaseConfig,
+  sbBulkUpsert,
+  sbCountMembers,
+  sbDeleteMemberCascade,
+  sbDeleteRequest,
+  sbDeleteSupportMessagesByUser,
+  sbGetKv,
+  sbGetMember,
+  sbGetMemberByEmail,
+  sbGetOrderById,
+  sbGetRequestById,
+  sbHealthCounts,
+  sbListMemberPhones,
+  sbListMembers,
+  sbListOrders,
+  sbListRequests,
+  sbListSupportMessages,
+  sbResolveRequestAtomic,
+  sbSetKv,
+  sbUpsertMember,
+  sbUpsertOrder,
+  sbUpsertRequest,
+  sbUpsertSupportMessage,
+  type SupabaseConfig,
+} from './supabaseDb';
+
+type DbHandle = D1Database & { __sb?: SupabaseConfig };
+
 interface PagesEnv {
   DB?: D1Database;
+  SUPABASE_URL?: string;
+  SUPABASE_SECRET_KEY?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
   ADMIN_PASSCODE?: string;
   MERCHANT_PROVIDER?: string;
   MERCHANT_WEBHOOK_SECRET?: string;
@@ -403,45 +435,59 @@ async function ensureSchema(db: D1Database): Promise<void> {
   schemaReady = true;
 }
 
-async function getKv<T>(db: D1Database, key: string): Promise<T | null> {
+function cacheKey(db: DbHandle, key: string): string {
+  return `${db.__sb ? 'sb' : 'd1'}:${key}`;
+}
+
+async function getKv<T>(db: DbHandle, key: string): Promise<T | null> {
   const ttl = KV_CACHE_TTL_MS[key];
+  const ck = cacheKey(db, key);
   if (ttl) {
-    const cached = kvCache.get(key);
+    const cached = kvCache.get(ck);
     if (cached && cached.exp > Date.now()) {
       return cached.value as T | null;
     }
   }
-  const row = await db
-    .prepare('SELECT data FROM rgf_app_store WHERE key = ?')
-    .bind(key)
-    .first<{ data: string }>();
   let parsed: T | null = null;
-  if (row?.data) {
-    try {
-      parsed = JSON.parse(row.data) as T;
-    } catch {
-      parsed = null;
+  if (db.__sb) {
+    parsed = await sbGetKv<T>(db.__sb, key);
+  } else {
+    const row = await db
+      .prepare('SELECT data FROM rgf_app_store WHERE key = ?')
+      .bind(key)
+      .first<{ data: string }>();
+    if (row?.data) {
+      try {
+        parsed = JSON.parse(row.data) as T;
+      } catch {
+        parsed = null;
+      }
     }
   }
   if (ttl) {
-    kvCache.set(key, { value: parsed, exp: Date.now() + ttl });
+    kvCache.set(ck, { value: parsed, exp: Date.now() + ttl });
   }
   return parsed;
 }
 
-async function setKv(db: D1Database, key: string, value: unknown): Promise<void> {
-  await db
-    .prepare(
-      `INSERT INTO rgf_app_store (key, data, updated_at_ms) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET data = excluded.data, updated_at_ms = excluded.updated_at_ms`
-    )
-    .bind(key, JSON.stringify(value), Date.now())
-    .run();
-  const ttl = KV_CACHE_TTL_MS[key];
-  if (ttl) {
-    kvCache.set(key, { value, exp: Date.now() + ttl });
+async function setKv(db: DbHandle, key: string, value: unknown): Promise<void> {
+  if (db.__sb) {
+    await sbSetKv(db.__sb, key, value);
   } else {
-    kvCache.delete(key);
+    await db
+      .prepare(
+        `INSERT INTO rgf_app_store (key, data, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET data = excluded.data, updated_at_ms = excluded.updated_at_ms`
+      )
+      .bind(key, JSON.stringify(value), Date.now())
+      .run();
+  }
+  const ttl = KV_CACHE_TTL_MS[key];
+  const ck = cacheKey(db, key);
+  if (ttl) {
+    kvCache.set(ck, { value, exp: Date.now() + ttl });
+  } else {
+    kvCache.delete(ck);
   }
   if (key === 'app_content' || key === 'admin_auth') {
     healthCache = null;
@@ -453,7 +499,8 @@ function publicUser(u: StoredUser): Record<string, unknown> {
   return rest;
 }
 
-async function getMember(db: D1Database, userId: string): Promise<StoredUser | null> {
+async function getMember(db: DbHandle, userId: string): Promise<StoredUser | null> {
+  if (db.__sb) return sbGetMember<StoredUser>(db.__sb, userId);
   const row = await db
     .prepare('SELECT data FROM rgf_members WHERE LOWER(id) = LOWER(?) LIMIT 1')
     .bind(userId)
@@ -466,7 +513,8 @@ async function getMember(db: D1Database, userId: string): Promise<StoredUser | n
   }
 }
 
-async function getMemberByEmail(db: D1Database, email: string): Promise<StoredUser | null> {
+async function getMemberByEmail(db: DbHandle, email: string): Promise<StoredUser | null> {
+  if (db.__sb) return sbGetMemberByEmail<StoredUser>(db.__sb, email);
   const clean = email.trim().toLowerCase();
   if (!clean) return null;
   const row = await db
@@ -481,25 +529,33 @@ async function getMemberByEmail(db: D1Database, email: string): Promise<StoredUs
   }
 }
 
-async function upsertMember(db: D1Database, u: StoredUser): Promise<void> {
+async function upsertMember(db: DbHandle, u: StoredUser): Promise<void> {
   u.updatedAtMs = Date.now();
-  await db
-    .prepare(
-      `INSERT INTO rgf_members (id, full_name, email, phone, data, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         full_name = excluded.full_name,
-         email = excluded.email,
-         phone = excluded.phone,
-         data = excluded.data,
-         updated_at_ms = excluded.updated_at_ms`
-    )
-    .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs)
-    .run();
+  if (db.__sb) {
+    await sbUpsertMember(db.__sb, u);
+  } else {
+    await db
+      .prepare(
+        `INSERT INTO rgf_members (id, full_name, email, phone, data, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           full_name = excluded.full_name,
+           email = excluded.email,
+           phone = excluded.phone,
+           data = excluded.data,
+           updated_at_ms = excluded.updated_at_ms`
+      )
+      .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs)
+      .run();
+  }
   invalidateAdminUsersCache();
 }
 
-async function listMembers(db: D1Database): Promise<StoredUser[]> {
+async function listMembers(db: DbHandle): Promise<StoredUser[]> {
+  if (db.__sb) {
+    const out = await sbListMembers<StoredUser>(db.__sb);
+    return out.sort((a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0));
+  }
   const res = await db
     .prepare('SELECT data FROM rgf_members ORDER BY updated_at_ms DESC LIMIT 5000')
     .all<{ data: string }>();
@@ -514,7 +570,8 @@ async function listMembers(db: D1Database): Promise<StoredUser[]> {
   return out.sort((a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0));
 }
 
-async function getRequestById(db: D1Database, id: string): Promise<StoredRequest | null> {
+async function getRequestById(db: DbHandle, id: string): Promise<StoredRequest | null> {
+  if (db.__sb) return sbGetRequestById<StoredRequest>(db.__sb, id);
   const row = await db
     .prepare('SELECT data FROM rgf_requests WHERE id = ? LIMIT 1')
     .bind(id)
@@ -527,26 +584,34 @@ async function getRequestById(db: D1Database, id: string): Promise<StoredRequest
   }
 }
 
-async function upsertRequest(db: D1Database, r: StoredRequest): Promise<void> {
-  await db
-    .prepare(
-      `INSERT INTO rgf_requests (id, user_id, type, status, amount, date_label, data, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         user_id = excluded.user_id,
-         type = excluded.type,
-         status = excluded.status,
-         amount = excluded.amount,
-         date_label = excluded.date_label,
-         data = excluded.data,
-         updated_at_ms = excluded.updated_at_ms`
-    )
-    .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), Date.now())
-    .run();
+async function upsertRequest(db: DbHandle, r: StoredRequest): Promise<void> {
+  if (db.__sb) {
+    await sbUpsertRequest(db.__sb, r);
+  } else {
+    await db
+      .prepare(
+        `INSERT INTO rgf_requests (id, user_id, type, status, amount, date_label, data, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           user_id = excluded.user_id,
+           type = excluded.type,
+           status = excluded.status,
+           amount = excluded.amount,
+           date_label = excluded.date_label,
+           data = excluded.data,
+           updated_at_ms = excluded.updated_at_ms`
+      )
+      .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), Date.now())
+      .run();
+  }
   invalidateAdminUsersCache();
 }
 
-async function listRequests(db: D1Database, userId?: string): Promise<StoredRequest[]> {
+async function listRequests(db: DbHandle, userId?: string): Promise<StoredRequest[]> {
+  if (db.__sb) {
+    const out = await sbListRequests<StoredRequest>(db.__sb, userId);
+    return out.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+  }
   const res = userId
     ? await db
         .prepare('SELECT data FROM rgf_requests WHERE LOWER(user_id) = LOWER(?) ORDER BY updated_at_ms DESC LIMIT 100')
@@ -566,7 +631,8 @@ async function listRequests(db: D1Database, userId?: string): Promise<StoredRequ
   return out.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
 }
 
-async function getOrderById(db: D1Database, orderId: string): Promise<StoredOrder | null> {
+async function getOrderById(db: DbHandle, orderId: string): Promise<StoredOrder | null> {
+  if (db.__sb) return sbGetOrderById<StoredOrder>(db.__sb, orderId);
   const row = await db
     .prepare('SELECT data FROM rgf_orders WHERE order_id = ? LIMIT 1')
     .bind(orderId)
@@ -579,7 +645,11 @@ async function getOrderById(db: D1Database, orderId: string): Promise<StoredOrde
   }
 }
 
-async function upsertOrder(db: D1Database, o: StoredOrder): Promise<void> {
+async function upsertOrder(db: DbHandle, o: StoredOrder): Promise<void> {
+  if (db.__sb) {
+    await sbUpsertOrder(db.__sb, o);
+    return;
+  }
   await db
     .prepare(
       `INSERT INTO rgf_orders (order_id, request_id, user_id, status, amount, created_at_ms, data)
@@ -595,7 +665,8 @@ async function upsertOrder(db: D1Database, o: StoredOrder): Promise<void> {
     .run();
 }
 
-async function listOrders(db: D1Database): Promise<StoredOrder[]> {
+async function listOrders(db: DbHandle): Promise<StoredOrder[]> {
+  if (db.__sb) return sbListOrders<StoredOrder>(db.__sb);
   const res = await db
     .prepare('SELECT data FROM rgf_orders ORDER BY created_at_ms DESC LIMIT 1000')
     .all<{ data: string }>();
@@ -610,7 +681,11 @@ async function listOrders(db: D1Database): Promise<StoredOrder[]> {
   return out;
 }
 
-async function upsertSupportMessage(db: D1Database, m: SupportMsg): Promise<void> {
+async function upsertSupportMessage(db: DbHandle, m: SupportMsg): Promise<void> {
+  if (db.__sb) {
+    await sbUpsertSupportMessage(db.__sb, m);
+    return;
+  }
   await db
     .prepare(
       `INSERT INTO rgf_support_messages (id, user_id, sender, read_by_admin, read_by_user, data, created_at_ms)
@@ -632,7 +707,8 @@ async function upsertSupportMessage(db: D1Database, m: SupportMsg): Promise<void
     .run();
 }
 
-async function listSupportMessages(db: D1Database, userId?: string): Promise<SupportMsg[]> {
+async function listSupportMessages(db: DbHandle, userId?: string): Promise<SupportMsg[]> {
+  if (db.__sb) return sbListSupportMessages<SupportMsg>(db.__sb, userId);
   const res = userId
     ? await db
         .prepare('SELECT data FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?) ORDER BY created_at_ms ASC LIMIT 300')
@@ -814,52 +890,83 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return new Response(null, { status: 204 });
   }
 
-  const db = env.DB;
-  if (!db) {
+  const sbCfg = resolveSupabaseConfig(env);
+  let db: DbHandle;
+  if (sbCfg) {
+    db = {
+      __sb: sbCfg,
+      prepare: () => {
+        throw new Error('Unexpected direct D1 query while Supabase backend is active.');
+      },
+      exec: async () => ({}),
+      batch: async () => [],
+    } as DbHandle;
+  } else if (env.DB) {
+    db = env.DB as DbHandle;
+    try {
+      await ensureSchema(db);
+    } catch (err) {
+      return json({ ok: false, error: 'D1 schema init failed.', detail: String(err) }, 500);
+    }
+  } else {
     return json(
       {
         ok: false,
-        service: 'rgf-cloudflare-d1',
+        service: 'rgf-backend',
         d1Configured: false,
         sqlConfigured: false,
         sqlHydrated: false,
         error:
-          'Cloudflare D1 database binding "DB" is not configured yet. Go to Cloudflare Workers & Pages > goatinvestmant > Settings > Bindings > Add D1 Database (rgffarm-db) with variable name "DB", then redeploy.',
+          'No database configured yet. Add SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY (recommended) or bind D1 "rgffarm-db" as "DB".',
       },
       503
     );
   }
 
   try {
-    await ensureSchema(db);
-  } catch (err) {
-    return json({ ok: false, error: 'D1 schema init failed.', detail: String(err) }, 500);
-  }
-
-  try {
     // ---------------- Health ----------------
     if (method === 'GET' && path === '/api/health') {
-      if (healthCache && healthCache.exp > Date.now()) {
+      if (healthCache && healthCache.exp > Date.now() && healthCache.payload.dbEngine === (db.__sb ? 'supabase' : 'd1')) {
         return json({ ...healthCache.payload, serverNow: Date.now(), cached: true });
       }
-      const [uCnt, rCnt, oCnt, mCnt, content, adminAuth] = await Promise.all([
-        db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>(),
-        db.prepare('SELECT COUNT(*) as c FROM rgf_requests').first<{ c: number }>(),
-        db.prepare('SELECT COUNT(*) as c FROM rgf_orders').first<{ c: number }>(),
-        db.prepare('SELECT COUNT(*) as c FROM rgf_support_messages').first<{ c: number }>(),
+      let usersCount = 0;
+      let requestsCount = 0;
+      let ordersCount = 0;
+      let supportMessagesCount = 0;
+      if (db.__sb) {
+        const counts = await sbHealthCounts(db.__sb);
+        usersCount = counts.usersCount;
+        requestsCount = counts.requestsCount;
+        ordersCount = counts.ordersCount;
+        supportMessagesCount = counts.supportMessagesCount;
+      } else {
+        const [uCnt, rCnt, oCnt, mCnt] = await Promise.all([
+          db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>(),
+          db.prepare('SELECT COUNT(*) as c FROM rgf_requests').first<{ c: number }>(),
+          db.prepare('SELECT COUNT(*) as c FROM rgf_orders').first<{ c: number }>(),
+          db.prepare('SELECT COUNT(*) as c FROM rgf_support_messages').first<{ c: number }>(),
+        ]);
+        usersCount = Number(uCnt?.c) || 0;
+        requestsCount = Number(rCnt?.c) || 0;
+        ordersCount = Number(oCnt?.c) || 0;
+        supportMessagesCount = Number(mCnt?.c) || 0;
+      }
+      const [content, adminAuth] = await Promise.all([
         getKv(db, 'app_content'),
         getAdminAuth(db),
       ]);
       const payload = {
         ok: true,
-        service: 'rgf-cloudflare-d1',
+        service: db.__sb ? 'rgf-supabase-postgres' : 'rgf-cloudflare-d1',
+        dbEngine: db.__sb ? 'supabase' : 'd1',
+        d1Available: Boolean(env.DB),
         sqlConfigured: true,
         sqlHydrated: true,
-        d1Configured: true,
-        usersCount: Number(uCnt?.c) || 0,
-        requestsCount: Number(rCnt?.c) || 0,
-        ordersCount: Number(oCnt?.c) || 0,
-        supportMessagesCount: Number(mCnt?.c) || 0,
+        d1Configured: Boolean(env.DB),
+        usersCount,
+        requestsCount,
+        ordersCount,
+        supportMessagesCount,
         appContentSaved: Boolean(content),
         adminClaimed: Boolean((env.ADMIN_PASSCODE || '').trim() || adminAuth),
       };
@@ -1211,8 +1318,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
       const normPhone = normalizePhoneDigits(phone);
       if (normPhone.length >= 8) {
-        const existingPhones = await db.prepare('SELECT phone FROM rgf_members LIMIT 5000').all<{ phone: string }>();
-        if ((existingPhones.results || []).some((row) => normalizePhoneDigits(row.phone) === normPhone)) {
+        const phones = db.__sb
+          ? await sbListMemberPhones(db.__sb)
+          : ((await db.prepare('SELECT phone FROM rgf_members LIMIT 5000').all<{ phone: string }>()).results || []).map((row) => row.phone);
+        if (phones.some((p) => normalizePhoneDigits(p) === normPhone)) {
           return json({ ok: false, code: 'PHONE_EXISTS', error: 'Phone number is already registered.' }, 409);
         }
       }
@@ -1836,13 +1945,540 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         messagesImported++;
       }
 
-      const cnt = await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>();
+      const totalUsers = db.__sb
+        ? await sbCountMembers(db.__sb)
+        : Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
       return json({
         ok: true,
         imported,
         requestsImported,
         messagesImported,
-        totalUsers: Number(cnt?.c) || 0,
+        totalUsers,
+      });
+    }
+
+    // One-click migration: copy ALL 5 tables from Cloudflare D1 (rgf-db) straight into Supabase PostgreSQL
+    if (method === 'POST' && path === '/api/admin/migrate-d1-to-supabase') {
+      if (!(await isValidAdminSession(req, db))) {
+        return json({ ok: false, error: 'Admin authorization required' }, 401);
+      }
+      if (!db.__sb) {
+        return json(
+          { ok: false, error: 'Supabase is not active yet. Add SUPABASE_URL and SUPABASE_SECRET_KEY in Cloudflare Worker settings first.' },
+          400
+        );
+      }
+      if (!env.DB) {
+        return json(
+          { ok: false, error: 'Cloudflare D1 binding "DB" is not attached to this Worker.' },
+          400
+        );
+      }
+      const d1 = env.DB;
+      const [mRes, rRes, oRes, sRes, kRes] = await Promise.all([
+        d1.prepare('SELECT id, full_name, email, phone, data, updated_at_ms FROM rgf_members LIMIT 5000').all<Record<string, unknown>>(),
+        d1.prepare('SELECT id, user_id, type, status, amount, date_label, data, updated_at_ms FROM rgf_requests LIMIT 5000').all<Record<string, unknown>>(),
+        d1.prepare('SELECT order_id, request_id, user_id, status, amount, created_at_ms, data FROM rgf_orders LIMIT 5000').all<Record<string, unknown>>(),
+        d1.prepare('SELECT id, user_id, sender, read_by_admin, read_by_user, data, created_at_ms FROM rgf_support_messages LIMIT 5000').all<Record<string, unknown>>(),
+        d1.prepare('SELECT key, data, updated_at_ms FROM rgf_app_store LIMIT 500').all<Record<string, unknown>>(),
+      ]);
+
+      const safeParse = (raw: unknown): Record<string, unknown> => {
+        if (raw && typeof raw === 'object') return raw as Record<string, unknown>;
+        if (typeof raw === 'string') {
+          try {
+            return JSON.parse(raw) as Record<string, unknown>;
+          } catch {
+            return {};
+          }
+        }
+        return {};
+      };
+
+      const membersRows = (mRes.results || []).map((row) => ({
+        id: String(row.id || ''),
+        full_name: String(row.full_name || 'Member'),
+        email: String(row.email || ''),
+        phone: String(row.phone || ''),
+        data: safeParse(row.data),
+        updated_at_ms: Number(row.updated_at_ms) || Date.now(),
+      })).filter((r) => r.id);
+
+      const reqRows = (rRes.results || []).map((row) => ({
+        id: String(row.id || ''),
+        user_id: String(row.user_id || ''),
+        type: String(row.type || 'deposit'),
+        status: String(row.status || 'pending'),
+        amount: Number(row.amount) || 0,
+        date_label: String(row.date_label || ''),
+        data: safeParse(row.data),
+        updated_at_ms: Number(row.updated_at_ms) || Date.now(),
+      })).filter((r) => r.id);
+
+      const orderRows = (oRes.results || []).map((row) => ({
+        order_id: String(row.order_id || ''),
+        request_id: String(row.request_id || ''),
+        user_id: String(row.user_id || ''),
+        status: String(row.status || 'created'),
+        amount: Number(row.amount) || 0,
+        created_at_ms: Number(row.created_at_ms) || Date.now(),
+        data: safeParse(row.data),
+      })).filter((r) => r.order_id);
+
+      const supportRows = (sRes.results || []).map((row) => ({
+        id: String(row.id || ''),
+        user_id: String(row.user_id || ''),
+        sender: String(row.sender || 'user'),
+        read_by_admin: Number(row.read_by_admin) ? 1 : 0,
+        read_by_user: Number(row.read_by_user) ? 1 : 0,
+        data: safeParse(row.data),
+        created_at_ms: Number(row.created_at_ms) || Date.now(),
+      })).filter((r) => r.id);
+
+      const existingSbAdminAuth = await sbGetKv(db.__sb, 'admin_auth');
+      const kvRows = (kRes.results || [])
+        .map((row) => ({
+          key: String(row.key || ''),
+          data: safeParse(row.data),
+          updated_at_ms: Number(row.updated_at_ms) || Date.now(),
+        }))
+        .filter((r) => {
+          if (!r.key) return false;
+          if (r.key === 'admin_sessions' || r.key === 'user_sessions') return false;
+          if (r.key === 'admin_auth' && existingSbAdminAuth) return false;
+          return true;
+        });
+
+      const [members, requests, orders, supportMessages, appStoreKeys] = await Promise.all([
+        sbBulkUpsert(db.__sb, 'rgf_members', 'id', membersRows),
+        sbBulkUpsert(db.__sb, 'rgf_requests', 'id', reqRows),
+        sbBulkUpsert(db.__sb, 'rgf_orders', 'order_id', orderRows),
+        sbBulkUpsert(db.__sb, 'rgf_support_messages', 'id', supportRows),
+        sbBulkUpsert(db.__sb, 'rgf_app_store', 'key', kvRows),
+      ]);
+
+      kvCache.clear();
+      invalidateAdminUsersCache();
+
+      return json({
+        ok: true,
+        members,
+        requests,
+        orders,
+        supportMessages,
+        appStoreKeys,
+      });
+    }
+
+    // Full v2 Backup Export: single JSON snapshot with ALL users (incl. password hashes), requests, orders, support chats, appContent & siteControls
+    if (method === 'GET' && path === '/api/admin/backup/full') {
+      if (!(await isValidAdminSession(req, db))) {
+        return json({ ok: false, error: 'Admin authorization required' }, 401);
+      }
+      const [users, requests, orders, supportMessages, appContent, siteControls] = await Promise.all([
+        listMembers(db),
+        listRequests(db),
+        listOrders(db),
+        listSupportMessages(db),
+        getKv<Record<string, unknown>>(db, 'app_content'),
+        getKv<Record<string, unknown>>(db, 'site_controls'),
+      ]);
+      return json({
+        ok: true,
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        dbEngine: db.__sb ? 'supabase' : 'd1',
+        containsPasswordHashes: true,
+        counts: {
+          users: users.length,
+          requests: requests.length,
+          orders: orders.length,
+          supportMessages: supportMessages.length,
+          hasAppContent: Boolean(appContent && typeof appContent === 'object'),
+          hasSiteControls: Boolean(siteControls && typeof siteControls === 'object'),
+        },
+        users,
+        requests,
+        orders,
+        supportMessages,
+        appContent: appContent || null,
+        siteControls: siteControls || null,
+      });
+    }
+
+    // Full v2 Backup Restore: restores users (preserving password hashes), requests, orders, support chats, appContent & siteControls. NEVER touches admin_auth.
+    if (method === 'POST' && path === '/api/admin/backup/restore') {
+      if (!(await isValidAdminSession(req, db))) {
+        return json({ ok: false, error: 'Admin authorization required' }, 401);
+      }
+      const body = await readJsonBody(req);
+      const rawUsers = Array.isArray(body.users) ? (body.users as Record<string, unknown>[]) : [];
+      const rawReqs = Array.isArray(body.requests) ? (body.requests as Record<string, unknown>[]) : [];
+      const rawOrders = Array.isArray(body.orders) ? (body.orders as Record<string, unknown>[]) : [];
+      const rawMsgs = Array.isArray(body.supportMessages) ? (body.supportMessages as Record<string, unknown>[]) : [];
+
+      const existingMembers = rawUsers.length > 0 ? await listMembers(db) : [];
+      const existingById = new Map<string, StoredUser>();
+      for (const em of existingMembers) {
+        existingById.set(em.id.toLowerCase(), em);
+      }
+
+      const memberItems: StoredUser[] = [];
+      for (const ru of rawUsers.slice(0, 5000)) {
+        const uid = sanitizeText(ru?.id, 40);
+        if (!USER_ID_REGEX.test(uid)) continue;
+        const existing = existingById.get(uid.toLowerCase());
+        const inSalt = typeof ru?.passwordSalt === 'string' ? sanitizeText(ru.passwordSalt, 128) : '';
+        const inHash = typeof ru?.passwordHash === 'string' ? sanitizeText(ru.passwordHash, 256) : '';
+        const inAlgo = ru?.passwordAlgo === 'scrypt' || ru?.passwordAlgo === 'pbkdf2' ? ru.passwordAlgo : undefined;
+        const rawPw = sanitizeText(ru?.loginPassword, 128);
+
+        let salt = existing?.passwordSalt;
+        let hash = existing?.passwordHash;
+        let algo = existing?.passwordAlgo;
+        if (inSalt && inHash) {
+          salt = inSalt;
+          hash = inHash;
+          algo = inAlgo || 'pbkdf2';
+        } else if (rawPw && rawPw !== '[REDACTED]') {
+          salt = randomHex(16);
+          hash = await hashPasswordPbkdf2(rawPw, salt);
+          algo = 'pbkdf2';
+        }
+
+        const merged: StoredUser = {
+          id: uid,
+          fullName: sanitizeText(ru?.fullName, 120) || existing?.fullName || 'Member',
+          email: sanitizeText(ru?.email, 160).toLowerCase() || existing?.email || '',
+          phone: sanitizeText(ru?.phone, 40) || existing?.phone || '+60',
+          walletBalance: Math.max(0, Number(ru?.walletBalance ?? existing?.walletBalance ?? 0)),
+          totalEarnings: Math.max(0, Number(ru?.totalEarnings ?? existing?.totalEarnings ?? 0)),
+          activePlanId:
+            ru?.activePlanId !== undefined
+              ? (ru.activePlanId ? sanitizeText(ru.activePlanId, 40) : null)
+              : existing?.activePlanId || null,
+          status: ru?.status === 'banned' ? 'banned' : ru?.status === 'active' ? 'active' : existing?.status === 'banned' ? 'banned' : 'active',
+          banReason: typeof ru?.banReason === 'string' ? sanitizeText(ru.banReason, 240) : existing?.banReason,
+          createdAt: sanitizeText(ru?.createdAt, 64) || existing?.createdAt || formatNowShort(),
+          registeredAtMs: Number(ru?.registeredAtMs) || existing?.registeredAtMs || Date.now(),
+          fundPassword:
+            typeof ru?.fundPassword === 'string' && ru.fundPassword !== '[REDACTED]'
+              ? sanitizeText(ru.fundPassword, 64)
+              : existing?.fundPassword,
+          avatarLogo: sanitizeText(ru?.avatarLogo, 512) || existing?.avatarLogo,
+          referralCode: sanitizeText(ru?.referralCode, 64) || existing?.referralCode,
+          spinCredits: Math.max(0, Number(ru?.spinCredits ?? existing?.spinCredits ?? 0)),
+          totalSpinsUsed: Math.max(0, Number(ru?.totalSpinsUsed ?? existing?.totalSpinsUsed ?? 0)),
+          freeTaskUsed: Boolean(ru?.freeTaskUsed || existing?.freeTaskUsed),
+          boundAccounts: Array.isArray(ru?.boundAccounts)
+            ? (ru.boundAccounts as BoundAccount[])
+            : existing?.boundAccounts || [],
+          paidSpinPlanIdsClaimed: Array.isArray(ru?.paidSpinPlanIdsClaimed)
+            ? (ru.paidSpinPlanIdsClaimed as string[])
+            : existing?.paidSpinPlanIdsClaimed || [],
+          realName: sanitizeText(ru?.realName, 120) || existing?.realName,
+          realNameVerified: Boolean(ru?.realNameVerified ?? existing?.realNameVerified),
+          validReferralsCount: Math.max(0, Number(ru?.validReferralsCount ?? existing?.validReferralsCount ?? 0)),
+          teamSizeCount: Math.max(0, Number(ru?.teamSizeCount ?? existing?.teamSizeCount ?? 0)),
+          managementRole:
+            ru?.managementRole !== undefined
+              ? (ru.managementRole ? sanitizeText(ru.managementRole, 64) : null)
+              : existing?.managementRole,
+          passwordSalt: salt,
+          passwordHash: hash,
+          passwordAlgo: algo,
+          updatedAtMs: Number(ru?.updatedAtMs) || Date.now(),
+        };
+        memberItems.push(merged);
+      }
+
+      const reqItems: StoredRequest[] = [];
+      for (const rr of rawReqs.slice(0, 5000)) {
+        const rid = sanitizeText(rr?.id, 80);
+        const uid = sanitizeText(rr?.userId, 40);
+        if (!ORDER_ID_REGEX.test(rid) || !USER_ID_REGEX.test(uid)) continue;
+        reqItems.push({
+          id: rid,
+          userId: uid,
+          userName: sanitizeText(rr?.userName, 120) || `Member ${uid}`,
+          userPhone: sanitizeText(rr?.userPhone, 40),
+          type: rr?.type === 'withdraw' ? 'withdraw' : 'deposit',
+          amount: Math.max(0, Number(rr?.amount) || 0),
+          method: sanitizeText(rr?.method, 100) || 'DuitNow QR',
+          reference: sanitizeText(rr?.reference, 120),
+          accountName: sanitizeText(rr?.accountName, 120),
+          accountNumber: sanitizeText(rr?.accountNumber, 80),
+          date: sanitizeText(rr?.date, 64) || formatNowShort(),
+          status: rr?.status === 'approved' || rr?.status === 'rejected' ? rr.status : 'pending',
+          orderId: typeof rr?.orderId === 'string' ? sanitizeText(rr.orderId, 80) : undefined,
+          receiptImage:
+            typeof rr?.receiptImage === 'string' && rr.receiptImage.length <= MAX_RECEIPT_LEN
+              ? rr.receiptImage
+              : undefined,
+          createdAtMs: Number(rr?.createdAtMs) || Date.now(),
+        });
+      }
+
+      const orderItems: StoredOrder[] = [];
+      for (const ro of rawOrders.slice(0, 5000)) {
+        const oid = sanitizeText(ro?.orderId, 80);
+        const uid = sanitizeText(ro?.userId, 40);
+        if (!ORDER_ID_REGEX.test(oid) || !USER_ID_REGEX.test(uid)) continue;
+        const prov = sanitizeText(ro?.provider, 20) as GatewayProvider;
+        const stRaw = sanitizeText(ro?.status, 20);
+        const allowedOrderStatus: StoredOrder['status'][] = [
+          'created',
+          'pending',
+          'paid',
+          'rejected',
+          'expired',
+          'cancelled',
+        ];
+        const status: StoredOrder['status'] = allowedOrderStatus.includes(stRaw as StoredOrder['status'])
+          ? (stRaw as StoredOrder['status'])
+          : 'created';
+        orderItems.push({
+          orderId: oid,
+          requestId: sanitizeText(ro?.requestId, 80),
+          userId: uid,
+          amount: Math.max(0, Number(ro?.amount) || 0),
+          gatewayId: sanitizeText(ro?.gatewayId, 80),
+          gatewayName: sanitizeText(ro?.gatewayName, 120) || 'DuitNow QR',
+          provider: ALLOWED_PROVIDERS.has(prov) ? prov : 'duitnow',
+          accountName: sanitizeText(ro?.accountName, 120),
+          accountNumber: sanitizeText(ro?.accountNumber, 80),
+          status,
+          reference: sanitizeText(ro?.reference, 120),
+          receiptImage:
+            typeof ro?.receiptImage === 'string' && ro.receiptImage.length <= MAX_RECEIPT_LEN
+              ? ro.receiptImage
+              : undefined,
+          createdAt: Number(ro?.createdAt) || Date.now(),
+          expiresAt: Number(ro?.expiresAt) || Date.now() + 900_000,
+          updatedAt: Number(ro?.updatedAt) || Date.now(),
+          paidAt: typeof ro?.paidAt === 'number' ? ro.paidAt : undefined,
+          credited: Boolean(ro?.credited),
+          approvalSource:
+            ro?.approvalSource === 'webhook' || ro?.approvalSource === 'admin'
+              ? ro.approvalSource
+              : undefined,
+          userWalletCreditedAt:
+            typeof ro?.userWalletCreditedAt === 'number' ? ro.userWalletCreditedAt : undefined,
+        });
+      }
+
+      const msgItems: SupportMsg[] = [];
+      for (const rm of rawMsgs.slice(0, 5000)) {
+        const mid = sanitizeText(rm?.id, 80);
+        const uid = sanitizeText(rm?.userId, 40);
+        if (!mid || !uid) continue;
+        msgItems.push({
+          id: mid,
+          userId: uid,
+          sender: rm?.sender === 'admin' ? 'admin' : 'user',
+          senderName: sanitizeText(rm?.senderName, 120) || 'Support',
+          text: sanitizeText(rm?.text, 1000),
+          timestamp: sanitizeText(rm?.timestamp, 64) || 'Now',
+          readByAdmin: Boolean(rm?.readByAdmin),
+          readByUser: Boolean(rm?.readByUser),
+          isChatInvite: Boolean(rm?.isChatInvite),
+          createdAtMs: Number(rm?.createdAtMs) || Date.now(),
+        });
+      }
+
+      const nowMs = Date.now();
+      let usersRestored = 0;
+      let requestsRestored = 0;
+      let ordersRestored = 0;
+      let messagesRestored = 0;
+
+      if (db.__sb) {
+        const [uN, rN, oN, mN] = await Promise.all([
+          memberItems.length > 0
+            ? sbBulkUpsert(
+                db.__sb,
+                'rgf_members',
+                'id',
+                memberItems.map((u) => ({
+                  id: u.id,
+                  full_name: u.fullName || 'Member',
+                  email: u.email || '',
+                  phone: u.phone || '',
+                  data: u,
+                  updated_at_ms: u.updatedAtMs || nowMs,
+                }))
+              )
+            : Promise.resolve(0),
+          reqItems.length > 0
+            ? sbBulkUpsert(
+                db.__sb,
+                'rgf_requests',
+                'id',
+                reqItems.map((r) => ({
+                  id: r.id,
+                  user_id: r.userId,
+                  type: r.type,
+                  status: r.status,
+                  amount: r.amount,
+                  date_label: r.date || '',
+                  data: r,
+                  updated_at_ms: nowMs,
+                }))
+              )
+            : Promise.resolve(0),
+          orderItems.length > 0
+            ? sbBulkUpsert(
+                db.__sb,
+                'rgf_orders',
+                'order_id',
+                orderItems.map((o) => ({
+                  order_id: o.orderId,
+                  request_id: o.requestId || '',
+                  user_id: o.userId,
+                  status: o.status,
+                  amount: o.amount,
+                  created_at_ms: o.createdAt || nowMs,
+                  data: o,
+                }))
+              )
+            : Promise.resolve(0),
+          msgItems.length > 0
+            ? sbBulkUpsert(
+                db.__sb,
+                'rgf_support_messages',
+                'id',
+                msgItems.map((m) => ({
+                  id: m.id,
+                  user_id: m.userId,
+                  sender: m.sender,
+                  read_by_admin: m.readByAdmin ? 1 : 0,
+                  read_by_user: m.readByUser ? 1 : 0,
+                  data: m,
+                  created_at_ms: m.createdAtMs || nowMs,
+                }))
+              )
+            : Promise.resolve(0),
+        ]);
+        usersRestored = uN;
+        requestsRestored = rN;
+        ordersRestored = oN;
+        messagesRestored = mN;
+      } else {
+        const chunkRun = async (stmts: D1PreparedStatement[]) => {
+          for (let i = 0; i < stmts.length; i += 50) {
+            await db.batch(stmts.slice(i, i + 50));
+          }
+        };
+        await chunkRun(
+          memberItems.map((u) =>
+            db
+              .prepare(
+                `INSERT INTO rgf_members (id, full_name, email, phone, data, updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                   full_name = excluded.full_name,
+                   email = excluded.email,
+                   phone = excluded.phone,
+                   data = excluded.data,
+                   updated_at_ms = excluded.updated_at_ms`
+              )
+              .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs || nowMs)
+          )
+        );
+        usersRestored = memberItems.length;
+
+        await chunkRun(
+          reqItems.map((r) =>
+            db
+              .prepare(
+                `INSERT INTO rgf_requests (id, user_id, type, status, amount, date_label, data, updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                   user_id = excluded.user_id,
+                   type = excluded.type,
+                   status = excluded.status,
+                   amount = excluded.amount,
+                   date_label = excluded.date_label,
+                   data = excluded.data,
+                   updated_at_ms = excluded.updated_at_ms`
+              )
+              .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), nowMs)
+          )
+        );
+        requestsRestored = reqItems.length;
+
+        await chunkRun(
+          orderItems.map((o) =>
+            db
+              .prepare(
+                `INSERT INTO rgf_orders (order_id, request_id, user_id, status, amount, created_at_ms, data)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(order_id) DO UPDATE SET
+                   request_id = excluded.request_id,
+                   user_id = excluded.user_id,
+                   status = excluded.status,
+                   amount = excluded.amount,
+                   data = excluded.data`
+              )
+              .bind(o.orderId, o.requestId || '', o.userId, o.status, o.amount, o.createdAt || nowMs, JSON.stringify(o))
+          )
+        );
+        ordersRestored = orderItems.length;
+
+        await chunkRun(
+          msgItems.map((m) =>
+            db
+              .prepare(
+                `INSERT INTO rgf_support_messages (id, user_id, sender, read_by_admin, read_by_user, data, created_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                   read_by_admin = excluded.read_by_admin,
+                   read_by_user = excluded.read_by_user,
+                   data = excluded.data`
+              )
+              .bind(
+                m.id,
+                m.userId,
+                m.sender,
+                m.readByAdmin ? 1 : 0,
+                m.readByUser ? 1 : 0,
+                JSON.stringify(m),
+                m.createdAtMs || nowMs
+              )
+          )
+        );
+        messagesRestored = msgItems.length;
+      }
+
+      let appContentRestored = false;
+      if (body.appContent && typeof body.appContent === 'object' && !Array.isArray(body.appContent)) {
+        await setKv(db, 'app_content', body.appContent);
+        appContentRestored = true;
+      }
+      let siteControlsRestored = false;
+      if (body.siteControls && typeof body.siteControls === 'object' && !Array.isArray(body.siteControls)) {
+        await setKv(db, 'site_controls', body.siteControls);
+        siteControlsRestored = true;
+      }
+
+      kvCache.clear();
+      invalidateAdminUsersCache();
+
+      const totalUsers = db.__sb
+        ? await sbCountMembers(db.__sb)
+        : Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
+
+      return json({
+        ok: true,
+        restored: {
+          users: usersRestored,
+          requests: requestsRestored,
+          orders: ordersRestored,
+          supportMessages: messagesRestored,
+          appContent: appContentRestored,
+          siteControls: siteControlsRestored,
+        },
+        totalUsers,
       });
     }
 
@@ -1907,11 +2543,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const userId = decodeURIComponent(adminUserMatch[1]);
-      await db.batch([
-        db.prepare('DELETE FROM rgf_members WHERE LOWER(id) = LOWER(?)').bind(userId),
-        db.prepare('DELETE FROM rgf_requests WHERE LOWER(user_id) = LOWER(?)').bind(userId),
-        db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId),
-      ]);
+      if (db.__sb) {
+        await sbDeleteMemberCascade(db.__sb, userId);
+      } else {
+        await db.batch([
+          db.prepare('DELETE FROM rgf_members WHERE LOWER(id) = LOWER(?)').bind(userId),
+          db.prepare('DELETE FROM rgf_requests WHERE LOWER(user_id) = LOWER(?)').bind(userId),
+          db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId),
+        ]);
+      }
       invalidateAdminUsersCache();
       return json({ ok: true });
     }
@@ -1938,14 +2578,20 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       // Atomic conditional update prevents concurrent double-credit
       item.status = status;
-      const updRes = await db
-        .prepare(
-          `UPDATE rgf_requests SET status = ?, data = ?, updated_at_ms = ? WHERE id = ? AND status = 'pending'`
-        )
-        .bind(status, JSON.stringify(item), Date.now(), reqId)
-        .run();
+      let changed = false;
+      if (db.__sb) {
+        changed = await sbResolveRequestAtomic(db.__sb, reqId, status, item);
+      } else {
+        const updRes = await db
+          .prepare(
+            `UPDATE rgf_requests SET status = ?, data = ?, updated_at_ms = ? WHERE id = ? AND status = 'pending'`
+          )
+          .bind(status, JSON.stringify(item), Date.now(), reqId)
+          .run();
+        changed = Boolean(updRes.meta?.changes);
+      }
       invalidateAdminUsersCache();
-      if (!updRes.meta?.changes) {
+      if (!changed) {
         const owner = await getMember(db, item.userId);
         const latest = await getRequestById(db, reqId);
         return json({ ok: true, request: latest || item, user: owner ? publicUser(owner) : undefined });
@@ -1985,7 +2631,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const reqId = decodeURIComponent(adminReqDeleteMatch[1]);
-      await db.prepare('DELETE FROM rgf_requests WHERE id = ?').bind(reqId).run();
+      if (db.__sb) {
+        await sbDeleteRequest(db.__sb, reqId);
+      } else {
+        await db.prepare('DELETE FROM rgf_requests WHERE id = ?').bind(reqId).run();
+      }
       invalidateAdminUsersCache();
       return json({ ok: true });
     }
@@ -2023,18 +2673,34 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const uid = await getSessionUserId(req, db);
       if (!uid) return json({ ok: false, error: 'User session required.' }, 401);
       const list = await listSupportMessages(db, uid);
-      const stmts: D1PreparedStatement[] = [];
-      for (const m of list) {
-        if (m.sender === 'admin' && !m.readByUser) {
-          m.readByUser = true;
-          stmts.push(
-            db
-              .prepare(`UPDATE rgf_support_messages SET read_by_user = 1, data = ? WHERE id = ?`)
-              .bind(JSON.stringify(m), m.id)
+      const updated = list.filter((m) => m.sender === 'admin' && !m.readByUser);
+      for (const m of updated) m.readByUser = true;
+      if (updated.length > 0) {
+        if (db.__sb) {
+          await sbBulkUpsert(
+            db.__sb,
+            'rgf_support_messages',
+            'id',
+            updated.map((m) => ({
+              id: m.id,
+              user_id: m.userId,
+              sender: m.sender,
+              read_by_admin: m.readByAdmin ? 1 : 0,
+              read_by_user: 1,
+              data: m,
+              created_at_ms: m.createdAtMs || Date.now(),
+            }))
+          );
+        } else {
+          await db.batch(
+            updated.map((m) =>
+              db
+                .prepare(`UPDATE rgf_support_messages SET read_by_user = 1, data = ? WHERE id = ?`)
+                .bind(JSON.stringify(m), m.id)
+            )
           );
         }
       }
-      if (stmts.length > 0) await db.batch(stmts);
       return json({ ok: true });
     }
 
@@ -2076,18 +2742,34 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const body = await readJsonBody(req);
       const userId = sanitizeText(body.userId, 40);
       const list = await listSupportMessages(db, userId || undefined);
-      const stmts: D1PreparedStatement[] = [];
-      for (const m of list) {
-        if (m.sender === 'user' && !m.readByAdmin) {
-          m.readByAdmin = true;
-          stmts.push(
-            db
-              .prepare(`UPDATE rgf_support_messages SET read_by_admin = 1, data = ? WHERE id = ?`)
-              .bind(JSON.stringify(m), m.id)
+      const updated = list.filter((m) => m.sender === 'user' && !m.readByAdmin);
+      for (const m of updated) m.readByAdmin = true;
+      if (updated.length > 0) {
+        if (db.__sb) {
+          await sbBulkUpsert(
+            db.__sb,
+            'rgf_support_messages',
+            'id',
+            updated.map((m) => ({
+              id: m.id,
+              user_id: m.userId,
+              sender: m.sender,
+              read_by_admin: 1,
+              read_by_user: m.readByUser ? 1 : 0,
+              data: m,
+              created_at_ms: m.createdAtMs || Date.now(),
+            }))
+          );
+        } else {
+          await db.batch(
+            updated.map((m) =>
+              db
+                .prepare(`UPDATE rgf_support_messages SET read_by_admin = 1, data = ? WHERE id = ?`)
+                .bind(JSON.stringify(m), m.id)
+            )
           );
         }
       }
-      if (stmts.length > 0) await db.batch(stmts);
       return json({ ok: true });
     }
 
@@ -2097,7 +2779,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const userId = decodeURIComponent(adminDelSupportMatch[1]);
-      await db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId).run();
+      if (db.__sb) {
+        await sbDeleteSupportMessagesByUser(db.__sb, userId);
+      } else {
+        await db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId).run();
+      }
       return json({ ok: true });
     }
 

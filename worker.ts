@@ -7,6 +7,9 @@ interface AssetFetcher {
 interface WorkerEnv {
   ASSETS?: AssetFetcher;
   DB?: Parameters<typeof onRequest>[0]['env']['DB'];
+  SUPABASE_URL?: string;
+  SUPABASE_SECRET_KEY?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
   ADMIN_PASSCODE?: string;
   MERCHANT_PROVIDER?: string;
   MERCHANT_WEBHOOK_SECRET?: string;

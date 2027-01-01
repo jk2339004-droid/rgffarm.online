@@ -20,7 +20,13 @@ import {
   fetchMerchantAdminStatus,
   loginMerchantAdmin
 } from '../utils/merchantApi';
-import { fetchServerHealthStatus, importAdminUsersToServer } from '../utils/userDbApi';
+import {
+  exportFullServerBackup,
+  fetchServerHealthStatus,
+  importAdminUsersToServer,
+  migrateD1ToSupabase,
+  restoreFullServerBackup
+} from '../utils/userDbApi';
 
 interface AdminCloudUsersBarProps {
   managedUsers: ManagedUser[];
@@ -66,6 +72,8 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     reachable: boolean;
     sqlConfigured: boolean;
     sqlHydrated: boolean;
+    dbEngine?: 'supabase' | 'd1';
+    d1Available?: boolean;
     usersCount: number;
     adminClaimed: boolean;
     httpStatus?: number;
@@ -75,6 +83,8 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     reachable: false,
     sqlConfigured: false,
     sqlHydrated: false,
+    dbEngine: undefined,
+    d1Available: false,
     usersCount: 0,
     adminClaimed: false,
     httpStatus: undefined,
@@ -83,6 +93,9 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   const [inlinePass, setInlinePass] = useState<string>('');
   const [inlineBusy, setInlineBusy] = useState<boolean>(false);
   const [inlineError, setInlineError] = useState<string>('');
+  const [migratingD1, setMigratingD1] = useState<boolean>(false);
+  const [exportingBackup, setExportingBackup] = useState<boolean>(false);
+  const [restoringBackup, setRestoringBackup] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -98,6 +111,8 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           reachable: h.reachable,
           sqlConfigured: h.sqlConfigured,
           sqlHydrated: h.sqlHydrated,
+          dbEngine: h.dbEngine,
+          d1Available: h.d1Available,
           usersCount: h.usersCount,
           adminClaimed: Boolean(st?.claimed),
           httpStatus: h.httpStatus,
@@ -186,11 +201,37 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     };
   }, [managedUsers, tiers]);
 
-  const handleExportUsersBackupJson = () => {
+  const downloadJsonBlob = (filename: string, data: unknown) => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportUsersBackupJson = async () => {
     const stamp = new Date().toISOString().slice(0, 10);
+    if (merchantAdminToken && serverHealth.reachable) {
+      setExportingBackup(true);
+      try {
+        const res = await exportFullServerBackup(merchantAdminToken);
+        if (res.ok && res.backup) {
+          downloadJsonBlob(`rgf-full-backup-${stamp}.json`, res.backup);
+          showToast(
+            `Downloaded FULL backup (${res.backup.users.length} users + passwords, ${res.backup.requests.length} requests, ${res.backup.orders.length} orders, ${res.backup.supportMessages.length} chats, plans & settings).`
+          );
+          return;
+        }
+        showToast(res.error || 'Server full export failed — downloading browser backup instead.');
+      } finally {
+        setExportingBackup(false);
+      }
+    }
     const payload = {
       exportedAt: new Date().toISOString(),
-      source: 'Cloud SQL Live Database',
+      source: 'Browser Snapshot (unlock Admin for full server backup)',
       totalUsers: managedUsers.length,
       totalRequests: requests.length,
       totalSupportMessages: supportMessages.length,
@@ -201,13 +242,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       requests,
       supportMessages
     };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `rgf-users-backup-${stamp}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadJsonBlob(`rgf-users-backup-${stamp}.json`, payload);
     showToast(
       `Downloaded backup JSON (${managedUsers.length} users, ${requests.length} requests, ${supportMessages.length} chats).`
     );
@@ -222,7 +257,46 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       const parsed = JSON.parse(text);
       const rawUsers = Array.isArray(parsed?.users) ? parsed.users : [];
       const rawReqs = Array.isArray(parsed?.requests) ? parsed.requests : [];
+      const rawOrders = Array.isArray(parsed?.orders) ? parsed.orders : [];
       const rawMsgs = Array.isArray(parsed?.supportMessages) ? parsed.supportMessages : [];
+      const hasAppContent = Boolean(parsed?.appContent && typeof parsed.appContent === 'object' && !Array.isArray(parsed.appContent));
+      const hasSiteControls = Boolean(parsed?.siteControls && typeof parsed.siteControls === 'object' && !Array.isArray(parsed.siteControls));
+      const isFullV2Backup =
+        Number(parsed?.version) >= 2 ||
+        rawOrders.length > 0 ||
+        hasAppContent ||
+        hasSiteControls;
+
+      if (isFullV2Backup && merchantAdminToken && serverHealth.reachable) {
+        if (rawUsers.length === 0 && rawReqs.length === 0 && rawOrders.length === 0 && rawMsgs.length === 0 && !hasAppContent && !hasSiteControls) {
+          showToast('No valid records found in this full backup JSON file.');
+          return;
+        }
+        setRestoringBackup(true);
+        try {
+          const restoreRes = await restoreFullServerBackup(merchantAdminToken, {
+            users: rawUsers,
+            requests: rawReqs,
+            orders: rawOrders,
+            supportMessages: rawMsgs,
+            appContent: hasAppContent ? parsed.appContent : null,
+            siteControls: hasSiteControls ? parsed.siteControls : null
+          });
+          if (!restoreRes.ok) {
+            showToast(restoreRes.error || 'Full backup restore failed.');
+            return;
+          }
+          const r = restoreRes.restored;
+          showToast(
+            `Restored FULL backup to server! ${r?.users ?? 0} users, ${r?.requests ?? 0} reqs, ${r?.orders ?? 0} orders, ${r?.supportMessages ?? 0} chats${r?.appContent ? ', plans & CMS' : ''}${r?.siteControls ? ', controls' : ''}.`
+          );
+          onRefreshServerUsers();
+          return;
+        } finally {
+          setRestoringBackup(false);
+        }
+      }
+
       const validUsers: ManagedUser[] = rawUsers
         .filter((u: Partial<ManagedUser>) => u && typeof u.id === 'string' && u.id.trim().length >= 2)
         .map((u: Partial<ManagedUser>) => ({
@@ -286,10 +360,33 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       }
       onRestoreCloudData(validUsers, validReqs, validMsgs);
       showToast(
-        `Imported ${validUsers.length} users, ${validReqs.length} requests & ${validMsgs.length} chats from JSON backup!`
+        isFullV2Backup && !merchantAdminToken
+          ? `Loaded ${validUsers.length} users locally — unlock Admin & re-import to restore orders, password hashes & settings to server.`
+          : `Imported ${validUsers.length} users, ${validReqs.length} requests & ${validMsgs.length} chats from JSON backup!`
       );
     } catch {
-      showToast('Invalid JSON backup file. Please select a valid rgf-users-backup JSON file.');
+      showToast('Invalid JSON backup file. Please select a valid rgf backup JSON file.');
+    }
+  };
+
+  const handleMigrateD1 = async () => {
+    if (!merchantAdminToken) {
+      showToast('Unlock Admin first before migrating D1 data to Supabase.');
+      return;
+    }
+    setMigratingD1(true);
+    try {
+      const res = await migrateD1ToSupabase(merchantAdminToken);
+      if (!res.ok) {
+        showToast(res.error || 'D1 → Supabase migration failed. Retry after midnight UTC reset.');
+        return;
+      }
+      showToast(
+        `Migrated ALL from Cloudflare D1 → Supabase! ${res.members ?? 0} users, ${res.requests ?? 0} requests, ${res.orders ?? 0} orders, ${res.supportMessages ?? 0} chats, ${res.appStoreKeys ?? 0} settings.`
+      );
+      onRefreshServerUsers();
+    } finally {
+      setMigratingD1(false);
     }
   };
 
@@ -320,13 +417,27 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               <Database className="w-3.5 h-3.5" />
               <span>
                 {serverHealth.reachable && serverHealth.sqlConfigured
-                  ? serverHealth.sqlHydrated
-                    ? 'Cloud SQL Live'
-                    : 'Cloud SQL Configured'
+                  ? serverHealth.dbEngine === 'supabase'
+                    ? 'Supabase PostgreSQL Live'
+                    : serverHealth.sqlHydrated
+                    ? 'Cloudflare D1 Live'
+                    : 'Database Configured'
                   : serverHealth.reachable
                   ? 'Server Live (File DB)'
                   : 'Preview Mode (Server Offline)'}
               </span>
+            </span>
+          )}
+          {serverHealth.checked && serverHealth.reachable && serverHealth.dbEngine === 'supabase' && (
+            <span
+              className={`px-2.5 py-1 rounded-lg inline-flex items-center gap-1 ${
+                serverHealth.d1Available
+                  ? 'bg-[#e0f2fe] text-[#0369a1]'
+                  : 'bg-[#f1f5f9] text-[#475569]'
+              }`}
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>{serverHealth.d1Available ? 'D1 Backup Attached' : 'D1 Not Attached'}</span>
             </span>
           )}
           {merchantAdminToken ? (
@@ -417,11 +528,12 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={handleExportUsersBackupJson}
-              className="px-3 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+              onClick={() => void handleExportUsersBackupJson()}
+              disabled={exportingBackup}
+              className="px-3 py-2 rounded-xl bg-[#16a34a] hover:bg-[#15803d] disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center gap-1.5"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export Backup</span>
+              <span>{exportingBackup ? 'Exporting...' : 'Export Backup'}</span>
             </button>
             {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-') && (
               <a
@@ -549,21 +661,34 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
 
         <button
           type="button"
-          onClick={handleExportUsersBackupJson}
-          className="px-3 py-2 rounded-xl bg-[#edf4ee] hover:bg-[#dcfce7] border border-[#cde0d1] text-[#14532d] text-xs font-extrabold inline-flex items-center gap-1.5"
+          onClick={() => void handleExportUsersBackupJson()}
+          disabled={exportingBackup}
+          className="px-3 py-2 rounded-xl bg-[#edf4ee] hover:bg-[#dcfce7] disabled:opacity-60 border border-[#cde0d1] text-[#14532d] text-xs font-extrabold inline-flex items-center gap-1.5"
         >
-          <Download className="w-3.5 h-3.5" />
-          <span>Export Backup (JSON)</span>
+          <Download className={`w-3.5 h-3.5 ${exportingBackup ? 'animate-pulse' : ''}`} />
+          <span>{exportingBackup ? 'Exporting Full Backup...' : 'Export Full Backup'}</span>
         </button>
 
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          className="px-3 py-2 rounded-xl bg-white hover:bg-[#f7f9f5] border border-[#cde0d1] text-[#132a1c] text-xs font-extrabold inline-flex items-center gap-1.5"
+          disabled={restoringBackup}
+          className="px-3 py-2 rounded-xl bg-white hover:bg-[#f7f9f5] disabled:opacity-60 border border-[#cde0d1] text-[#132a1c] text-xs font-extrabold inline-flex items-center gap-1.5"
         >
-          <Upload className="w-3.5 h-3.5 text-[#16a34a]" />
-          <span>Import Backup (JSON)</span>
+          <Upload className={`w-3.5 h-3.5 text-[#16a34a] ${restoringBackup ? 'animate-pulse' : ''}`} />
+          <span>{restoringBackup ? 'Restoring Backup...' : 'Restore Backup (JSON)'}</span>
         </button>
+        {serverHealth.dbEngine === 'supabase' && serverHealth.d1Available && (
+          <button
+            type="button"
+            onClick={() => void handleMigrateD1()}
+            disabled={!merchantAdminToken || migratingD1}
+            className="px-3 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+          >
+            <Database className={`w-3.5 h-3.5 ${migratingD1 ? 'animate-spin' : ''}`} />
+            <span>{migratingD1 ? 'Migrating D1 → Supabase...' : 'Migrate D1 → Supabase'}</span>
+          </button>
+        )}
         <input
           ref={fileInputRef}
           type="file"

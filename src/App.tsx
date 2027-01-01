@@ -63,9 +63,13 @@ import {
 } from './components/AnimatedTaskScenes';
 import { RealGoatHerdShowcase } from './components/RealGoatHerdShowcase';
 import { HeroFarmSlider } from './components/HeroFarmSlider';
-import { AdminPanel } from './components/AdminPanel';
+const AdminPanel = React.lazy(() =>
+  import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+);
 import { AdminUserFullPatch } from './components/AdminUserEditModal';
-import { PaymentProcessPage } from './components/PaymentProcessPage';
+const PaymentProcessPage = React.lazy(() =>
+  import('./components/PaymentProcessPage').then((m) => ({ default: m.PaymentProcessPage }))
+);
 import { AuthScreen } from './components/AuthScreen';
 import { DailyLuckJobModal } from './components/DailyLuckJobModal';
 import { TeamReferralModal } from './components/TeamReferralModal';
@@ -6962,6 +6966,14 @@ export default function App() {
           scope="Admin Control Center"
           onExitScope={handleAdminLogout}
         >
+        <React.Suspense
+          fallback={
+            <div className="min-h-screen bg-[#f7f9f5] flex flex-col items-center justify-center p-6 text-center gap-3">
+              <div className="w-8 h-8 rounded-full border-3 border-[#cde0d1] border-t-[#16a34a] animate-spin" />
+              <p className="text-xs font-extrabold text-[#14532d]">Loading Admin Control Center...</p>
+            </div>
+          }
+        >
         <AdminPanel
           siteConfig={siteConfig}
           setSiteConfig={setSiteConfig}
@@ -7098,6 +7110,7 @@ export default function App() {
           }}
           showToast={showToast}
         />
+        </React.Suspense>
         </AppErrorBoundary>
 
         {showInlineServerUnlockModal && (
@@ -11471,6 +11484,14 @@ export default function App() {
               SCREEN 7: MALAYSIA PAYMENT GATEWAY PROCESS PAGE (QR + TIMER)
              --------------------------------------------------------------- */}
           {screen === 'payment' && pendingPaymentOrder && (
+            <React.Suspense
+              fallback={
+                <div className="min-h-[60vh] flex flex-col items-center justify-center p-6 text-center gap-3">
+                  <div className="w-8 h-8 rounded-full border-3 border-[#cde0d1] border-t-[#16a34a] animate-spin" />
+                  <p className="text-xs font-extrabold text-[#14532d]">Opening Payment Gateway...</p>
+                </div>
+              }
+            >
             <PaymentProcessPage
               orderId={pendingPaymentOrder.orderId}
               amount={pendingPaymentOrder.amount}
@@ -11494,6 +11515,7 @@ export default function App() {
               onServerOrderPaid={handleServerOrderPaid}
               showToast={showToast}
             />
+            </React.Suspense>
           )}
         </div>
 

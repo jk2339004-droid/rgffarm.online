@@ -786,6 +786,8 @@ export async function fetchServerHealthStatus(): Promise<{
   reachable: boolean;
   sqlConfigured: boolean;
   sqlHydrated: boolean;
+  dbEngine?: 'supabase' | 'd1';
+  d1Available?: boolean;
   usersCount: number;
   requestsCount: number;
   httpStatus?: number;
@@ -826,6 +828,8 @@ export async function fetchServerHealthStatus(): Promise<{
       reachable: true,
       sqlConfigured: Boolean(data?.sqlConfigured),
       sqlHydrated: Boolean(data?.sqlHydrated),
+      dbEngine: data?.dbEngine === 'supabase' ? ('supabase' as const) : ('d1' as const),
+      d1Available: Boolean(data?.d1Available),
       usersCount: Number(data?.usersCount) || 0,
       requestsCount: Number(data?.requestsCount) || 0,
       httpStatus: res.status,
@@ -845,6 +849,156 @@ export async function fetchServerHealthStatus(): Promise<{
     return { reachable: false, sqlConfigured: false, sqlHydrated: false, usersCount: 0, requestsCount: 0 };
   }
 }
+
+export async function migrateD1ToSupabase(adminToken: string | null): Promise<{
+  ok: boolean;
+  members?: number;
+  requests?: number;
+  orders?: number;
+  supportMessages?: number;
+  appStoreKeys?: number;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/migrate-d1-to-supabase', {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        error: typeof data?.error === 'string' ? data.error : `Migration failed (HTTP ${res.status}).`
+      };
+    }
+    return {
+      ok: true,
+      members: Number(data.members) || 0,
+      requests: Number(data.requests) || 0,
+      orders: Number(data.orders) || 0,
+      supportMessages: Number(data.supportMessages) || 0,
+      appStoreKeys: Number(data.appStoreKeys) || 0
+    };
+  } catch {
+    return { ok: false, error: 'Server unreachable while migrating D1 data to Supabase.' };
+  }
+}
+
+export interface FullServerBackupPayload {
+  version: number;
+  exportedAt: string;
+  dbEngine?: 'supabase' | 'd1';
+  containsPasswordHashes?: boolean;
+  counts?: {
+    users: number;
+    requests: number;
+    orders: number;
+    supportMessages: number;
+    hasAppContent?: boolean;
+    hasSiteControls?: boolean;
+  };
+  users: Array<Record<string, unknown>>;
+  requests: Array<Record<string, unknown>>;
+  orders: Array<Record<string, unknown>>;
+  supportMessages: Array<Record<string, unknown>>;
+  appContent: Record<string, unknown> | null;
+  siteControls: Record<string, unknown> | null;
+}
+
+export async function exportFullServerBackup(adminToken: string | null): Promise<{
+  ok: boolean;
+  backup?: FullServerBackupPayload;
+  error?: string;
+}> {
+  if (!adminToken) {
+    return { ok: false, error: 'Unlock Admin first to export the full database backup.' };
+  }
+  try {
+    const res = await fetch('/api/admin/backup/full', {
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        error: typeof data?.error === 'string' ? data.error : `Backup export failed (HTTP ${res.status}).`
+      };
+    }
+    return {
+      ok: true,
+      backup: {
+        version: Number(data.version) || 2,
+        exportedAt: String(data.exportedAt || new Date().toISOString()),
+        dbEngine: data.dbEngine === 'supabase' ? 'supabase' : 'd1',
+        containsPasswordHashes: Boolean(data.containsPasswordHashes),
+        counts: data.counts,
+        users: Array.isArray(data.users) ? data.users : [],
+        requests: Array.isArray(data.requests) ? data.requests : [],
+        orders: Array.isArray(data.orders) ? data.orders : [],
+        supportMessages: Array.isArray(data.supportMessages) ? data.supportMessages : [],
+        appContent: data.appContent && typeof data.appContent === 'object' ? data.appContent : null,
+        siteControls: data.siteControls && typeof data.siteControls === 'object' ? data.siteControls : null
+      }
+    };
+  } catch {
+    return { ok: false, error: 'Server unreachable while exporting full backup.' };
+  }
+}
+
+export async function restoreFullServerBackup(
+  adminToken: string | null,
+  payload: {
+    users?: Array<Record<string, unknown>>;
+    requests?: Array<Record<string, unknown>>;
+    orders?: Array<Record<string, unknown>>;
+    supportMessages?: Array<Record<string, unknown>>;
+    appContent?: Record<string, unknown> | null;
+    siteControls?: Record<string, unknown> | null;
+  }
+): Promise<{
+  ok: boolean;
+  restored?: {
+    users: number;
+    requests: number;
+    orders: number;
+    supportMessages: number;
+    appContent: boolean;
+    siteControls: boolean;
+  };
+  totalUsers?: number;
+  error?: string;
+}> {
+  if (!adminToken) {
+    return { ok: false, error: 'Unlock Admin first to restore a full database backup.' };
+  }
+  try {
+    const res = await fetch('/api/admin/backup/restore', {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        error: typeof data?.error === 'string' ? data.error : `Restore failed (HTTP ${res.status}).`
+      };
+    }
+    return {
+      ok: true,
+      restored: data.restored,
+      totalUsers: typeof data.totalUsers === 'number' ? data.totalUsers : undefined
+    };
+  } catch {
+    return { ok: false, error: 'Server unreachable while restoring full backup.' };
+  }
+}
+
 
 export async function resolveAdminRequestOnServer(
   adminToken: string | null,
