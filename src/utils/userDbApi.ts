@@ -549,8 +549,9 @@ export async function redeemCashCodeOnServer(code: string): Promise<{
   totalEarnings?: number;
   error?: string;
   status?: number;
+  backendUnavailable?: boolean;
 }> {
-  if (!getStoredUserSessionToken()) return { ok: false, status: 401 };
+  if (!getStoredUserSessionToken()) return { ok: false, status: 401, error: 'Please sign in on the live Cloud SQL server first.' };
   try {
     const res = await fetch('/api/cash-codes/redeem', {
       method: 'POST',
@@ -559,6 +560,15 @@ export async function redeemCashCodeOnServer(code: string): Promise<{
       cache: 'no-store',
       body: JSON.stringify({ code })
     });
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json') || res.status === 502 || res.status === 503 || res.status === 504) {
+      return {
+        ok: false,
+        status: res.status,
+        backendUnavailable: true,
+        error: 'Cloud SQL server is unreachable from this link. Open the live website URL.'
+      };
+    }
     const data = await res.json().catch(() => ({}));
     return {
       ok: Boolean(res.ok && data?.ok),
@@ -570,7 +580,7 @@ export async function redeemCashCodeOnServer(code: string): Promise<{
       status: res.status
     };
   } catch {
-    return { ok: false, error: 'Network error redeeming Cash Code.' };
+    return { ok: false, backendUnavailable: true, error: 'Network error redeeming Cash Code.' };
   }
 }
 
@@ -581,8 +591,10 @@ export async function submitModeratorAppOnServer(payload: {
   targetRankTitle: string;
   experienceNote: string;
   appliedAt: string;
-}): Promise<{ ok: boolean; error?: string }> {
-  if (!getStoredUserSessionToken()) return { ok: false };
+}): Promise<{ ok: boolean; error?: string; status?: number; backendUnavailable?: boolean }> {
+  if (!getStoredUserSessionToken()) {
+    return { ok: false, status: 401, error: 'Please sign in on the live Cloud SQL server first.' };
+  }
   try {
     const res = await fetch('/api/moderator/apply', {
       method: 'POST',
@@ -591,10 +603,19 @@ export async function submitModeratorAppOnServer(payload: {
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json') || res.status === 502 || res.status === 503 || res.status === 504) {
+      return {
+        ok: false,
+        status: res.status,
+        backendUnavailable: true,
+        error: 'Cloud SQL server is unreachable from this link. Open the live website URL.'
+      };
+    }
     const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), error: data?.error };
+    return { ok: Boolean(res.ok && data?.ok), error: data?.error, status: res.status };
   } catch {
-    return { ok: false };
+    return { ok: false, backendUnavailable: true, error: 'Network error submitting application.' };
   }
 }
 
@@ -764,7 +785,7 @@ export async function fetchServerHealthStatus(): Promise<{
   usersCount: number;
   requestsCount: number;
 }> {
-  try {
+  const attempt = async () => {
     const res = await fetch('/api/health', { cache: 'no-store' });
     const ct = res.headers.get('content-type') || '';
     if (!res.ok || !ct.includes('application/json')) {
@@ -778,6 +799,16 @@ export async function fetchServerHealthStatus(): Promise<{
       usersCount: Number(data?.usersCount) || 0,
       requestsCount: Number(data?.requestsCount) || 0
     };
+  };
+  try {
+    const first = await attempt();
+    if (first.reachable) return first;
+  } catch {
+    // retry once for transient startup hiccups
+  }
+  await new Promise((r) => setTimeout(r, 350));
+  try {
+    return await attempt();
   } catch {
     return { reachable: false, sqlConfigured: false, sqlHydrated: false, usersCount: 0, requestsCount: 0 };
   }

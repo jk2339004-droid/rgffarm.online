@@ -2491,6 +2491,24 @@ export default function App() {
     };
   }, [adminOpen, showAdminLoginModal]);
 
+  // Always check backend health on public/auth screens so static offline preview links warn users immediately
+  useEffect(() => {
+    let cancelled = false;
+    const checkHealth = async () => {
+      const h = await fetchServerHealthStatus();
+      if (cancelled) return;
+      setServerStatusInfo((prev) => ({
+        ...prev,
+        checked: true,
+        reachable: Boolean(h.reachable)
+      }));
+    };
+    void checkHealth();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const serverUserIdsRef = React.useRef<string[]>(serverUserIds);
   const serverReqIdsRef = React.useRef<string[]>([]);
   const deletedUserIdsRef = React.useRef<Set<string>>(new Set());
@@ -3241,7 +3259,7 @@ export default function App() {
               setTodayTaskIncome(srvTask.dailyProgress.earned);
               setFeedingRoundsDone(srvTask.dailyProgress.roundsDone);
             }
-          } else if (!srvTask.backendUnavailable) {
+          } else {
             freeTaskLockedRef.current = prevFreeUsed;
             setFeedingRoundsDone(prevRounds);
             setFreeTaskUsed(prevFreeUsed);
@@ -3251,18 +3269,24 @@ export default function App() {
             setTodayTaskIncome(prevTodayIncome);
             setWorkRecords((prev) => prev.filter((w) => w.id !== optimisticId));
             setTransactions((prev) => prev.filter((t) => t.id !== optimisticId));
-            const fresh = await fetchMyServerAccount();
-            if (fresh.ok && fresh.user) {
-              setWalletBalance(fresh.user.walletBalance);
-              setTotalEarnings(fresh.user.totalEarnings);
-              setFreeTaskUsed(Boolean(fresh.user.freeTaskUsed));
-              freeTaskLockedRef.current = Boolean(fresh.user.freeTaskUsed);
-              if (fresh.dailyProgress) {
-                setTodayTaskIncome(fresh.dailyProgress.earned);
-                setFeedingRoundsDone(fresh.dailyProgress.roundsDone);
+            if (!srvTask.backendUnavailable) {
+              const fresh = await fetchMyServerAccount();
+              if (fresh.ok && fresh.user) {
+                setWalletBalance(fresh.user.walletBalance);
+                setTotalEarnings(fresh.user.totalEarnings);
+                setFreeTaskUsed(Boolean(fresh.user.freeTaskUsed));
+                freeTaskLockedRef.current = Boolean(fresh.user.freeTaskUsed);
+                if (fresh.dailyProgress) {
+                  setTodayTaskIncome(fresh.dailyProgress.earned);
+                  setFeedingRoundsDone(fresh.dailyProgress.roundsDone);
+                }
               }
             }
-            showToast(srvTask.error || 'Task could not be credited on server.');
+            showToast(
+              srvTask.backendUnavailable
+                ? 'Task not saved: Cloud SQL server is unreachable on this link.'
+                : srvTask.error || 'Task could not be credited on server.'
+            );
           }
         });
         showToast(
@@ -3371,7 +3395,7 @@ export default function App() {
             setTodayTaskIncome(srvTask.dailyProgress.earned);
             setFeedingRoundsDone(srvTask.dailyProgress.roundsDone);
           }
-        } else if (!srvTask.backendUnavailable) {
+        } else {
           freeTaskLockedRef.current = prevFreeUsed;
           setRanchTasks(prevRanchTasks);
           setFeedingRoundsDone(prevRounds);
@@ -3381,18 +3405,24 @@ export default function App() {
           setTotalEarnings(prevEarnings);
           setTodayTaskIncome(prevTodayIncome);
           setTransactions((prev) => prev.filter((t) => t.id !== optimisticId));
-          const fresh = await fetchMyServerAccount();
-          if (fresh.ok && fresh.user) {
-            setWalletBalance(fresh.user.walletBalance);
-            setTotalEarnings(fresh.user.totalEarnings);
-            setFreeTaskUsed(Boolean(fresh.user.freeTaskUsed));
-            freeTaskLockedRef.current = Boolean(fresh.user.freeTaskUsed);
-            if (fresh.dailyProgress) {
-              setTodayTaskIncome(fresh.dailyProgress.earned);
-              setFeedingRoundsDone(fresh.dailyProgress.roundsDone);
+          if (!srvTask.backendUnavailable) {
+            const fresh = await fetchMyServerAccount();
+            if (fresh.ok && fresh.user) {
+              setWalletBalance(fresh.user.walletBalance);
+              setTotalEarnings(fresh.user.totalEarnings);
+              setFreeTaskUsed(Boolean(fresh.user.freeTaskUsed));
+              freeTaskLockedRef.current = Boolean(fresh.user.freeTaskUsed);
+              if (fresh.dailyProgress) {
+                setTodayTaskIncome(fresh.dailyProgress.earned);
+                setFeedingRoundsDone(fresh.dailyProgress.roundsDone);
+              }
             }
           }
-          showToast(srvTask.error || 'Working Hall task could not be credited on server.');
+          showToast(
+            srvTask.backendUnavailable
+              ? 'Task not saved: Cloud SQL server is unreachable on this link.'
+              : srvTask.error || 'Working Hall task could not be credited on server.'
+          );
         }
       });
       showToast(
@@ -3476,7 +3506,7 @@ export default function App() {
           setTodayTaskIncome(srvTask.dailyProgress.earned);
           setFeedingRoundsDone(srvTask.dailyProgress.roundsDone);
         }
-      } else if (!srvTask.backendUnavailable) {
+      } else {
         freeTaskLockedRef.current = prevFreeUsed;
         setFeedingRoundsDone(prevRounds);
         setFreeTaskUsed(prevFreeUsed);
@@ -3485,18 +3515,24 @@ export default function App() {
         setTotalEarnings(prevEarnings);
         setTodayTaskIncome(prevTodayIncome);
         setTransactions((prev) => prev.filter((t) => t.id !== optimisticId));
-        const fresh = await fetchMyServerAccount();
-        if (fresh.ok && fresh.user) {
-          setWalletBalance(fresh.user.walletBalance);
-          setTotalEarnings(fresh.user.totalEarnings);
-          setFreeTaskUsed(Boolean(fresh.user.freeTaskUsed));
-          freeTaskLockedRef.current = Boolean(fresh.user.freeTaskUsed);
-          if (fresh.dailyProgress) {
-            setTodayTaskIncome(fresh.dailyProgress.earned);
-            setFeedingRoundsDone(fresh.dailyProgress.roundsDone);
+        if (!srvTask.backendUnavailable) {
+          const fresh = await fetchMyServerAccount();
+          if (fresh.ok && fresh.user) {
+            setWalletBalance(fresh.user.walletBalance);
+            setTotalEarnings(fresh.user.totalEarnings);
+            setFreeTaskUsed(Boolean(fresh.user.freeTaskUsed));
+            freeTaskLockedRef.current = Boolean(fresh.user.freeTaskUsed);
+            if (fresh.dailyProgress) {
+              setTodayTaskIncome(fresh.dailyProgress.earned);
+              setFeedingRoundsDone(fresh.dailyProgress.roundsDone);
+            }
           }
         }
-        showToast(srvTask.error || 'Could not claim remaining daily yield on server.');
+        showToast(
+          srvTask.backendUnavailable
+            ? 'Claim not saved: Cloud SQL server is unreachable on this link.'
+            : srvTask.error || 'Could not claim remaining daily yield on server.'
+        );
       }
     });
     showToast(
@@ -3588,7 +3624,7 @@ export default function App() {
         setTotalEarnings(srvSpin.user.totalEarnings);
         if (typeof srvSpin.user.spinCredits === 'number') setSpinCredits(srvSpin.user.spinCredits);
         if (typeof srvSpin.user.totalSpinsUsed === 'number') setTotalSpinsUsed(srvSpin.user.totalSpinsUsed);
-      } else if (!srvSpin.backendUnavailable) {
+      } else {
         setLastSpinAt(prevLastSpinAt);
         setCheckedInToday(prevCheckedInToday);
         setCheckInStreak(prevCheckInStreak);
@@ -3598,14 +3634,20 @@ export default function App() {
         setWalletBalance(prevBalance);
         setTotalEarnings(prevEarnings);
         setTransactions((prev) => prev.filter((t) => t.id !== optimisticId));
-        const fresh = await fetchMyServerAccount();
-        if (fresh.ok && fresh.user) {
-          setWalletBalance(fresh.user.walletBalance);
-          setTotalEarnings(fresh.user.totalEarnings);
-          if (typeof fresh.user.spinCredits === 'number') setSpinCredits(fresh.user.spinCredits);
-          if (typeof fresh.user.totalSpinsUsed === 'number') setTotalSpinsUsed(fresh.user.totalSpinsUsed);
+        if (!srvSpin.backendUnavailable) {
+          const fresh = await fetchMyServerAccount();
+          if (fresh.ok && fresh.user) {
+            setWalletBalance(fresh.user.walletBalance);
+            setTotalEarnings(fresh.user.totalEarnings);
+            if (typeof fresh.user.spinCredits === 'number') setSpinCredits(fresh.user.spinCredits);
+            if (typeof fresh.user.totalSpinsUsed === 'number') setTotalSpinsUsed(fresh.user.totalSpinsUsed);
+          }
         }
-        showToast(srvSpin.error || 'Spin ticket could not be verified by server.');
+        showToast(
+          srvSpin.backendUnavailable
+            ? 'Spin not saved: Cloud SQL server is unreachable on this link.'
+            : srvSpin.error || 'Spin ticket could not be verified by server.'
+        );
       }
     });
     showToast(
@@ -3751,7 +3793,7 @@ export default function App() {
           setTodayTaskIncome(srvPlan.dailyProgress.earned);
           setFeedingRoundsDone(srvPlan.dailyProgress.roundsDone);
         }
-      } else if (!srvPlan.backendUnavailable) {
+      } else {
         setWalletBalance(prevBalance);
         setTotalEarnings(prevEarnings);
         setLivestockValue(prevLivestock);
@@ -3768,6 +3810,10 @@ export default function App() {
           prev.filter((t) => t.id !== invTxId && t.id !== returnRecordId)
         );
         setPlanUpgradeReturns((prev) => prev.filter((r) => r.id !== returnRecordId));
+        if (srvPlan.backendUnavailable) {
+          showToast('Plan not activated: Cloud SQL server is unreachable on this link.');
+          return;
+        }
         const fresh = await fetchMyServerAccount();
         if (fresh.ok && fresh.user) {
           setWalletBalance(fresh.user.walletBalance);
@@ -4223,13 +4269,15 @@ export default function App() {
         }
         return;
       }
-      if (!srvRes.backendUnavailable && srvRes.status && srvRes.status >= 400 && srvRes.status < 500) {
-        // Explicit server rejection (e.g. session expired, paused, banned, insufficient balance): roll back UI cleanly
-        setWalletBalance(prevWalletSnapshot);
-        setRequests((prev) => prev.filter((r) => r.id !== reqId));
-        setTransactions((prev) => prev.filter((tx) => tx.id !== reqId));
-        showToast(srvRes.error || 'Withdrawal rejected by server. Please sign in and retry.');
-      }
+      // Roll back local UI on ANY server failure so withdrawals never save only in browser storage
+      setWalletBalance(prevWalletSnapshot);
+      setRequests((prev) => prev.filter((r) => r.id !== reqId));
+      setTransactions((prev) => prev.filter((tx) => tx.id !== reqId));
+      showToast(
+        srvRes.backendUnavailable
+          ? 'Withdrawal not saved: Cloud SQL server is unreachable on this link.'
+          : srvRes.error || 'Withdrawal rejected by server. Please sign in and retry.'
+      );
     });
     try {
       if (typeof BroadcastChannel !== 'undefined') {
@@ -4300,16 +4348,15 @@ export default function App() {
     setRequests(nextReqs);
     void saveRequestToServerDetailed(nextReq).then((srvRes) => {
       if (srvRes.ok) return;
-      if (!srvRes.backendUnavailable && srvRes.status && srvRes.status >= 400 && srvRes.status < 500) {
-        knownReqStatusRef.current.delete(reqId);
-        setRequests((prev) => prev.filter((r) => r.id !== reqId));
-        setTransactions((prev) => prev.filter((tx) => tx.id !== reqId));
-        showToast(srvRes.error || 'Deposit request was rejected by server.');
-        return;
-      }
-      window.setTimeout(() => {
-        void saveRequestToServer(nextReq);
-      }, 1500);
+      // Never keep deposit requests only in browser storage when Cloud SQL rejects or is unreachable
+      knownReqStatusRef.current.delete(reqId);
+      setRequests((prev) => prev.filter((r) => r.id !== reqId));
+      setTransactions((prev) => prev.filter((tx) => tx.id !== reqId));
+      showToast(
+        srvRes.backendUnavailable
+          ? 'Deposit not saved: Cloud SQL server is unreachable on this link. Please use the live website URL.'
+          : srvRes.error || 'Deposit request was rejected by server.'
+      );
     });
     setTransactions((prev) => [
       {
@@ -5511,120 +5558,65 @@ export default function App() {
       return;
     }
 
-    // Prefer authoritative server redemption when user has an active session token
-    if (getStoredUserSessionToken()) {
-      const srvRes = await redeemCashCodeOnServer(normalized);
-      if (srvRes.ok && typeof srvRes.bonus === 'number') {
-        const bonus = srvRes.bonus;
-        const codeLabel = srvRes.code || normalized;
-        if (typeof srvRes.walletBalance === 'number') setWalletBalance(srvRes.walletBalance);
-        if (typeof srvRes.totalEarnings === 'number') setTotalEarnings(srvRes.totalEarnings);
-        setCashCodes((prev) =>
-          prev.map((item) =>
-            item.code.trim().toUpperCase() === codeLabel.toUpperCase()
-              ? {
-                  ...item,
-                  usedCount: item.usedCount + 1,
-                  redeemedByUserIds: item.redeemedByUserIds.includes(userProfile.memberId)
-                    ? item.redeemedByUserIds
-                    : [...item.redeemedByUserIds, userProfile.memberId]
-                }
-              : item
-          )
-        );
-        setTransactions((prev) => [
-          {
-            id: `CASH-${Date.now()}`,
-            type: 'Cash Code Bonus',
-            amount: bonus,
-            method: `Cash Code (${codeLabel})`,
-            date: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
-            status: 'Approved',
-            reference: codeLabel
-          },
-          ...prev
-        ]);
-        setCashCodeInput('');
-        setCashCodeFeedback({
-          ok: true,
-          message: `RM ${bonus.toFixed(2)} Cash Code bonus credited directly to your Wallet!`,
-          bonus
-        });
-        showToast(`Redeemed ${codeLabel}! +RM ${bonus.toFixed(2)} added to Wallet.`);
-        return;
-      }
-      if (srvRes.status === 400 || srvRes.status === 403 || srvRes.status === 404 || srvRes.status === 409 || srvRes.status === 429) {
-        setCashCodeFeedback({
-          ok: false,
-          message: srvRes.error || `Cash Code "${normalized}" could not be redeemed.`
-        });
-        return;
-      }
-    }
-
-    const target = cashCodes.find((c) => c.code.trim().toUpperCase() === normalized);
-    if (!target) {
+    if (!getStoredUserSessionToken()) {
       setCashCodeFeedback({
         ok: false,
-        message: `Cash Code "${normalized}" not found. Verify the code and try again.`
+        message: 'Please sign in on the live Cloud SQL website link to redeem Cash Codes.'
       });
-      return;
-    }
-    if (!target.enabled) {
-      setCashCodeFeedback({
-        ok: false,
-        message: `Cash Code "${target.code}" is currently paused by RGF Admin.`
-      });
-      return;
-    }
-    if (target.usedCount >= target.maxUses) {
-      setCashCodeFeedback({
-        ok: false,
-        message: `Cash Code "${target.code}" has reached its maximum claim limit (${target.maxUses}).`
-      });
-      return;
-    }
-    if (target.redeemedByUserIds.includes(userProfile.memberId)) {
-      setCashCodeFeedback({
-        ok: false,
-        message: `You already redeemed "${target.code}" on account ${userProfile.memberId}.`
-      });
+      showToast('Sign in on the live Cloud SQL link to redeem Cash Codes.');
       return;
     }
 
-    const bonus = Number(target.bonusAmount.toFixed(2));
-    setCashCodes((prev) =>
-      prev.map((item) =>
-        item.id === target.id
-          ? {
-              ...item,
-              usedCount: item.usedCount + 1,
-              redeemedByUserIds: [...item.redeemedByUserIds, userProfile.memberId]
-            }
-          : item
-      )
-    );
-    setWalletBalance((prev) => Number((prev + bonus).toFixed(2)));
-    setTotalEarnings((prev) => Number((prev + bonus).toFixed(2)));
-    setTransactions((prev) => [
-      {
-        id: `CASH-${Date.now()}`,
-        type: 'Cash Code Bonus',
-        amount: bonus,
-        method: `Cash Code (${target.code})`,
-        date: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
-        status: 'Approved',
-        reference: target.code
-      },
-      ...prev
-    ]);
-    setCashCodeInput('');
+    // Authoritative Cloud SQL redemption only (no local browser bonus fallback)
+    const srvRes = await redeemCashCodeOnServer(normalized);
+    if (srvRes.ok && typeof srvRes.bonus === 'number') {
+      const bonus = srvRes.bonus;
+      const codeLabel = srvRes.code || normalized;
+      if (typeof srvRes.walletBalance === 'number') setWalletBalance(srvRes.walletBalance);
+      if (typeof srvRes.totalEarnings === 'number') setTotalEarnings(srvRes.totalEarnings);
+      setCashCodes((prev) =>
+        prev.map((item) =>
+          item.code.trim().toUpperCase() === codeLabel.toUpperCase()
+            ? {
+                ...item,
+                usedCount: item.usedCount + 1,
+                redeemedByUserIds: item.redeemedByUserIds.includes(userProfile.memberId)
+                  ? item.redeemedByUserIds
+                  : [...item.redeemedByUserIds, userProfile.memberId]
+              }
+            : item
+        )
+      );
+      setTransactions((prev) => [
+        {
+          id: `CASH-${Date.now()}`,
+          type: 'Cash Code Bonus',
+          amount: bonus,
+          method: `Cash Code (${codeLabel})`,
+          date: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+          status: 'Approved',
+          reference: codeLabel
+        },
+        ...prev
+      ]);
+      setCashCodeInput('');
+      setCashCodeFeedback({
+        ok: true,
+        message: `RM ${bonus.toFixed(2)} Cash Code bonus credited directly to your Wallet!`,
+        bonus
+      });
+      showToast(`Redeemed ${codeLabel}! +RM ${bonus.toFixed(2)} added to Wallet.`);
+      return;
+    }
+
+    const failMsg = srvRes.backendUnavailable
+      ? 'Offline Preview Link: Open the live website link so Cash Codes save to Cloud SQL.'
+      : srvRes.error || `Cash Code "${normalized}" could not be redeemed. Please try again.`;
     setCashCodeFeedback({
-      ok: true,
-      message: `RM ${bonus.toFixed(2)} Cash Code bonus credited directly to your Wallet!`,
-      bonus
+      ok: false,
+      message: failMsg
     });
-    showToast(`Redeemed ${target.code}! +RM ${bonus.toFixed(2)} added to Wallet.`);
+    showToast(failMsg);
   };
 
   const handleAdminCreateCashCode = (input: {
@@ -5741,6 +5733,15 @@ export default function App() {
       })
     };
 
+    if (serverStatusInfo.checked && !serverStatusInfo.reachable) {
+      showToast('Offline Preview Link: Open the live website link to submit your application to Cloud SQL.');
+      return false;
+    }
+    if (!getStoredUserSessionToken()) {
+      showToast('Please sign in on the live Cloud SQL server before submitting your application.');
+      return false;
+    }
+
     setModeratorApplications((prev) => [newApp, ...prev]);
     void submitModeratorAppOnServer({
       id: newApp.id,
@@ -5749,6 +5750,11 @@ export default function App() {
       targetRankTitle: newApp.targetRankTitle,
       experienceNote: newApp.experienceNote,
       appliedAt: newApp.appliedAt
+    }).then((res) => {
+      if (!res.ok) {
+        setModeratorApplications((prev) => prev.filter((item) => item.id !== newApp.id));
+        showToast(res.error || 'Could not save Moderator application to Cloud SQL.');
+      }
     });
     showToast(`Online Moderator application (${input.targetRankTitle}) submitted to RGF Admin!`);
     return true;
@@ -6547,7 +6553,11 @@ export default function App() {
       return srvRes.error || 'Server error during sign in. Please try again.';
     }
 
-    // 2. Fallback for local-only / demo / offline preview accounts (only when 404 on server or backendUnavailable)
+    if (srvRes.backendUnavailable) {
+      return 'Cannot sign in right now: Cloud SQL server is unreachable on this link. Please open the live website URL.';
+    }
+
+    // 2. Legacy member migration ONLY when live server is reachable and returned 404
     const target = managedUsers.find(
       (u) =>
         u.id.toLowerCase() === cleanId ||
@@ -6728,44 +6738,7 @@ export default function App() {
       };
       savedToServer = true;
     } else if (srvRes.backendUnavailable) {
-      // Static preview link or brief proxy outage: allow account creation locally so user is never blocked.
-      // It will auto-sync to the live server DB via /api/users/migrate-legacy once the backend is reachable.
-      const emailLower = cleanEmail.toLowerCase();
-      if (managedUsers.some((u) => u.id.toLowerCase() === activeId.toLowerCase())) {
-        activeId = `RGF-${String(Date.now()).slice(-4)}`;
-      }
-      if (
-        emailLower &&
-        managedUsers.some((u) => u.email && u.email.toLowerCase() === emailLower)
-      ) {
-        return 'This email is already registered. Please Sign In or leave Email empty.';
-      }
-      if (
-        phoneDigitsCount >= 8 &&
-        managedUsers.some((u) => u.phone && phoneNumbersMatch(u.phone, cleanPhone))
-      ) {
-        return 'This phone number is already registered. Please Sign In.';
-      }
-      savedUser = {
-        id: activeId,
-        fullName: cleanName,
-        phone: cleanPhone || '+60',
-        email: cleanEmail,
-        walletBalance: 0,
-        totalEarnings: 0,
-        activePlanId: null,
-        status: 'active',
-        createdAt,
-        loginPassword: cleanPass,
-        fundPassword: payload.fundPassword.trim(),
-        referralCode: payload.referralCode.trim(),
-        avatarLogo: payload.avatarLogo || LOGOS.darkGreenGold,
-        boundAccounts: [],
-        spinCredits: 0,
-        totalSpinsUsed: 0,
-        paidSpinPlanIdsClaimed: [],
-        freeTaskUsed: false
-      };
+      return 'Cannot create account right now: Cloud SQL server is unreachable on this link. Please open the live website URL and try again.';
     } else {
       return (
         srvRes.error ||
@@ -7461,19 +7434,45 @@ export default function App() {
     </div>
   );
 
+  const offlinePreviewBanner =
+    serverStatusInfo.checked && !serverStatusInfo.reachable ? (
+      <div className="sticky top-0 z-[80] w-full bg-[#991b1b] text-white border-b-2 border-[#fca5a5] px-3 py-2.5 shadow-md">
+        <div className="max-w-[540px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <WifiOff className="w-4 h-4 text-[#fde68a] shrink-0" />
+            <p className="font-bold leading-snug">
+              Offline Preview Link (No Live Database) — Signups &amp; deposits are disabled here.
+            </p>
+          </div>
+          <a
+            href="https://ais-dev-b5uudfwbreegww6exhq6km-790815882881.asia-southeast1.run.app"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 rounded-lg bg-white text-[#991b1b] hover:bg-[#fef2f2] font-extrabold px-2.5 py-1.5 text-[11px] whitespace-nowrap shrink-0 transition"
+          >
+            <span>Open Live Website</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
+      </div>
+    ) : null;
+
   if (siteConfig.maintenanceMode) {
     return (
-      <div className="min-h-screen w-full overflow-x-hidden bg-[#eef3ec] flex items-center justify-center p-4 text-[#132a1c]">
-        {adminAuthModal}
-        <div className="bg-white border border-[#cde0d1] rounded-3xl p-6 max-w-[360px] w-full mx-auto text-center space-y-4 shadow-md">
-          <img
-            src={LOGOS.darkGreenGold}
-            alt={siteConfig.brandName}
-            className="w-16 h-16 rounded-full mx-auto object-cover border-2 border-[#16a34a]"
-          />
-          <div className="space-y-1.5">
-            <h1 className="text-base font-extrabold text-[#14532d]">{siteConfig.brandName}</h1>
-            <p className="text-xs text-[#4b6355] leading-relaxed">{siteConfig.maintenanceMessage}</p>
+      <div className="min-h-screen w-full overflow-x-hidden bg-[#eef3ec] flex flex-col text-[#132a1c]">
+        {offlinePreviewBanner}
+        <div className="flex-1 flex items-center justify-center p-4">
+          {adminAuthModal}
+          <div className="bg-white border border-[#cde0d1] rounded-3xl p-6 max-w-[360px] w-full mx-auto text-center space-y-4 shadow-md">
+            <img
+              src={LOGOS.darkGreenGold}
+              alt={siteConfig.brandName}
+              className="w-16 h-16 rounded-full mx-auto object-cover border-2 border-[#16a34a]"
+            />
+            <div className="space-y-1.5">
+              <h1 className="text-base font-extrabold text-[#14532d]">{siteConfig.brandName}</h1>
+              <p className="text-xs text-[#4b6355] leading-relaxed">{siteConfig.maintenanceMessage}</p>
+            </div>
           </div>
         </div>
       </div>
@@ -7482,50 +7481,53 @@ export default function App() {
 
   if (activeUserDeleted || currentManagedUser?.status === 'banned') {
     return (
-      <div className="min-h-screen w-full overflow-x-hidden bg-[#eef3ec] flex items-center justify-center p-4 text-[#132a1c]">
-        {adminAuthModal}
-        <div className="bg-white border border-[#fecaca] rounded-3xl p-6 max-w-[380px] w-full mx-auto text-center space-y-4 shadow-md">
-          <img
-            src={LOGOS.darkGreenGold}
-            alt={siteConfig.brandName}
-            className="w-16 h-16 rounded-full mx-auto object-cover border-2 border-[#ef4444]"
-          />
-          <div className="space-y-1.5">
-            <h1 className="text-base font-extrabold text-[#991b1b]">
-              {activeUserDeleted ? 'Account Removed' : 'Account Suspended'}
-            </h1>
-            <p className="text-xs text-[#4b6355] leading-relaxed">
-              {activeUserDeleted
-                ? 'This member account has been removed from RGF Royal Goat Farm.'
-                : currentManagedUser?.banReason ||
-                  'Your account has been temporarily restricted. Please contact 24/7 Live Support.'}
-            </p>
+      <div className="min-h-screen w-full overflow-x-hidden bg-[#eef3ec] flex flex-col text-[#132a1c]">
+        {offlinePreviewBanner}
+        <div className="flex-1 flex items-center justify-center p-4">
+          {adminAuthModal}
+          <div className="bg-white border border-[#fecaca] rounded-3xl p-6 max-w-[380px] w-full mx-auto text-center space-y-4 shadow-md">
+            <img
+              src={LOGOS.darkGreenGold}
+              alt={siteConfig.brandName}
+              className="w-16 h-16 rounded-full mx-auto object-cover border-2 border-[#ef4444]"
+            />
+            <div className="space-y-1.5">
+              <h1 className="text-base font-extrabold text-[#991b1b]">
+                {activeUserDeleted ? 'Account Removed' : 'Account Suspended'}
+              </h1>
+              <p className="text-xs text-[#4b6355] leading-relaxed">
+                {activeUserDeleted
+                  ? 'This member account has been removed from RGF Royal Goat Farm.'
+                  : currentManagedUser?.banReason ||
+                    'Your account has been temporarily restricted. Please contact 24/7 Live Support.'}
+              </p>
+            </div>
+            {!activeUserDeleted ? (
+              <button
+                type="button"
+                onClick={() => {
+                  handleMarkSupportReadByUser();
+                  setActiveModal('help');
+                }}
+                className="w-full px-4 py-2.5 rounded-xl bg-[#16a34a] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+              >
+                <MessageCircle className="w-4 h-4" />
+                <span>Contact Live Support</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveUserDeleted(false);
+                  setUserProfile(DEFAULT_USER_PROFILE);
+                  setManagedUsers(DEFAULT_MANAGED_USERS);
+                }}
+                className="w-full px-4 py-2.5 rounded-xl bg-[#16a34a] text-white text-xs font-extrabold"
+              >
+                Start Fresh Member Session
+              </button>
+            )}
           </div>
-          {!activeUserDeleted ? (
-            <button
-              type="button"
-              onClick={() => {
-                handleMarkSupportReadByUser();
-                setActiveModal('help');
-              }}
-              className="w-full px-4 py-2.5 rounded-xl bg-[#16a34a] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
-            >
-              <MessageCircle className="w-4 h-4" />
-              <span>Contact Live Support</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setActiveUserDeleted(false);
-                setUserProfile(DEFAULT_USER_PROFILE);
-                setManagedUsers(DEFAULT_MANAGED_USERS);
-              }}
-              className="w-full px-4 py-2.5 rounded-xl bg-[#16a34a] text-white text-xs font-extrabold"
-            >
-              Start Fresh Member Session
-            </button>
-          )}
         </div>
       </div>
     );
@@ -7534,6 +7536,7 @@ export default function App() {
   if (!isAuthenticated) {
     return (
       <>
+        {offlinePreviewBanner}
         {adminAuthModal}
         {downloadAppModal}
         {toast && (
@@ -7560,11 +7563,12 @@ export default function App() {
   return (
     <div
       data-rgf-theme={themeMode}
-      className="rgf-outer min-h-screen w-full overflow-x-hidden flex justify-center"
+      className="rgf-outer min-h-screen w-full overflow-x-hidden flex flex-col items-center"
     >
+      {offlinePreviewBanner}
       {adminAuthModal}
       {/* Clean Responsive Web App Shell (No fake phone frame or 9:41 bar) */}
-      <div className="rgf-shell w-full max-w-[480px] md:max-w-[540px] min-h-screen sm:border-x sm:shadow-sm flex flex-col relative overflow-x-hidden">
+      <div className="rgf-shell w-full max-w-[480px] md:max-w-[540px] flex-1 min-h-screen sm:border-x sm:shadow-sm flex flex-col relative overflow-x-hidden">
 
         {/* Toast Feedback */}
         {toast && (

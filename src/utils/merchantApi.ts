@@ -81,16 +81,41 @@ export async function fetchServerOrder(
 export async function claimServerOrderPaid(
   orderId: string,
   payload: { reference?: string; receiptImage?: string }
-): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string }> {
+): Promise<{
+  ok: boolean;
+  status?: number;
+  order?: ServerMerchantOrder;
+  error?: string;
+  backendUnavailable?: boolean;
+}> {
   try {
     const res = await fetch(`/api/payments/orders/${encodeURIComponent(orderId)}/claim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    return await res.json();
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      return {
+        ok: false,
+        status: res.status,
+        backendUnavailable: true,
+        error: 'Cloud SQL server is unreachable on this link.',
+      };
+    }
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      status: res.status,
+      order: data?.order,
+      error: data?.error,
+    };
   } catch {
-    return { ok: false, error: 'Could not submit payment claim to server.' };
+    return {
+      ok: false,
+      backendUnavailable: true,
+      error: 'Could not reach Cloud SQL server to submit your deposit.',
+    };
   }
 }
 
@@ -139,22 +164,34 @@ async function safeApiJson(res: Response): Promise<{ ok: boolean; [k: string]: u
 export async function fetchMerchantAdminStatus(
   token?: string | null
 ): Promise<MerchantAdminStatus | null> {
-  try {
-    const headers: Record<string, string> = { 'X-Requested-With': 'RGF-Admin' };
-    if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
-    const res = await fetch('/api/payments/admin/status', {
-      headers,
-      credentials: 'include',
-      cache: 'no-store',
-    });
-    if (!res.ok) return null;
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (!ct.includes('application/json')) return null;
-    const data = await res.json();
-    return data?.ok ? (data as MerchantAdminStatus) : null;
-  } catch {
-    return null;
+  const headers: Record<string, string> = { 'X-Requested-With': 'RGF-Admin' };
+  if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch('/api/payments/admin/status', {
+        headers,
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      if (!res.ok) return null;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) return null;
+      const data = await res.json();
+      return data?.ok ? (data as MerchantAdminStatus) : null;
+    } catch {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      return null;
+    }
   }
+  return null;
 }
 
 export async function claimMerchantAdminPassword(

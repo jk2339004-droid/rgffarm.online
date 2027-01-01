@@ -601,7 +601,15 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
       return;
     }
 
-    // Fallback when server unreachable: ALWAYS keep strict pending mode (never fake self-credit!)
+    if (serverRes.backendUnavailable) {
+      setPaymentPhase('idle');
+      showToast(
+        'Cloud SQL server is unreachable on this link. Please open the live website URL before submitting a deposit.'
+      );
+      return;
+    }
+
+    // Server returned JSON error (e.g. order not persisted yet): submit pending request strictly to Cloud SQL
     const createdId = onSubmitPayment(
       selectedGateway,
       cleanRef,

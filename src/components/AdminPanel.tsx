@@ -1534,6 +1534,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 Approvals, WhatsApp links, and user edits made on this static link do NOT reach client phones or Cloud SQL. Open the live Full-Stack (<span className="font-mono">ais-dev</span>) link!
               </span>
             </div>
+            <a
+              href="https://ais-dev-b5uudfwbreegww6exhq6km-790815882881.asia-southeast1.run.app/admin"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0"
+            >
+              Open Live Server Admin →
+            </a>
           </div>
         )}
 
