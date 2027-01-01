@@ -326,6 +326,11 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>Admin Connected ({serverUserCount ?? stats.total})</span>
             </span>
+          ) : !serverHealth.checked ? (
+            <span className="px-2.5 py-1 rounded-lg bg-[#f1f5f9] text-[#475569] inline-flex items-center gap-1">
+              <Database className="w-3.5 h-3.5" />
+              <span>Connecting Cloud SQL...</span>
+            </span>
           ) : (
             <span className="px-2.5 py-1 rounded-lg bg-[#fef3c7] text-[#92400e] inline-flex items-center gap-1">
               <AlertTriangle className="w-3.5 h-3.5" />
@@ -407,7 +412,7 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
             </a>
           </div>
         </div>
-      ) : !merchantAdminToken && serverHealth.reachable ? (
+      ) : !merchantAdminToken && serverHealth.checked && serverHealth.reachable ? (
         <form
           onSubmit={(e) => void handleInlineUnlockAndSave(e)}
           className="rounded-xl border border-[#f59e0b] bg-[#fffbeb] p-3 space-y-2.5"

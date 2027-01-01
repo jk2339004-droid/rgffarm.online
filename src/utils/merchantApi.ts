@@ -144,7 +144,7 @@ export async function fetchMerchantAdminStatus(
     if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/payments/admin/status', {
       headers,
-      credentials: 'same-origin',
+      credentials: 'include',
       cache: 'no-store',
     });
     if (!res.ok) return null;
@@ -163,7 +163,7 @@ export async function claimMerchantAdminPassword(
   try {
     const res = await fetch('/api/payments/admin/claim', {
       method: 'POST',
-      credentials: 'same-origin',
+      credentials: 'include',
       cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
@@ -183,7 +183,7 @@ export async function loginMerchantAdmin(
   try {
     const res = await fetch('/api/payments/admin/session', {
       method: 'POST',
-      credentials: 'same-origin',
+      credentials: 'include',
       cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
@@ -210,7 +210,7 @@ export async function changeMerchantAdminPassword(
     if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/payments/admin/change-password', {
       method: 'POST',
-      credentials: 'same-origin',
+      credentials: 'include',
       cache: 'no-store',
       headers,
       body: JSON.stringify({ currentPassword, newPassword }),
@@ -227,7 +227,7 @@ export async function logoutMerchantAdmin(token?: string | null): Promise<void> 
     if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     await fetch('/api/payments/admin/logout', {
       method: 'POST',
-      credentials: 'same-origin',
+      credentials: 'include',
       headers,
     });
   } catch {
@@ -243,7 +243,7 @@ export async function fetchAdminServerOrders(
     if (token && token !== 'cookie-session') headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/payments/orders', {
       headers,
-      credentials: 'same-origin',
+      credentials: 'include',
     });
     return await res.json();
   } catch {
@@ -268,7 +268,7 @@ export async function approveAdminServerOrder(
       `/api/payments/admin/orders/${encodeURIComponent(orderId)}/approve`,
       {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         cache: 'no-store',
         headers,
       }
@@ -296,7 +296,7 @@ export async function rejectAdminServerOrder(
       `/api/payments/admin/orders/${encodeURIComponent(orderId)}/reject`,
       {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers,
       }
     );

@@ -362,6 +362,7 @@ export interface ManagedUser {
   status: UserAccountStatus;
   banReason?: string;
   createdAt: string;
+  registeredAtMs?: number;
   loginPassword?: string;
   fundPassword?: string;
   avatarLogo?: string;

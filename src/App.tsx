@@ -864,13 +864,7 @@ export default function App() {
   const [adminPasscodeInput, setAdminPasscodeInput] = useState<string>('');
   const [showLoginPass, setShowLoginPass] = useState<boolean>(false);
   const [adminLoginError, setAdminLoginError] = useState<string>('');
-  const [merchantAdminToken, setMerchantAdminToken] = useState<string | null>(() => {
-    try {
-      return typeof window !== 'undefined' ? sessionStorage.getItem(ADMIN_SERVER_TOKEN_KEY) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [merchantAdminToken, setMerchantAdminToken] = useState<string | null>(null);
   const [serverUserIds, setServerUserIds] = useState<string[]>([]);
   const [serverUserCount, setServerUserCount] = useState<number | null>(null);
   const [serverSyncing, setServerSyncing] = useState<boolean>(false);
@@ -2019,8 +2013,22 @@ export default function App() {
       try {
         const res = await fetchAdminUsersFromServer(merchantAdminToken);
         if (!res.ok) {
+          if (res.status === 401) {
+            try {
+              sessionStorage.removeItem(ADMIN_SERVER_TOKEN_KEY);
+            } catch {
+              // ignore
+            }
+            setMerchantAdminToken(null);
+            safeStorageRemove(ADMIN_UI_OPEN_KEY);
+            setAdminOpen(false);
+            setShowAdminLoginModal(true);
+            setServerSyncError('Admin session expired. Please sign in again.');
+            if (!silent) showToast('Admin session expired. Please sign in again.');
+            return;
+          }
           setServerSyncError(res.error || 'Could not load server users.');
-          if (!silent) showToast(res.error || 'Unlock Server Admin first to load live users.');
+          if (!silent) showToast(res.error || 'Could not load live users right now.');
           return;
         }
         const srvUsers = res.users || [];
@@ -2429,14 +2437,19 @@ export default function App() {
     handleRefreshServerUsers
   ]);
 
-  // Verify/restore existing Server Admin cookie session & reachability on mount/reload when adminOpen is true
+  const merchantAdminTokenRef = React.useRef<string | null>(merchantAdminToken);
   useEffect(() => {
-    if (!adminOpen && !showAdminLoginModal) return;
+    merchantAdminTokenRef.current = merchantAdminToken;
+  }, [merchantAdminToken]);
+
+  // Verify/restore existing 30-day Server Admin HttpOnly cookie session on mount & portal navigation
+  useEffect(() => {
+    if (!adminOpen && !showAdminLoginModal && !isAdminDomainRoute()) return;
     let cancelled = false;
     const syncCookieStatus = async () => {
       const [h, st] = await Promise.all([
         fetchServerHealthStatus(),
-        fetchMerchantAdminStatus(merchantAdminToken)
+        fetchMerchantAdminStatus(merchantAdminTokenRef.current)
       ]);
       if (cancelled) return;
       setServerStatusInfo({
@@ -2445,12 +2458,28 @@ export default function App() {
         claimed: Boolean(st?.claimed)
       });
       if (!st) return;
-      if (st.authenticated && !merchantAdminToken) {
-        setMerchantAdminToken('cookie-session');
-      } else if (!st.authenticated && merchantAdminToken === 'cookie-session') {
+      if (st.authenticated) {
+        // Restore active cookie session seamlessly so the admin never has to unlock Cloud SQL again
+        if (!merchantAdminTokenRef.current) {
+          setMerchantAdminToken('cookie-session');
+        }
+        if (isAdminDomainRoute() && !adminOpen) {
+          safeStorageSetString(ADMIN_UI_OPEN_KEY, '1');
+          setAdminOpen(true);
+          setShowAdminLoginModal(false);
+        }
+        return;
+      }
+      // Server confirms no valid session: clear any stale token instead of leaving panel half-unlocked
+      if (merchantAdminTokenRef.current) {
+        try {
+          sessionStorage.removeItem(ADMIN_SERVER_TOKEN_KEY);
+        } catch {
+          // ignore
+        }
         setMerchantAdminToken(null);
-      } else if (adminOpen && !st.authenticated && !merchantAdminToken) {
-        // Stale rgf_admin_ui_open_v1 without an active Cloud SQL session -> show clean 1-step login modal
+      }
+      if (adminOpen) {
         safeStorageRemove(ADMIN_UI_OPEN_KEY);
         setAdminOpen(false);
         setShowAdminLoginModal(true);
@@ -2460,16 +2489,12 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [adminOpen, showAdminLoginModal, merchantAdminToken]);
+  }, [adminOpen, showAdminLoginModal]);
 
-  const merchantAdminTokenRef = React.useRef<string | null>(merchantAdminToken);
   const serverUserIdsRef = React.useRef<string[]>(serverUserIds);
   const serverReqIdsRef = React.useRef<string[]>([]);
   const deletedUserIdsRef = React.useRef<Set<string>>(new Set());
   const deletedReqIdsRef = React.useRef<Set<string>>(new Set());
-  useEffect(() => {
-    merchantAdminTokenRef.current = merchantAdminToken;
-  }, [merchantAdminToken]);
   useEffect(() => {
     serverUserIdsRef.current = serverUserIds;
   }, [serverUserIds]);
@@ -2555,11 +2580,13 @@ export default function App() {
 
   useEffect(() => {
     const handleRouteCheck = () => {
-      if (isAdminDomainRoute() && safeStorageGetString(ADMIN_UI_OPEN_KEY) !== '1') {
-        setShowAdminLoginModal(true);
-      } else if (isAdminDomainRoute() && safeStorageGetString(ADMIN_UI_OPEN_KEY) === '1') {
+      if (!isAdminDomainRoute()) return;
+      if (merchantAdminTokenRef.current || safeStorageGetString(ADMIN_UI_OPEN_KEY) === '1') {
+        safeStorageSetString(ADMIN_UI_OPEN_KEY, '1');
         setAdminOpen(true);
         setShowAdminLoginModal(false);
+      } else {
+        setShowAdminLoginModal(true);
       }
     };
     window.addEventListener('hashchange', handleRouteCheck);
@@ -4789,11 +4816,6 @@ export default function App() {
       }
       const tok = authRes.token;
       setMerchantAdminToken(tok);
-      try {
-        sessionStorage.setItem(ADMIN_SERVER_TOKEN_KEY, tok);
-      } catch {
-        // ignore
-      }
       setServerStatusInfo({ checked: true, reachable: true, claimed: true });
       setInlineUnlockPass('');
       setShowInlineServerUnlockModal(false);
@@ -6203,11 +6225,6 @@ export default function App() {
     if (serverAuthSucceeded || (!serverEnforcesAuth && localPassMatches)) {
       if (resolvedServerToken) {
         setMerchantAdminToken(resolvedServerToken);
-        try {
-          sessionStorage.setItem(ADMIN_SERVER_TOKEN_KEY, resolvedServerToken);
-        } catch {
-          // ignore storage errors
-        }
       }
       if (serverAuthSucceeded && enteredPass.length >= 4) {
         setSiteConfig((prev) => ({ ...prev, adminPasscode: enteredPass }));
@@ -6308,11 +6325,6 @@ export default function App() {
         const claimRes = await claimMerchantAdminPassword(cleanNew);
         if (claimRes.ok && claimRes.token) {
           setMerchantAdminToken(claimRes.token);
-          try {
-            sessionStorage.setItem(ADMIN_SERVER_TOKEN_KEY, claimRes.token);
-          } catch {
-            // ignore
-          }
           setServerStatusInfo({ checked: true, reachable: true, claimed: true });
           setSiteConfig((prev) => ({ ...prev, adminPasscode: cleanNew }));
           showToast('Admin password saved to Cloud SQL for ALL devices!');
@@ -6356,11 +6368,6 @@ export default function App() {
         }
         activeToken = loginRes.token;
         setMerchantAdminToken(activeToken);
-        try {
-          sessionStorage.setItem(ADMIN_SERVER_TOKEN_KEY, activeToken);
-        } catch {
-          // ignore
-        }
       }
 
       let res = await changeMerchantAdminPassword(activeToken, cleanCurr, cleanNew);
@@ -6391,11 +6398,6 @@ export default function App() {
       const nextToken = res.token || activeToken;
       if (nextToken) {
         setMerchantAdminToken(nextToken);
-        try {
-          sessionStorage.setItem(ADMIN_SERVER_TOKEN_KEY, nextToken);
-        } catch {
-          // ignore
-        }
       }
       setServerStatusInfo({ checked: true, reachable: true, claimed: true });
       setSiteConfig((prev) => ({ ...prev, adminPasscode: cleanNew }));
@@ -7032,6 +7034,7 @@ export default function App() {
           cmsSaving={cmsSaving}
           cmsSyncedAt={cmsSyncedAt}
           serverReachable={!serverStatusInfo.checked || serverStatusInfo.reachable}
+          serverStatusChecked={serverStatusInfo.checked}
           onRequestServerUnlock={() =>
             openServerUnlockForAction(null, serverStatusInfo.claimed)
           }
@@ -7080,14 +7083,8 @@ export default function App() {
             });
           }}
           onClose={() => {
+            // Keep the 30-day HttpOnly Admin session active when previewing the site so returning to /admin does not ask to unlock Cloud SQL again
             safeStorageRemove(ADMIN_UI_OPEN_KEY);
-            try {
-              sessionStorage.removeItem(ADMIN_SERVER_TOKEN_KEY);
-            } catch {
-              // ignore
-            }
-            void logoutMerchantAdmin(merchantAdminToken);
-            setMerchantAdminToken(null);
             setAdminOpen(false);
             exitAdminUrl();
           }}

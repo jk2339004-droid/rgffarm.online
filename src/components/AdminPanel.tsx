@@ -200,6 +200,7 @@ interface AdminPanelProps {
   cmsSyncedAt?: string | null;
   onAdminRestoreLegacyBalance?: (userId: string) => void;
   serverReachable?: boolean;
+  serverStatusChecked?: boolean;
   onRequestServerUnlock?: () => void;
   onAdminLogout?: () => void;
   onUpdateServerAdminPassword?: (
@@ -283,6 +284,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   cmsSyncedAt = null,
   onAdminRestoreLegacyBalance,
   serverReachable = true,
+  serverStatusChecked = true,
   onRequestServerUnlock,
   onAdminLogout,
   onUpdateServerAdminPassword,
@@ -322,11 +324,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       unread: boolean;
       targetId: string;
     }>
-  >([]);
+  >(() => {
+    try {
+      const raw = localStorage.getItem('rgf_admin_notifications_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.slice(0, 40) : [];
+    } catch {
+      return [];
+    }
+  });
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
   const seenPendingReqIdsRef = useRef<Set<string> | null>(null);
   const seenUserIdsRef = useRef<Set<string> | null>(null);
   const seenUnreadChatIdsRef = useRef<Set<string> | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('rgf_admin_notifications_v1', JSON.stringify(notifications.slice(0, 40)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [notifications]);
   const [serverAuthState, setServerAuthState] = useState<{
     checked: boolean;
     reachable: boolean;
@@ -565,12 +584,67 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     playAlertChime();
   }, [pendingRequests, managedUsers, soundEnabled, showToast]);
 
-  // ID-based live alert for newly registered users arriving from any phone
+  // Persistent ID-based live alert for newly registered users arriving from any phone (even while Admin was closed)
   useEffect(() => {
+    const saveSeenIds = (ids: Set<string>) => {
+      try {
+        localStorage.setItem('rgf_admin_seen_user_ids_v1', JSON.stringify(Array.from(ids).slice(-2000)));
+      } catch {
+        // ignore storage errors
+      }
+    };
+
     if (seenUserIdsRef.current === null) {
-      seenUserIdsRef.current = new Set(managedUsers.map((u) => u.id));
-      return;
+      let persistedSeen: string[] | null = null;
+      try {
+        const raw = localStorage.getItem('rgf_admin_seen_user_ids_v1');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) persistedSeen = parsed.map(String);
+        }
+      } catch {
+        persistedSeen = null;
+      }
+
+      if (persistedSeen === null) {
+        const seeded = new Set(managedUsers.map((u) => u.id));
+        seenUserIdsRef.current = seeded;
+        saveSeenIds(seeded);
+        // Surface any signups from the last 24h on first boot so recent members appear immediately
+        const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
+        const recent = managedUsers
+          .filter(
+            (u) =>
+              u?.id &&
+              typeof u.registeredAtMs === 'number' &&
+              u.registeredAtMs >= dayAgo &&
+              !(u.id === 'RGF-5647' && u.fullName === 'Royal Member' && !u.email)
+          )
+          .sort((a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0))
+          .slice(0, 5);
+        if (recent.length > 0) {
+          setNotifications((prev) => {
+            const existingIds = new Set(prev.map((n) => n.id));
+            const initialEntries = recent
+              .filter((u) => !existingIds.has(`usr-${u.id}`))
+              .map((u) => ({
+                id: `usr-${u.id}`,
+                kind: 'user' as const,
+                title: `New User: ${u.fullName} (${u.id})`,
+                subtitle: `${u.phone || '+60'}${u.email ? ` · ${u.email}` : ''}`,
+                time: u.createdAt || 'Recent',
+                unread: true,
+                targetId: u.id
+              }));
+            return [...initialEntries, ...prev].slice(0, 40);
+          });
+        }
+        return;
+      }
+
+      seenUserIdsRef.current = new Set(persistedSeen);
     }
+
     const seen = seenUserIdsRef.current;
     const newlyJoined = managedUsers.filter(
       (u) =>
@@ -581,7 +655,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (newlyJoined.length === 0) return;
 
     newlyJoined.forEach((u) => seen.add(u.id));
-    if (newlyJoined.length > 5) {
+    saveSeenIds(seen);
+
+    if (newlyJoined.length > 25) {
       setNotifications((prev) =>
         [
           {
@@ -599,9 +675,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
 
+    const sortedNew = [...newlyJoined].sort(
+      (a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0)
+    );
     setNotifications((prev) => {
       const existingIds = new Set(prev.map((n) => n.id));
-      const newEntries = newlyJoined
+      const newEntries = sortedNew
         .filter((u) => !existingIds.has(`usr-${u.id}`))
         .map((u) => ({
           id: `usr-${u.id}`,
@@ -615,11 +694,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return [...newEntries, ...prev].slice(0, 40);
     });
 
-    const first = newlyJoined[0];
+    const first = sortedNew[0];
     showToast(
-      newlyJoined.length === 1
+      sortedNew.length === 1
         ? `New User Registered: ${first.fullName} (${first.id})!`
-        : `${newlyJoined.length} new users registered!`
+        : `${sortedNew.length} new users registered!`
     );
     playAlertChime();
   }, [managedUsers, soundEnabled, showToast]);
@@ -1036,7 +1115,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         : 'bg-[#0b381d] border-[#1f6a3b] text-emerald-100 hover:bg-[#0f4726]'
                     }`}
                   >
-                    <Bell className={`w-4 h-4 ${pendingRequests.length > 0 || totalUnreadSupport > 0 ? 'animate-bounce' : ''}`} />
+                    <Bell className={`w-4 h-4 ${badgeCount > 0 ? 'animate-bounce' : ''}`} />
                     <span className="tabular-nums">{badgeCount}</span>
                   </button>
                 );
@@ -1064,7 +1143,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-3 gap-1.5 p-2.5 bg-[#fafcf9] border-b border-[#e4ece6] text-[10.5px] font-extrabold">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-2.5 bg-[#fafcf9] border-b border-[#e4ece6] text-[10.5px] font-extrabold">
                     <button
                       type="button"
                       onClick={() => {
@@ -1084,6 +1163,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       className="px-2 py-1.5 rounded-lg bg-[#fffbeb] hover:bg-[#fef3c7] border border-[#fcd34d] text-[#92400e] text-center"
                     >
                       Withdraws ({pendingWithdraws.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifOpen(false);
+                        setUserStatusFilter('all');
+                        setUserSearch('');
+                        handleTabSelect('users');
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-[#f0fdf4] hover:bg-[#dcfce7] border border-[#86efac] text-[#15803d] text-center"
+                    >
+                      New Users ({notifications.filter((n) => n.kind === 'user' && n.unread).length})
                     </button>
                     <button
                       type="button"
@@ -1306,6 +1397,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <span className="w-2 h-2 rounded-full bg-[#16a34a]" />
                   <span>Cloud SQL Live ({serverUserCount ?? managedUsers.length} users)</span>
                 </span>
+              ) : !serverStatusChecked ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#f1f5f9] border border-[#cbd5e1] text-[#475569] text-[10.5px] font-extrabold">
+                  <span className="w-2 h-2 rounded-full bg-[#94a3b8] animate-pulse" />
+                  <span>Connecting Cloud SQL...</span>
+                </span>
+              ) : !serverReachable ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#fef2f2] border border-[#fca5a5] text-[#991b1b] text-[10.5px] font-extrabold">
+                  <AlertTriangle className="w-3 h-3" />
+                  <span>Offline Preview</span>
+                </span>
               ) : (
                 <button
                   type="button"
@@ -1436,7 +1537,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         )}
 
-        {serverReachable && activeTab !== 'sync' && !merchantAdminToken && (
+        {serverStatusChecked && serverReachable && activeTab !== 'sync' && !merchantAdminToken && (
           <div className="mb-3 rounded-2xl border border-[#f59e0b] bg-[#fffbeb] px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs text-[#78350f]">
               <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
@@ -3536,7 +3637,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
-              {!merchantAdminToken && (
+              {serverStatusChecked && serverReachable && !merchantAdminToken && (
                 <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-[#92400e]">
                     Unlock Cloud SQL Server Admin once so all user edits, balance updates &amp; registrations save live across every phone.
@@ -4299,7 +4400,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   Offline Preview Link: Approvals cannot update Cloud SQL or client phones from this URL. Open your live Full-Stack Admin URL (ais-dev).
                 </div>
               )}
-              {serverReachable && !merchantAdminToken && (
+              {serverStatusChecked && serverReachable && !merchantAdminToken && (
                 <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-[#92400e]">
                     Unlock Cloud SQL Server Admin once so approvals credit client wallets across all phones.
@@ -4383,11 +4484,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               }
               onServerTokenObtained={(tok) => {
                 setMerchantAdminToken(tok);
-                try {
-                  sessionStorage.setItem('rgf_admin_server_token_v1', tok);
-                } catch {
-                  // ignore storage errors
-                }
               }}
               showToast={showToast}
             />

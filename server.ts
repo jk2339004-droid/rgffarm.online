@@ -87,7 +87,8 @@ const ALLOWED_PROVIDERS = new Set<GatewayProvider>([
 const ORDER_ID_REGEX = /^[A-Za-z0-9_-]{4,80}$/;
 const USER_ID_REGEX = /^[A-Za-z0-9_-]{2,40}$/;
 const MAX_RECEIPT_DATA_URL_LEN = 800_000;
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30-day rolling session
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30-day rolling member session
+const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 365 * 10; // 10-year rolling admin session
 const MAX_ORDERS_IN_MEMORY = 1000;
 const MAX_ADMIN_SESSIONS = 200;
 const MAX_STREAMS_PER_ORDER = 10;
@@ -309,7 +310,7 @@ async function saveAdminSessionsToSql(): Promise<void> {
 }
 
 function setAdminSessionCookie(res: Response, rawToken: string): void {
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const maxAgeSec = Math.floor(ADMIN_SESSION_TTL_MS / 1000);
   res.setHeader(
     'Set-Cookie',
     `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(rawToken)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
@@ -335,7 +336,7 @@ function createAdminSession(res: Response): string {
   }
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashSessionToken(rawToken);
-  adminSessions.set(tokenHash, now + SESSION_TTL_MS);
+  adminSessions.set(tokenHash, now + ADMIN_SESSION_TTL_MS);
   saveAdminSessions();
   setAdminSessionCookie(res, rawToken);
   return rawToken;
@@ -402,12 +403,14 @@ function isValidAdminSession(req: Request): boolean {
   if (now > expiresAt) {
     adminSessions.delete(tokenHash);
     saveAdminSessions();
+    void saveAdminSessionsToSql();
     return false;
   }
-  // Rolling renewal keeps active admins logged in reliably (refresh file at most once per hour)
-  if (expiresAt - now < SESSION_TTL_MS - 1000 * 60 * 60) {
-    adminSessions.set(tokenHash, now + SESSION_TTL_MS);
+  // Rolling renewal keeps active admins logged in reliably (refresh file & SQL at most once per hour)
+  if (expiresAt - now < ADMIN_SESSION_TTL_MS - 1000 * 60 * 60) {
+    adminSessions.set(tokenHash, now + ADMIN_SESSION_TTL_MS);
     saveAdminSessions();
+    void saveAdminSessionsToSql();
   }
   return true;
 }

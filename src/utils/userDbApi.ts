@@ -449,8 +449,8 @@ export async function fetchPublicSiteControls(): Promise<{
 export async function saveAdminSiteControls(
   adminToken: string | null,
   controls: Partial<PublicSiteControlsPayload>
-): Promise<{ ok: boolean; controls?: PublicSiteControlsPayload; error?: string }> {
-  if (!adminToken) return { ok: false, error: 'Unlock Server Admin first to sync across all phones.' };
+): Promise<{ ok: boolean; status?: number; controls?: PublicSiteControlsPayload; error?: string }> {
+  if (!adminToken) return { ok: false, status: 401, error: 'Unlock Server Admin first to sync across all phones.' };
   try {
     const res = await fetch('/api/admin/site/controls', {
       method: 'PUT',
@@ -462,6 +462,7 @@ export async function saveAdminSiteControls(
     const data = await res.json().catch(() => ({}));
     return {
       ok: Boolean(res.ok && data?.ok),
+      status: res.status,
       controls: data?.controls,
       error: data?.error
     };
@@ -518,8 +519,8 @@ export async function fetchAdminAppContent(adminToken: string | null): Promise<{
 export async function saveAdminAppContent(
   adminToken: string | null,
   payload: ServerAppContentPayload
-): Promise<{ ok: boolean; updatedAtMs?: number; error?: string }> {
-  if (!adminToken) return { ok: false, error: 'Unlock Server Admin first.' };
+): Promise<{ ok: boolean; status?: number; updatedAtMs?: number; error?: string }> {
+  if (!adminToken) return { ok: false, status: 401, error: 'Unlock Server Admin first.' };
   try {
     const res = await fetch('/api/admin/app/content', {
       method: 'PUT',
@@ -529,7 +530,12 @@ export async function saveAdminAppContent(
       body: JSON.stringify(payload)
     });
     const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), updatedAtMs: data?.updatedAtMs, error: data?.error };
+    return {
+      ok: Boolean(res.ok && data?.ok),
+      status: res.status,
+      updatedAtMs: data?.updatedAtMs,
+      error: data?.error
+    };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }
@@ -597,6 +603,7 @@ export async function fetchAdminUsersFromServer(adminToken: string | null): Prom
   users?: ManagedUser[];
   summary?: ServerUserSummary;
   requests?: DepositWithdrawRequest[];
+  status?: number;
   error?: string;
 }> {
   try {
@@ -607,7 +614,7 @@ export async function fetchAdminUsersFromServer(adminToken: string | null): Prom
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.ok) {
-      return { ok: false, error: data?.error || 'Admin authorization required.' };
+      return { ok: false, status: res.status, error: data?.error || 'Admin authorization required.' };
     }
     return {
       ok: true,
