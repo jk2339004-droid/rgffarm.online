@@ -436,6 +436,7 @@ export async function fetchPublicSiteControls(): Promise<{
 }> {
   try {
     const res = await fetch('/api/site/controls', {
+      credentials: 'include',
       cache: 'no-store'
     });
     const data = await res.json().catch(() => ({}));
@@ -488,7 +489,10 @@ export async function fetchPublicAppContent(): Promise<{
   content?: ServerAppContentPayload | null;
 }> {
   try {
-    const res = await fetch('/api/app/content', { cache: 'no-store' });
+    const res = await fetch('/api/app/content', {
+      credentials: 'include',
+      cache: 'no-store'
+    });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.ok) return { ok: false };
     return { ok: true, content: data.content || null };
@@ -784,12 +788,25 @@ export async function fetchServerHealthStatus(): Promise<{
   sqlHydrated: boolean;
   usersCount: number;
   requestsCount: number;
+  httpStatus?: number;
+  contentType?: string;
 }> {
   const attempt = async () => {
-    const res = await fetch('/api/health', { cache: 'no-store' });
+    const res = await fetch('/api/health', {
+      credentials: 'include',
+      cache: 'no-store'
+    });
     const ct = res.headers.get('content-type') || '';
     if (!res.ok || !ct.includes('application/json')) {
-      return { reachable: false, sqlConfigured: false, sqlHydrated: false, usersCount: 0, requestsCount: 0 };
+      return {
+        reachable: false,
+        sqlConfigured: false,
+        sqlHydrated: false,
+        usersCount: 0,
+        requestsCount: 0,
+        httpStatus: res.status,
+        contentType: ct
+      };
     }
     const data = await res.json().catch(() => ({}));
     return {
@@ -797,7 +814,9 @@ export async function fetchServerHealthStatus(): Promise<{
       sqlConfigured: Boolean(data?.sqlConfigured),
       sqlHydrated: Boolean(data?.sqlHydrated),
       usersCount: Number(data?.usersCount) || 0,
-      requestsCount: Number(data?.requestsCount) || 0
+      requestsCount: Number(data?.requestsCount) || 0,
+      httpStatus: res.status,
+      contentType: ct
     };
   };
   try {
@@ -806,7 +825,7 @@ export async function fetchServerHealthStatus(): Promise<{
   } catch {
     // retry once for transient startup hiccups
   }
-  await new Promise((r) => setTimeout(r, 350));
+  await new Promise((r) => setTimeout(r, 800));
   try {
     return await attempt();
   } catch {

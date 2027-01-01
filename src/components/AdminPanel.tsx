@@ -1530,18 +1530,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <div className="flex items-center gap-2 text-xs text-[#991b1b]">
               <AlertTriangle className="w-4 h-4 text-[#dc2626] shrink-0" />
               <span>
-                <strong className="font-extrabold">Offline Preview Link:</strong>{' '}
-                Approvals, WhatsApp links, and user edits made on this static link do NOT reach client phones or Cloud SQL. Open the live Full-Stack (<span className="font-mono">ais-dev</span>) link!
+                {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-') ? (
+                  <>
+                    <strong className="font-extrabold">Static Preview Link:</strong>{' '}
+                    Approvals and edits made on <span className="font-mono">ais-pre</span> do not reach Cloud SQL. Open the live Full-Stack (<span className="font-mono">ais-dev</span>) Admin link.
+                  </>
+                ) : (
+                  <>
+                    <strong className="font-extrabold">Backend API Unreachable on {typeof window !== 'undefined' ? window.location.hostname : 'this domain'}:</strong>{' '}
+                    <span className="font-mono">/api/health</span> is not returning JSON here. Ensure your Cloudflare domain routes to the running Node server (<span className="font-mono">npm run build</span> + <span className="font-mono">npm run start</span>), not static-only hosting.
+                  </>
+                )}
               </span>
             </div>
-            <a
-              href="https://ais-dev-b5uudfwbreegww6exhq6km-790815882881.asia-southeast1.run.app/admin"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-3 py-1.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0"
-            >
-              Open Live Server Admin →
-            </a>
+            {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-') && (
+              <a
+                href="https://ais-dev-b5uudfwbreegww6exhq6km-790815882881.asia-southeast1.run.app/admin"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0"
+              >
+                Open Live Server Admin →
+              </a>
+            )}
           </div>
         )}
 
@@ -4405,7 +4416,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               {!serverReachable && (
                 <div className="bg-[#fef2f2] border border-[#f87171] rounded-xl px-3.5 py-2.5 text-xs font-bold text-[#991b1b]">
-                  Offline Preview Link: Approvals cannot update Cloud SQL or client phones from this URL. Open your live Full-Stack Admin URL (ais-dev).
+                  {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+                    ? 'Static Preview Link: Approvals cannot update Cloud SQL from ais-pre. Open your live Full-Stack Admin URL (ais-dev).'
+                    : `Backend API (/api) is not responding JSON on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check that your Cloudflare domain points to the running Node.js server.`}
                 </div>
               )}
               {serverStatusChecked && serverReachable && !merchantAdminToken && (

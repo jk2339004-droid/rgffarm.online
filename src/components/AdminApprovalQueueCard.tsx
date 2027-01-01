@@ -216,7 +216,9 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
 
       {!serverReachable && counts.pending > 0 && (
         <div className="bg-[#fef2f2] border border-[#f87171] rounded-xl px-3 py-2.5 text-[11px] font-bold text-[#991b1b]">
-          Static Preview Link Detected: This preview URL has no live Cloud SQL server. Open the live Full-Stack Admin link (ais-dev) before approving so client phones receive deposit RM!
+          {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+            ? 'Static Preview Link Detected: This preview URL has no live Cloud SQL server. Open the live Full-Stack Admin link (ais-dev) before approving so client phones receive deposit RM.'
+            : `Backend API (/api) is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Ensure your Cloudflare domain routes to the running Node.js server before approving deposits.`}
         </div>
       )}
       {serverReachable && !serverUnlocked && counts.pending > 0 && (

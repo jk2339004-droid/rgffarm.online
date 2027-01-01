@@ -1274,7 +1274,9 @@ export default function App() {
       if (!st) {
         if (!silent) {
           showToast(
-            'Offline Preview Link: Open the live Full-Stack Admin link (ais-dev) to push controls to Cloud SQL.'
+            typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+              ? 'Offline Preview Link: Open the live server Admin URL to push controls to Cloud SQL.'
+              : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check your Cloudflare/Node server route.`
           );
         }
         return;
@@ -1366,7 +1368,9 @@ export default function App() {
       if (!st) {
         if (!silent) {
           showToast(
-            'Offline Preview Link: Open the live Full-Stack Admin link (ais-dev) so WhatsApp & CMS links save to Cloud SQL!'
+            typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+              ? 'Offline Preview Link: Open the live server Admin URL so WhatsApp & CMS links save to Cloud SQL.'
+              : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check your Cloudflare/Node server route.`
           );
         }
         return false;
@@ -4669,7 +4673,9 @@ export default function App() {
       if (!st) {
         setServerStatusInfo((prev) => ({ ...prev, checked: true, reachable: false }));
         showToast(
-          'Offline Preview Link: Cannot add client RM from this static preview link! Open the Live Full-Stack Admin link (ais-dev) and approve there.'
+          typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+            ? 'Offline Preview Link: Cannot add client RM from this static preview link. Open the live server Admin URL.'
+            : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check that your Cloudflare domain forwards /api/* to the running Node server.`
         );
         return;
       }
@@ -4804,7 +4810,9 @@ export default function App() {
       if (!st) {
         setServerStatusInfo((prev) => ({ ...prev, checked: true, reachable: false }));
         showToast(
-          'Offline Preview Link: Open the live Full-Stack Admin link (ais-dev) so rejections save to Cloud SQL!'
+          typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+            ? 'Offline Preview Link: Open the live server Admin URL so rejections save to Cloud SQL.'
+            : `Backend API is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check that your Cloudflare domain forwards /api/* to the running Node server.`
         );
         return;
       }
@@ -4850,7 +4858,9 @@ export default function App() {
       if (!st) {
         setServerStatusInfo((prev) => ({ ...prev, checked: true, reachable: false }));
         setInlineUnlockError(
-          'Offline Preview Link: Open the live Full-Stack Admin link (ais-dev) to unlock Cloud SQL.'
+          typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+            ? 'Offline Preview Link: Open the live server Admin URL to unlock Cloud SQL.'
+            : `Backend API (/api) is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Ensure your host runs npm run start (Node server.ts), not static-only files.`
         );
         return;
       }
@@ -5610,7 +5620,7 @@ export default function App() {
     }
 
     const failMsg = srvRes.backendUnavailable
-      ? 'Offline Preview Link: Open the live website link so Cash Codes save to Cloud SQL.'
+      ? 'Server is temporarily unreachable. Please try again on the live website.'
       : srvRes.error || `Cash Code "${normalized}" could not be redeemed. Please try again.`;
     setCashCodeFeedback({
       ok: false,
@@ -5734,7 +5744,7 @@ export default function App() {
     };
 
     if (serverStatusInfo.checked && !serverStatusInfo.reachable) {
-      showToast('Offline Preview Link: Open the live website link to submit your application to Cloud SQL.');
+      showToast('Server is temporarily unreachable. Please try again in a moment.');
       return false;
     }
     if (!getStoredUserSessionToken()) {
@@ -7434,45 +7444,19 @@ export default function App() {
     </div>
   );
 
-  const offlinePreviewBanner =
-    serverStatusInfo.checked && !serverStatusInfo.reachable ? (
-      <div className="sticky top-0 z-[80] w-full bg-[#991b1b] text-white border-b-2 border-[#fca5a5] px-3 py-2.5 shadow-md">
-        <div className="max-w-[540px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <WifiOff className="w-4 h-4 text-[#fde68a] shrink-0" />
-            <p className="font-bold leading-snug">
-              Offline Preview Link (No Live Database) — Signups &amp; deposits are disabled here.
-            </p>
-          </div>
-          <a
-            href="https://ais-dev-b5uudfwbreegww6exhq6km-790815882881.asia-southeast1.run.app"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 rounded-lg bg-white text-[#991b1b] hover:bg-[#fef2f2] font-extrabold px-2.5 py-1.5 text-[11px] whitespace-nowrap shrink-0 transition"
-          >
-            <span>Open Live Website</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
-        </div>
-      </div>
-    ) : null;
-
   if (siteConfig.maintenanceMode) {
     return (
-      <div className="min-h-screen w-full overflow-x-hidden bg-[#eef3ec] flex flex-col text-[#132a1c]">
-        {offlinePreviewBanner}
-        <div className="flex-1 flex items-center justify-center p-4">
-          {adminAuthModal}
-          <div className="bg-white border border-[#cde0d1] rounded-3xl p-6 max-w-[360px] w-full mx-auto text-center space-y-4 shadow-md">
-            <img
-              src={LOGOS.darkGreenGold}
-              alt={siteConfig.brandName}
-              className="w-16 h-16 rounded-full mx-auto object-cover border-2 border-[#16a34a]"
-            />
-            <div className="space-y-1.5">
-              <h1 className="text-base font-extrabold text-[#14532d]">{siteConfig.brandName}</h1>
-              <p className="text-xs text-[#4b6355] leading-relaxed">{siteConfig.maintenanceMessage}</p>
-            </div>
+      <div className="min-h-screen w-full overflow-x-hidden bg-[#eef3ec] flex items-center justify-center p-4 text-[#132a1c]">
+        {adminAuthModal}
+        <div className="bg-white border border-[#cde0d1] rounded-3xl p-6 max-w-[360px] w-full mx-auto text-center space-y-4 shadow-md">
+          <img
+            src={LOGOS.darkGreenGold}
+            alt={siteConfig.brandName}
+            className="w-16 h-16 rounded-full mx-auto object-cover border-2 border-[#16a34a]"
+          />
+          <div className="space-y-1.5">
+            <h1 className="text-base font-extrabold text-[#14532d]">{siteConfig.brandName}</h1>
+            <p className="text-xs text-[#4b6355] leading-relaxed">{siteConfig.maintenanceMessage}</p>
           </div>
         </div>
       </div>
@@ -7481,53 +7465,50 @@ export default function App() {
 
   if (activeUserDeleted || currentManagedUser?.status === 'banned') {
     return (
-      <div className="min-h-screen w-full overflow-x-hidden bg-[#eef3ec] flex flex-col text-[#132a1c]">
-        {offlinePreviewBanner}
-        <div className="flex-1 flex items-center justify-center p-4">
-          {adminAuthModal}
-          <div className="bg-white border border-[#fecaca] rounded-3xl p-6 max-w-[380px] w-full mx-auto text-center space-y-4 shadow-md">
-            <img
-              src={LOGOS.darkGreenGold}
-              alt={siteConfig.brandName}
-              className="w-16 h-16 rounded-full mx-auto object-cover border-2 border-[#ef4444]"
-            />
-            <div className="space-y-1.5">
-              <h1 className="text-base font-extrabold text-[#991b1b]">
-                {activeUserDeleted ? 'Account Removed' : 'Account Suspended'}
-              </h1>
-              <p className="text-xs text-[#4b6355] leading-relaxed">
-                {activeUserDeleted
-                  ? 'This member account has been removed from RGF Royal Goat Farm.'
-                  : currentManagedUser?.banReason ||
-                    'Your account has been temporarily restricted. Please contact 24/7 Live Support.'}
-              </p>
-            </div>
-            {!activeUserDeleted ? (
-              <button
-                type="button"
-                onClick={() => {
-                  handleMarkSupportReadByUser();
-                  setActiveModal('help');
-                }}
-                className="w-full px-4 py-2.5 rounded-xl bg-[#16a34a] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
-              >
-                <MessageCircle className="w-4 h-4" />
-                <span>Contact Live Support</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveUserDeleted(false);
-                  setUserProfile(DEFAULT_USER_PROFILE);
-                  setManagedUsers(DEFAULT_MANAGED_USERS);
-                }}
-                className="w-full px-4 py-2.5 rounded-xl bg-[#16a34a] text-white text-xs font-extrabold"
-              >
-                Start Fresh Member Session
-              </button>
-            )}
+      <div className="min-h-screen w-full overflow-x-hidden bg-[#eef3ec] flex items-center justify-center p-4 text-[#132a1c]">
+        {adminAuthModal}
+        <div className="bg-white border border-[#fecaca] rounded-3xl p-6 max-w-[380px] w-full mx-auto text-center space-y-4 shadow-md">
+          <img
+            src={LOGOS.darkGreenGold}
+            alt={siteConfig.brandName}
+            className="w-16 h-16 rounded-full mx-auto object-cover border-2 border-[#ef4444]"
+          />
+          <div className="space-y-1.5">
+            <h1 className="text-base font-extrabold text-[#991b1b]">
+              {activeUserDeleted ? 'Account Removed' : 'Account Suspended'}
+            </h1>
+            <p className="text-xs text-[#4b6355] leading-relaxed">
+              {activeUserDeleted
+                ? 'This member account has been removed from RGF Royal Goat Farm.'
+                : currentManagedUser?.banReason ||
+                  'Your account has been temporarily restricted. Please contact 24/7 Live Support.'}
+            </p>
           </div>
+          {!activeUserDeleted ? (
+            <button
+              type="button"
+              onClick={() => {
+                handleMarkSupportReadByUser();
+                setActiveModal('help');
+              }}
+              className="w-full px-4 py-2.5 rounded-xl bg-[#16a34a] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span>Contact Live Support</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveUserDeleted(false);
+                setUserProfile(DEFAULT_USER_PROFILE);
+                setManagedUsers(DEFAULT_MANAGED_USERS);
+              }}
+              className="w-full px-4 py-2.5 rounded-xl bg-[#16a34a] text-white text-xs font-extrabold"
+            >
+              Start Fresh Member Session
+            </button>
+          )}
         </div>
       </div>
     );
@@ -7536,7 +7517,6 @@ export default function App() {
   if (!isAuthenticated) {
     return (
       <>
-        {offlinePreviewBanner}
         {adminAuthModal}
         {downloadAppModal}
         {toast && (
@@ -7563,12 +7543,11 @@ export default function App() {
   return (
     <div
       data-rgf-theme={themeMode}
-      className="rgf-outer min-h-screen w-full overflow-x-hidden flex flex-col items-center"
+      className="rgf-outer min-h-screen w-full overflow-x-hidden flex justify-center"
     >
-      {offlinePreviewBanner}
       {adminAuthModal}
       {/* Clean Responsive Web App Shell (No fake phone frame or 9:41 bar) */}
-      <div className="rgf-shell w-full max-w-[480px] md:max-w-[540px] flex-1 min-h-screen sm:border-x sm:shadow-sm flex flex-col relative overflow-x-hidden">
+      <div className="rgf-shell w-full max-w-[480px] md:max-w-[540px] min-h-screen sm:border-x sm:shadow-sm flex flex-col relative overflow-x-hidden">
 
         {/* Toast Feedback */}
         {toast && (

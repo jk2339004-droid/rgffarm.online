@@ -68,13 +68,15 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
     sqlHydrated: boolean;
     usersCount: number;
     adminClaimed: boolean;
+    httpStatus?: number;
   }>({
     checked: false,
     reachable: false,
     sqlConfigured: false,
     sqlHydrated: false,
     usersCount: 0,
-    adminClaimed: false
+    adminClaimed: false,
+    httpStatus: undefined
   });
   const [inlinePass, setInlinePass] = useState<string>('');
   const [inlineBusy, setInlineBusy] = useState<boolean>(false);
@@ -95,7 +97,8 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           sqlConfigured: h.sqlConfigured,
           sqlHydrated: h.sqlHydrated,
           usersCount: h.usersCount,
-          adminClaimed: Boolean(st?.claimed)
+          adminClaimed: Boolean(st?.claimed),
+          httpStatus: h.httpStatus
         });
       }
     };
@@ -124,7 +127,9 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       const st = await fetchMerchantAdminStatus();
       if (!st) {
         setInlineError(
-          'Backend server is offline on this preview link. Export JSON below & open the live ais-dev link.'
+          typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+            ? 'Backend server is offline on this preview link. Export JSON below & open the live ais-dev link.'
+            : `Backend API (/api) is unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}. Check that your host runs the Node.js server.`
         );
         return;
       }
@@ -386,10 +391,22 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
           <div className="text-[11.5px] text-[#78350f]">
             <p className="font-extrabold flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 text-[#d97706] shrink-0" />
-              <span>Preview Link Detected — Cloud SQL Server is Offline Here</span>
+              <span>
+                {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
+                  ? 'Preview Link Detected — Cloud SQL Server is Offline Here'
+                  : `Backend API Unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'}${serverHealth.httpStatus ? ` (HTTP ${serverHealth.httpStatus})` : ''}`}
+              </span>
             </p>
             <p className="text-[#92400e] mt-0.5">
-              Open the live full-stack <strong>ais-dev</strong> link so all changes connect directly to Cloud SQL.
+              {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-') ? (
+                <>
+                  Open the live full-stack <strong>ais-dev</strong> link so all changes connect directly to Cloud SQL.
+                </>
+              ) : (
+                <>
+                  <span className="font-mono">/api/health</span> is not returning JSON. Check that your Cloudflare domain forwards traffic to the running Node server (<span className="font-mono">npm run build</span> + <span className="font-mono">npm run start</span>), not static-only hosting.
+                </>
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -401,15 +418,17 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
               <Download className="w-3.5 h-3.5" />
               <span>Export Backup</span>
             </button>
-            <a
-              href="https://ais-dev-b5uudfwbreegww6exhq6km-790815882881.asia-southeast1.run.app"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-3 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-xs font-extrabold inline-flex items-center gap-1.5"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>Open Live Link</span>
-            </a>
+            {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-') && (
+              <a
+                href="https://ais-dev-b5uudfwbreegww6exhq6km-790815882881.asia-southeast1.run.app"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open Live Link</span>
+              </a>
+            )}
           </div>
         </div>
       ) : !merchantAdminToken && serverHealth.checked && serverHealth.reachable ? (

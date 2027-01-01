@@ -109,6 +109,10 @@ const orderStreams = new Map<string, Set<Response>>();
 const rateBuckets = new Map<string, RateBucket>();
 
 function getClientIp(req: Request): string {
+  const cfIp = String(req.headers['cf-connecting-ip'] || '').split(',')[0].trim();
+  if (cfIp && /^[0-9a-fA-F:.]{3,64}$/.test(cfIp)) {
+    return cfIp;
+  }
   const raw = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
   return raw.slice(0, 64) || 'unknown';
 }
@@ -376,9 +380,9 @@ function isSameOriginOrCustomHeader(req: Request): boolean {
   const origin = req.headers.origin;
   if (!origin) return false;
   try {
-    const originHost = new URL(String(origin)).host;
-    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-    const expectedHost = forwardedHost || String(req.headers.host || '').trim();
+    const originHost = new URL(String(origin)).host.toLowerCase();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+    const expectedHost = forwardedHost || String(req.headers.host || '').trim().toLowerCase();
     return Boolean(expectedHost && originHost === expectedHost);
   } catch {
     return false;
@@ -1652,7 +1656,7 @@ async function ensureSqlHydrated(): Promise<void> {
 async function startServer(): Promise<void> {
   const app = express();
   const httpServer = http.createServer(app);
-  app.set('trust proxy', 1);
+  app.set('trust proxy', true);
 
   // Capture raw JSON body for HMAC webhook signature verification (keep 1.5mb cap on public routes;
   // allow up to 8mb exclusively for authenticated admin app-content uploads containing QR/plan images)
@@ -1678,14 +1682,20 @@ async function startServer(): Promise<void> {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Cache-Control', 'no-store');
+    if (req.path === '/health' || req.path === '/payments/health') {
+      // Never block health checks on Cloud SQL cold start; warm up in background
+      void ensureSqlHydrated().catch((err) => {
+        console.error('[SQL Warmup Error]', err);
+      });
+      next();
+      return;
+    }
     try {
       await ensureSqlHydrated();
     } catch (err) {
       console.error('[SQL Hydrate Error]', err);
-      if (req.path !== '/health' && req.path !== '/payments/health') {
-        res.status(500).json({ ok: false, error: 'Database connection error. Please try again.' });
-        return;
-      }
+      res.status(500).json({ ok: false, error: 'Database connection error. Please try again.' });
+      return;
     }
     next();
   });
@@ -4288,6 +4298,11 @@ async function startServer(): Promise<void> {
       console.error('[Moderator Apply Error]', err);
       res.status(500).json({ ok: false, error: 'Database query failed. Please try again.' });
     }
+  });
+
+  // Guarantee JSON 404 for unknown /api routes in both dev and production (never serve HTML)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API route not found.' });
   });
 
   // ---------------- Frontend Middleware / Static Serving ----------------
