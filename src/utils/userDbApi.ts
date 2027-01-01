@@ -437,7 +437,7 @@ export async function fetchPublicSiteControls(): Promise<{
   try {
     const res = await fetch('/api/site/controls', {
       credentials: 'include',
-      cache: 'no-store'
+      cache: 'default'
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.ok) return { ok: false };
@@ -491,7 +491,7 @@ export async function fetchPublicAppContent(): Promise<{
   try {
     const res = await fetch('/api/app/content', {
       credentials: 'include',
-      cache: 'no-store'
+      cache: 'default'
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.ok) return { ok: false };
@@ -838,7 +838,9 @@ export async function fetchServerHealthStatus(): Promise<{
   };
   try {
     const first = await attempt();
-    if (first.reachable) return first;
+    if (first.reachable || first.httpStatus === 429 || first.httpStatus === 401 || first.httpStatus === 403) {
+      return first;
+    }
   } catch {
     // retry once for transient startup hiccups
   }

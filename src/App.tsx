@@ -1358,7 +1358,7 @@ export default function App() {
     void pullControls();
     const id = window.setInterval(() => {
       if (typeof document === 'undefined' || !document.hidden) void pullControls();
-    }, 120_000);
+    }, 300_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
@@ -1475,11 +1475,17 @@ export default function App() {
       }
     };
     void pullContent();
+    let lastContentFocusMs = Date.now();
     const id = window.setInterval(() => {
-      if (typeof document === 'undefined' || !document.hidden) void pullContent();
-    }, 120_000);
-    const onFocus = () => {
       if (typeof document === 'undefined' || !document.hidden) {
+        lastContentFocusMs = Date.now();
+        void pullContent();
+      }
+    }, 300_000);
+    const onFocus = () => {
+      if (Date.now() - lastContentFocusMs < 60_000) return;
+      if (typeof document === 'undefined' || !document.hidden) {
+        lastContentFocusMs = Date.now();
         void pullContent();
       }
     };
@@ -2003,11 +2009,19 @@ export default function App() {
     };
 
     void pullMyAccount();
+    let lastAccountFocusMs = Date.now();
     const id = window.setInterval(() => {
-      if (typeof document === 'undefined' || !document.hidden) void pullMyAccount();
-    }, 45_000);
+      if (typeof document === 'undefined' || !document.hidden) {
+        lastAccountFocusMs = Date.now();
+        void pullMyAccount();
+      }
+    }, 90_000);
     const onFocus = () => {
-      if (typeof document === 'undefined' || !document.hidden) void pullMyAccount();
+      if (Date.now() - lastAccountFocusMs < 20_000) return;
+      if (typeof document === 'undefined' || !document.hidden) {
+        lastAccountFocusMs = Date.now();
+        void pullMyAccount();
+      }
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
@@ -2361,8 +2375,10 @@ export default function App() {
 
     void runInitialSync();
     const id = window.setInterval(() => {
-      void handleRefreshServerUsers(true);
-    }, 10000);
+      if (typeof document === 'undefined' || !document.hidden) {
+        void handleRefreshServerUsers(true);
+      }
+    }, 60_000);
     return () => window.clearInterval(id);
   }, [adminOpen, merchantAdminToken, handleRefreshServerUsers]);
 
@@ -2669,7 +2685,7 @@ export default function App() {
     void poll();
     const id = window.setInterval(() => {
       if (typeof document === 'undefined' || !document.hidden) void poll();
-    }, 30_000);
+    }, 60_000);
     return () => {
       active = false;
       window.clearInterval(id);
@@ -2689,7 +2705,7 @@ export default function App() {
     void poll();
     const id = window.setInterval(() => {
       if (typeof document === 'undefined' || !document.hidden) void poll();
-    }, 30_000);
+    }, 45_000);
     return () => {
       active = false;
       window.clearInterval(id);
