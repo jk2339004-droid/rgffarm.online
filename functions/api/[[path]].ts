@@ -374,13 +374,39 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
 
 async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) return;
-  // Fast single-row check avoids running 11 DDL statements on every Worker cold start once tables exist.
+  // Fast check: verify table AND required indexes exist on already-initialized databases.
   try {
     await db.prepare('SELECT 1 FROM rgf_app_store LIMIT 1').first();
+    const idxRow = await db
+      .prepare(
+        `SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'index' AND name IN (
+          'idx_rgf_members_lower_id',
+          'idx_rgf_members_lower_email',
+          'idx_rgf_members_phone',
+          'idx_rgf_requests_lower_user_id',
+          'idx_rgf_requests_status',
+          'idx_rgf_support_lower_user_id',
+          'idx_rgf_orders_lower_user_id'
+        )`
+      )
+      .first<{ c: number }>();
+    if ((Number(idxRow?.c) || 0) >= 7) {
+      schemaReady = true;
+      return;
+    }
+    await db.batch([
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_id ON rgf_members (LOWER(id))`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_email ON rgf_members (LOWER(email))`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_phone ON rgf_members (phone)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_lower_user_id ON rgf_requests (LOWER(user_id))`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_lower_user_id ON rgf_support_messages (LOWER(user_id), created_at_ms ASC)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_orders_lower_user_id ON rgf_orders (LOWER(user_id))`),
+    ]);
     schemaReady = true;
     return;
   } catch {
-    // Table missing — fall through and initialize schema + indexes
+    // Table missing or index creation fallback — initialize full schema + indexes
   }
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS rgf_members (
@@ -426,6 +452,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
     )`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_id ON rgf_members (LOWER(id))`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_email ON rgf_members (LOWER(email))`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_phone ON rgf_members (phone)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_lower_user_id ON rgf_requests (LOWER(user_id))`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_lower_user_id ON rgf_support_messages (LOWER(user_id), created_at_ms ASC)`),
@@ -864,11 +891,36 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       503
     );
   }
+  // Serve public GET cache hits BEFORE touching D1 (0 D1 reads even on cold starts or D1 rate limits).
+  if (method === 'GET' && (path === '/api/health' || path === '/api/site/controls' || path === '/api/app/content')) {
+    const edgeCache = getEdgeCache();
+    if (edgeCache) {
+      const hit = await edgeCache.match(new Request(`${url.origin}${path}`, { method: 'GET' }));
+      if (hit) return hit;
+    }
+    if (path === '/api/health' && healthCache && healthCache.exp > Date.now()) {
+      return json({ ...healthCache.payload, serverNow: Date.now(), cached: true });
+    }
+  }
   const db: DbHandle = env.DB;
   try {
     await ensureSchema(db);
   } catch (err) {
-    return json({ ok: false, error: 'D1 schema init failed.', detail: String(err) }, 500);
+    const rawMsg = err instanceof Error ? err.message : String(err || 'Unknown D1 error');
+    const lower = rawMsg.toLowerCase();
+    if (lower.includes('exceeded') || lower.includes('quota') || lower.includes('row read') || lower.includes('rows read') || lower.includes('daily limit')) {
+      return json(
+        {
+          ok: false,
+          code: 'D1_LIMIT_EXCEEDED',
+          error:
+            'Cloudflare D1 daily read/write limit reached. Upgrade Cloudflare D1 to Workers Paid ($5/mo) or wait for the daily UTC reset.',
+          detail: rawMsg.replace(/[\x00-\x1F\x7F]/g, ' ').trim().slice(0, 220),
+        },
+        429
+      );
+    }
+    return json({ ok: false, error: 'D1 schema init failed.', detail: rawMsg }, 500);
   }
 
   try {
@@ -1301,8 +1353,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
       const normPhone = normalizePhoneDigits(phone);
       if (normPhone.length >= 8) {
-        const phones = ((await db.prepare('SELECT phone FROM rgf_members LIMIT 5000').all<{ phone: string }>()).results || []).map((row) => row.phone);
-        if (phones.some((p) => normalizePhoneDigits(p) === normPhone)) {
+        const phoneVariants = Array.from(
+          new Set([phone.trim(), `+60${normPhone}`, `60${normPhone}`, `0${normPhone}`, normPhone, `+${normPhone}`].filter(Boolean))
+        );
+        const placeholders = phoneVariants.map(() => '?').join(', ');
+        const existingPhone = await db
+          .prepare(`SELECT id FROM rgf_members WHERE phone IN (${placeholders}) LIMIT 1`)
+          .bind(...phoneVariants)
+          .first<{ id: string }>();
+        if (existingPhone) {
           return json({ ok: false, code: 'PHONE_EXISTS', error: 'Phone number is already registered.' }, 409);
         }
       }
@@ -1413,13 +1472,28 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
       const lower = identifier.toLowerCase();
       const normPhone = normalizePhoneDigits(identifier);
-      let user: StoredUser | null = await getMember(db, identifier);
-      if (!user && lower.includes('@')) {
+      let user: StoredUser | null = null;
+      if (lower.includes('@')) {
         user = await getMemberByEmail(db, lower);
+      } else {
+        user = await getMember(db, identifier);
       }
-      if (!user && normPhone.length >= 8) {
-        const members = await listMembers(db);
-        user = members.find((u) => normalizePhoneDigits(u.phone) === normPhone) || null;
+      if (!user && !lower.includes('@') && normPhone.length >= 8) {
+        const phoneVariants = Array.from(
+          new Set([identifier.trim(), `+60${normPhone}`, `60${normPhone}`, `0${normPhone}`, normPhone, `+${normPhone}`].filter(Boolean))
+        );
+        const placeholders = phoneVariants.map(() => '?').join(', ');
+        const row = await db
+          .prepare(`SELECT data FROM rgf_members WHERE phone IN (${placeholders}) LIMIT 1`)
+          .bind(...phoneVariants)
+          .first<{ data: string }>();
+        if (row?.data) {
+          try {
+            user = JSON.parse(row.data) as StoredUser;
+          } catch {
+            user = null;
+          }
+        }
       }
       if (!user) return json({ ok: false, error: 'Account not found.' }, 404);
       if (user.status === 'banned') {

@@ -218,7 +218,7 @@ export const AdminApprovalQueueCard: React.FC<AdminApprovalQueueCardProps> = ({
         <div className="bg-[#fef2f2] border border-[#f87171] rounded-xl px-3 py-2.5 text-[11px] font-bold text-[#991b1b]">
           {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
             ? 'Static Preview Link Detected: This preview URL has no live Cloud SQL server. Open the live Full-Stack Admin link (ais-dev) before approving so client phones receive deposit RM.'
-            : `Backend API (/api) is not active on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'} yet. Push this latest build to GitHub & bind D1 "rgffarm-db" as "DB" in Cloudflare Pages settings.`}
+            : `Backend API (/api) is temporarily unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'} (Cloudflare D1 daily limit 429 or missing "DB" binding).`}
         </div>
       )}
       {serverReachable && !serverUnlocked && counts.pending > 0 && (

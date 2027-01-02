@@ -4426,7 +4426,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <div className="bg-[#fef2f2] border border-[#f87171] rounded-xl px-3.5 py-2.5 text-xs font-bold text-[#991b1b]">
                   {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-')
                     ? 'Static Preview Link: Approvals cannot update Cloud SQL from ais-pre. Open your live Full-Stack Admin URL (ais-dev).'
-                    : `Backend API (/api) is not active on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'} yet. Push this latest build to GitHub & bind D1 "rgffarm-db" as "DB".`}
+                    : `Backend API (/api) is temporarily unreachable on ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'} (Cloudflare D1 daily limit 429 or missing "DB" binding).`}
                 </div>
               )}
               {serverStatusChecked && serverReachable && !merchantAdminToken && (
