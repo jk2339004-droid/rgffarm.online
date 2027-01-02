@@ -191,6 +191,7 @@ interface AdminPanelProps {
   serverSyncError?: string;
   onRefreshServerUsers?: () => void;
   onRescueLocalUsers?: () => void;
+  onFlushSyncQueue?: () => void;
   onRestoreCloudData?: (
     members: ManagedUser[],
     cloudReqs: DepositWithdrawRequest[],
@@ -279,6 +280,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   serverSyncError = '',
   onRefreshServerUsers,
   onRescueLocalUsers,
+  onFlushSyncQueue,
   onRestoreCloudData,
   onSaveSiteControls,
   siteControlsSaving = false,
@@ -4508,6 +4510,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               serverSyncError={serverSyncError}
               onRefreshServerUsers={() => onRefreshServerUsers?.()}
               onRescueLocalUsers={() => onRescueLocalUsers?.()}
+              onFlushSyncQueue={() => onFlushSyncQueue?.()}
               onRestoreCloudData={(members, cloudReqs, cloudMessages) =>
                 onRestoreCloudData?.(members, cloudReqs, cloudMessages)
               }

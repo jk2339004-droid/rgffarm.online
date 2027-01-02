@@ -145,8 +145,10 @@ const MAX_RECEIPT_LEN = 800_000;
 
 let schemaReady = false;
 const kvCache = new Map<string, { value: unknown; exp: number }>();
+const memberCache = new Map<string, { value: StoredUser | null; exp: number }>();
+const MEMBER_CACHE_TTL_MS = 20_000;
 const KV_CACHE_TTL_MS: Record<string, number> = {
-  site_controls: 180_000,
+  site_controls: 300_000,
   app_content: 300_000,
   admin_auth: 300_000,
   admin_sessions: 120_000,
@@ -154,10 +156,24 @@ const KV_CACHE_TTL_MS: Record<string, number> = {
   user_daily_progress: 30_000,
 };
 let healthCache: { payload: Record<string, unknown>; exp: number } | null = null;
-let adminUsersCache: { payload: Record<string, unknown>; exp: number } | null = null;
+let adminUsersCache: { key: string; payload: Record<string, unknown>; exp: number } | null = null;
+let adminCacheGeneration = 1;
+
+function invalidateMemberCache(userId?: string) {
+  if (!userId) {
+    memberCache.clear();
+    return;
+  }
+  const lower = userId.trim().toLowerCase();
+  for (const k of Array.from(memberCache.keys())) {
+    if (k.toLowerCase() === lower) memberCache.delete(k);
+  }
+}
+
 function invalidateAdminUsersCache() {
   adminUsersCache = null;
   healthCache = null;
+  adminCacheGeneration += 1;
 }
 
 interface EdgeCacheLike {
@@ -179,6 +195,33 @@ async function purgeEdgeCachePath(origin: string, targetPath: string): Promise<v
   } catch {
     // ignore edge cache delete errors
   }
+}
+
+async function purgeAdminUsersEdgeCache(): Promise<void> {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  const targets = [
+    'https://rgf-internal-cache.local/admin-users?l=500&o=0',
+    'https://rgf-internal-cache.local/admin-users?l=200&o=0',
+    'https://rgf-internal-cache.local/admin-users?l=1000&o=0',
+  ];
+  await Promise.all(
+    targets.map((u) => cache.delete(new Request(u, { method: 'GET' })).catch(() => false))
+  );
+}
+
+function idCaseVariants(rawId: string): string[] {
+  const trimmed = rawId.trim();
+  if (!trimmed) return [];
+  return Array.from(new Set([trimmed, trimmed.toUpperCase(), trimmed.toLowerCase()]));
+}
+
+function clampPagination(url: URL, defaultLimit: number, maxLimit = 1000): { limit: number; offset: number } {
+  const rawLimit = Number(url.searchParams.get('limit'));
+  const rawOffset = Number(url.searchParams.get('offset'));
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(maxLimit, Math.floor(rawLimit)) : defaultLimit;
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+  return { limit, offset };
 }
 
 function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -372,43 +415,58 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
   }
 }
 
+const REQUIRED_INDEX_NAMES = [
+  'idx_rgf_members_email',
+  'idx_rgf_members_phone',
+  'idx_rgf_members_updated_at',
+  'idx_rgf_requests_user_id',
+  'idx_rgf_requests_status',
+  'idx_rgf_requests_updated_at',
+  'idx_rgf_orders_user_id',
+  'idx_rgf_orders_request_id',
+  'idx_rgf_orders_created_at',
+  'idx_rgf_support_user_id',
+  'idx_rgf_support_created_at',
+];
+
+function buildIndexStatements(db: D1Database): D1PreparedStatement[] {
+  return [
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_email ON rgf_members (email)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_phone ON rgf_members (phone)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_updated_at ON rgf_members (updated_at_ms DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_user_id ON rgf_requests (user_id, updated_at_ms DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_updated_at ON rgf_requests (updated_at_ms DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_orders_user_id ON rgf_orders (user_id, created_at_ms DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_orders_request_id ON rgf_orders (request_id)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_orders_created_at ON rgf_orders (created_at_ms DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_user_id ON rgf_support_messages (user_id, created_at_ms ASC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_created_at ON rgf_support_messages (created_at_ms ASC)`),
+  ];
+}
+
 async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) return;
-  // Fast check: verify table AND required indexes exist on already-initialized databases.
+  // Fast check: verify table AND all required non-expression B-tree indexes exist.
   try {
     await db.prepare('SELECT 1 FROM rgf_app_store LIMIT 1').first();
+    const placeholders = REQUIRED_INDEX_NAMES.map(() => '?').join(', ');
     const idxRow = await db
-      .prepare(
-        `SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'index' AND name IN (
-          'idx_rgf_members_lower_id',
-          'idx_rgf_members_lower_email',
-          'idx_rgf_members_phone',
-          'idx_rgf_members_updated_at',
-          'idx_rgf_requests_lower_user_id',
-          'idx_rgf_requests_status',
-          'idx_rgf_support_lower_user_id',
-          'idx_rgf_orders_lower_user_id'
-        )`
-      )
+      .prepare(`SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'index' AND name IN (${placeholders})`)
+      .bind(...REQUIRED_INDEX_NAMES)
       .first<{ c: number }>();
-    if ((Number(idxRow?.c) || 0) >= 8) {
+    if ((Number(idxRow?.c) || 0) >= REQUIRED_INDEX_NAMES.length) {
       schemaReady = true;
       return;
     }
     await db.batch([
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_id ON rgf_members (LOWER(id))`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_email ON rgf_members (LOWER(email))`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_phone ON rgf_members (phone)`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_updated_at ON rgf_members (updated_at_ms DESC)`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_lower_user_id ON rgf_requests (LOWER(user_id))`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC)`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_lower_user_id ON rgf_support_messages (LOWER(user_id), created_at_ms ASC)`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_orders_lower_user_id ON rgf_orders (LOWER(user_id))`),
+      ...buildIndexStatements(db),
+      db.prepare(`UPDATE rgf_members SET email = LOWER(email) WHERE email != LOWER(email)`),
     ]);
     schemaReady = true;
     return;
   } catch {
-    // Table missing or index creation fallback — initialize full schema + indexes
+    // Table missing or index migration fallback — initialize full schema + indexes
   }
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS rgf_members (
@@ -452,14 +510,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
       data TEXT NOT NULL DEFAULT '{}',
       updated_at_ms INTEGER NOT NULL DEFAULT 0
     )`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_id ON rgf_members (LOWER(id))`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_email ON rgf_members (LOWER(email))`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_phone ON rgf_members (phone)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_updated_at ON rgf_members (updated_at_ms DESC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_lower_user_id ON rgf_requests (LOWER(user_id))`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_lower_user_id ON rgf_support_messages (LOWER(user_id), created_at_ms ASC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_orders_lower_user_id ON rgf_orders (LOWER(user_id))`),
+    ...buildIndexStatements(db),
   ]);
   schemaReady = true;
 }
@@ -521,23 +572,35 @@ function publicUser(u: StoredUser): Record<string, unknown> {
 }
 
 async function getMember(db: DbHandle, userId: string): Promise<StoredUser | null> {
-  const row = await db
-    .prepare('SELECT data FROM rgf_members WHERE LOWER(id) = LOWER(?) LIMIT 1')
-    .bind(userId)
-    .first<{ data: string }>();
-  if (!row?.data) return null;
-  try {
-    return JSON.parse(row.data) as StoredUser;
-  } catch {
-    return null;
+  const variants = idCaseVariants(userId);
+  if (variants.length === 0) return null;
+  const cacheKeyId = variants[0].toLowerCase();
+  const cached = memberCache.get(cacheKeyId);
+  if (cached && cached.exp > Date.now()) {
+    return cached.value ? { ...cached.value } : null;
   }
+  const placeholders = variants.map(() => '?').join(', ');
+  const row = await db
+    .prepare(`SELECT data FROM rgf_members WHERE id IN (${placeholders}) LIMIT 1`)
+    .bind(...variants)
+    .first<{ data: string }>();
+  let parsed: StoredUser | null = null;
+  if (row?.data) {
+    try {
+      parsed = JSON.parse(row.data) as StoredUser;
+    } catch {
+      parsed = null;
+    }
+  }
+  memberCache.set(cacheKeyId, { value: parsed, exp: Date.now() + MEMBER_CACHE_TTL_MS });
+  return parsed ? { ...parsed } : null;
 }
 
 async function getMemberByEmail(db: DbHandle, email: string): Promise<StoredUser | null> {
   const clean = email.trim().toLowerCase();
   if (!clean) return null;
   const row = await db
-    .prepare('SELECT data FROM rgf_members WHERE LOWER(email) = LOWER(?) LIMIT 1')
+    .prepare('SELECT data FROM rgf_members WHERE email = ? LIMIT 1')
     .bind(clean)
     .first<{ data: string }>();
   if (!row?.data) return null;
@@ -549,6 +612,7 @@ async function getMemberByEmail(db: DbHandle, email: string): Promise<StoredUser
 }
 
 async function upsertMember(db: DbHandle, u: StoredUser): Promise<void> {
+  u.email = (u.email || '').trim().toLowerCase();
   u.updatedAtMs = Date.now();
   await db
     .prepare(
@@ -561,14 +625,19 @@ async function upsertMember(db: DbHandle, u: StoredUser): Promise<void> {
          data = excluded.data,
          updated_at_ms = excluded.updated_at_ms`
     )
-    .bind(u.id, u.fullName || 'Member', u.email || '', u.phone || '', JSON.stringify(u), u.updatedAtMs)
+    .bind(u.id, u.fullName || 'Member', u.email, u.phone || '', JSON.stringify(u), u.updatedAtMs)
     .run();
+  memberCache.set(u.id.toLowerCase(), { value: { ...u }, exp: Date.now() + MEMBER_CACHE_TTL_MS });
   invalidateAdminUsersCache();
+  void purgeAdminUsersEdgeCache();
 }
 
-async function listMembers(db: DbHandle): Promise<StoredUser[]> {
+async function listMembers(db: DbHandle, limit = 500, offset = 0): Promise<StoredUser[]> {
+  const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit)));
+  const safeOffset = Math.max(0, Math.floor(offset));
   const res = await db
-    .prepare('SELECT data FROM rgf_members ORDER BY updated_at_ms DESC LIMIT 5000')
+    .prepare('SELECT data FROM rgf_members ORDER BY updated_at_ms DESC LIMIT ? OFFSET ?')
+    .bind(safeLimit, safeOffset)
     .all<{ data: string }>();
   const out: StoredUser[] = [];
   for (const r of res.results || []) {
@@ -579,6 +648,23 @@ async function listMembers(db: DbHandle): Promise<StoredUser[]> {
     }
   }
   return out.sort((a, b) => (b.registeredAtMs || 0) - (a.registeredAtMs || 0));
+}
+
+async function listAllPaged<T>(
+  fetchPage: (limit: number, offset: number) => Promise<T[]>,
+  pageSize = 500,
+  maxTotal = 5000
+): Promise<T[]> {
+  const out: T[] = [];
+  let offset = 0;
+  while (out.length < maxTotal) {
+    const batch = await fetchPage(pageSize, offset);
+    if (!batch.length) break;
+    out.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += batch.length;
+  }
+  return out;
 }
 
 async function getRequestById(db: DbHandle, id: string): Promise<StoredRequest | null> {
@@ -611,17 +697,26 @@ async function upsertRequest(db: DbHandle, r: StoredRequest): Promise<void> {
     .bind(r.id, r.userId, r.type, r.status, r.amount, r.date || '', JSON.stringify(r), Date.now())
     .run();
   invalidateAdminUsersCache();
+  void purgeAdminUsersEdgeCache();
 }
 
-async function listRequests(db: DbHandle, userId?: string): Promise<StoredRequest[]> {
-  const res = userId
-    ? await db
-        .prepare('SELECT data FROM rgf_requests WHERE LOWER(user_id) = LOWER(?) ORDER BY updated_at_ms DESC LIMIT 100')
-        .bind(userId)
-        .all<{ data: string }>()
-    : await db
-        .prepare('SELECT data FROM rgf_requests ORDER BY updated_at_ms DESC LIMIT 2000')
-        .all<{ data: string }>();
+async function listRequests(db: DbHandle, userId?: string, limit?: number, offset = 0): Promise<StoredRequest[]> {
+  const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit ?? (userId ? 100 : 500))));
+  const safeOffset = Math.max(0, Math.floor(offset));
+  let res: { results?: { data: string }[] };
+  if (userId) {
+    const variants = idCaseVariants(userId);
+    const placeholders = variants.map(() => '?').join(', ');
+    res = await db
+      .prepare(`SELECT data FROM rgf_requests WHERE user_id IN (${placeholders}) ORDER BY updated_at_ms DESC LIMIT ? OFFSET ?`)
+      .bind(...variants, safeLimit, safeOffset)
+      .all<{ data: string }>();
+  } else {
+    res = await db
+      .prepare('SELECT data FROM rgf_requests ORDER BY updated_at_ms DESC LIMIT ? OFFSET ?')
+      .bind(safeLimit, safeOffset)
+      .all<{ data: string }>();
+  }
   const out: StoredRequest[] = [];
   for (const r of res.results || []) {
     try {
@@ -662,9 +757,12 @@ async function upsertOrder(db: DbHandle, o: StoredOrder): Promise<void> {
     .run();
 }
 
-async function listOrders(db: DbHandle): Promise<StoredOrder[]> {
+async function listOrders(db: DbHandle, limit = 200, offset = 0): Promise<StoredOrder[]> {
+  const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit)));
+  const safeOffset = Math.max(0, Math.floor(offset));
   const res = await db
-    .prepare('SELECT data FROM rgf_orders ORDER BY created_at_ms DESC LIMIT 1000')
+    .prepare('SELECT data FROM rgf_orders ORDER BY created_at_ms DESC LIMIT ? OFFSET ?')
+    .bind(safeLimit, safeOffset)
     .all<{ data: string }>();
   const out: StoredOrder[] = [];
   for (const r of res.results || []) {
@@ -699,15 +797,23 @@ async function upsertSupportMessage(db: DbHandle, m: SupportMsg): Promise<void> 
     .run();
 }
 
-async function listSupportMessages(db: DbHandle, userId?: string): Promise<SupportMsg[]> {
-  const res = userId
-    ? await db
-        .prepare('SELECT data FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?) ORDER BY created_at_ms ASC LIMIT 300')
-        .bind(userId)
-        .all<{ data: string }>()
-    : await db
-        .prepare('SELECT data FROM rgf_support_messages ORDER BY created_at_ms ASC LIMIT 1000')
-        .all<{ data: string }>();
+async function listSupportMessages(db: DbHandle, userId?: string, limit?: number, offset = 0): Promise<SupportMsg[]> {
+  const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit ?? (userId ? 200 : 500))));
+  const safeOffset = Math.max(0, Math.floor(offset));
+  let res: { results?: { data: string }[] };
+  if (userId) {
+    const variants = idCaseVariants(userId);
+    const placeholders = variants.map(() => '?').join(', ');
+    res = await db
+      .prepare(`SELECT data FROM rgf_support_messages WHERE user_id IN (${placeholders}) ORDER BY created_at_ms ASC LIMIT ? OFFSET ?`)
+      .bind(...variants, safeLimit, safeOffset)
+      .all<{ data: string }>();
+  } else {
+    res = await db
+      .prepare('SELECT data FROM rgf_support_messages ORDER BY created_at_ms ASC LIMIT ? OFFSET ?')
+      .bind(safeLimit, safeOffset)
+      .all<{ data: string }>();
+  }
   const out: SupportMsg[] = [];
   for (const r of res.results || []) {
     try {
@@ -895,7 +1001,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     );
   }
   // Serve public GET cache hits BEFORE touching D1 (0 D1 reads even on cold starts or D1 rate limits).
-  if (method === 'GET' && (path === '/api/health' || path === '/api/site/controls' || path === '/api/app/content')) {
+  if (
+    method === 'GET' &&
+    (path === '/api/health' || path === '/api/site/controls' || path === '/api/app/content' || path === '/api/public/feed')
+  ) {
     const edgeCache = getEdgeCache();
     if (edgeCache) {
       const hit = await edgeCache.match(new Request(`${url.origin}${path}`, { method: 'GET' }));
@@ -1108,8 +1217,42 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const prev = (await getKv<Record<string, unknown>>(db, 'site_controls')) || {};
       const next = { ...prev, ...body, updatedAtMs: Date.now() };
       await setKv(db, 'site_controls', next);
-      await purgeEdgeCachePath(url.origin, '/api/site/controls');
+      await Promise.all([
+        purgeEdgeCachePath(url.origin, '/api/site/controls'),
+        purgeEdgeCachePath(url.origin, '/api/public/feed'),
+      ]);
       return json({ ok: true, controls: next });
+    }
+
+    if (method === 'GET' && path === '/api/public/feed') {
+      const edgeCache = getEdgeCache();
+      const cacheReq = new Request(`${url.origin}/api/public/feed`, { method: 'GET' });
+      if (edgeCache) {
+        const hit = await edgeCache.match(cacheReq);
+        if (hit) return hit;
+      }
+      const [controls, content] = await Promise.all([
+        getKv<Record<string, unknown>>(db, 'site_controls'),
+        getKv<Record<string, unknown>>(db, 'app_content'),
+      ]);
+      const resp = json(
+        {
+          ok: true,
+          controls: controls || null,
+          content: content || null,
+          serverNow: Date.now(),
+        },
+        200,
+        { 'Cache-Control': 'public, max-age=60, s-maxage=180, stale-while-revalidate=300' }
+      );
+      if (edgeCache) {
+        try {
+          await edgeCache.put(cacheReq, resp.clone());
+        } catch {
+          // ignore cache put errors
+        }
+      }
+      return resp;
     }
 
     if (method === 'GET' && path === '/api/app/content') {
@@ -1164,6 +1307,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       await setKv(db, 'app_content', next);
       await Promise.all([
         purgeEdgeCachePath(url.origin, '/api/app/content'),
+        purgeEdgeCachePath(url.origin, '/api/public/feed'),
         purgeEdgeCachePath(url.origin, '/api/health'),
       ]);
       return json({ ok: true, content: next });
@@ -1207,8 +1351,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!(await isValidAdminSession(req, db))) {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
-      const orders = await listOrders(db);
-      return json({ ok: true, orders });
+      const { limit, offset } = clampPagination(url, 200, 1000);
+      const orders = await listOrders(db, limit, offset);
+      return json({ ok: true, orders, pagination: { limit, offset, hasMore: orders.length === limit } });
     }
 
     const orderClaimMatch = path.match(/^\/api\/payments\/orders\/([^/]+)\/claim$/);
@@ -1286,14 +1431,27 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const order = await getOrderById(db, orderId);
       if (!order) return json({ ok: false, error: 'Order not found.' }, 404);
       let updatedUser = await getMember(db, order.userId);
-      if (!order.credited) {
+      if (!order.credited && order.status !== 'paid') {
         order.status = 'paid';
         order.credited = true;
         order.paidAt = Date.now();
         order.updatedAt = Date.now();
         order.approvalSource = 'admin';
-        await upsertOrder(db, order);
-        updatedUser = await creditMemberWallet(db, order.userId, order.amount);
+        // Atomic conditional update prevents double-credit under concurrent admin clicks
+        const updOrder = await db
+          .prepare(`UPDATE rgf_orders SET status = 'paid', data = ? WHERE order_id = ? AND status != 'paid'`)
+          .bind(JSON.stringify(order), orderId)
+          .run();
+        if (updOrder.meta?.changes) {
+          updatedUser = await creditMemberWallet(db, order.userId, order.amount);
+        } else {
+          const latestOrder = await getOrderById(db, orderId);
+          return json({
+            ok: true,
+            order: latestOrder || order,
+            user: updatedUser ? publicUser(updatedUser) : undefined,
+          });
+        }
       }
       if (order.requestId) {
         const linked = await getRequestById(db, order.requestId);
@@ -1567,7 +1725,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (typeof body.fullName === 'string' && sanitizeText(body.fullName, 120).length >= 2) {
         u.fullName = sanitizeText(body.fullName, 120);
       }
-      if (typeof body.email === 'string') u.email = sanitizeText(body.email, 160);
+      if (typeof body.email === 'string') u.email = sanitizeText(body.email, 160).toLowerCase();
       if (typeof body.phone === 'string') u.phone = sanitizeText(body.phone, 40);
       if (typeof body.fundPassword === 'string') u.fundPassword = sanitizeText(body.fundPassword, 64);
       if (typeof body.avatarLogo === 'string') u.avatarLogo = sanitizeText(body.avatarLogo, 512);
@@ -1837,7 +1995,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       u.walletBalance = Number((u.walletBalance + bonus).toFixed(2));
       u.totalEarnings = Number((u.totalEarnings + bonus).toFixed(2));
       await setKv(db, 'app_content', content);
-      await purgeEdgeCachePath(url.origin, '/api/app/content');
+      await Promise.all([
+        purgeEdgeCachePath(url.origin, '/api/app/content'),
+        purgeEdgeCachePath(url.origin, '/api/public/feed'),
+      ]);
       await upsertMember(db, u);
       return json({ ok: true, code, bonus, walletBalance: u.walletBalance, totalEarnings: u.totalEarnings });
     }
@@ -1870,7 +2031,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       content.moderatorApplications = [newApp, ...list.filter((a) => String(a?.id || '') !== newApp.id)].slice(0, 500);
       content.updatedAtMs = Date.now();
       await setKv(db, 'app_content', content);
-      await purgeEdgeCachePath(url.origin, '/api/app/content');
+      await Promise.all([
+        purgeEdgeCachePath(url.origin, '/api/app/content'),
+        purgeEdgeCachePath(url.origin, '/api/public/feed'),
+      ]);
       return json({ ok: true, application: newApp }, 201);
     }
 
@@ -1879,18 +2043,47 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!(await isValidAdminSession(req, db))) {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
-      if (adminUsersCache && adminUsersCache.exp > Date.now()) {
+      const { limit, offset } = clampPagination(url, 500, 1000);
+      const cacheKeyStr = `${adminCacheGeneration}:${limit}:${offset}`;
+      if (adminUsersCache && adminUsersCache.key === cacheKeyStr && adminUsersCache.exp > Date.now()) {
         return json({ ...adminUsersCache.payload, serverNow: Date.now(), cached: true });
       }
-      const [users, requests] = await Promise.all([listMembers(db), listRequests(db)]);
+      const edgeCache = getEdgeCache();
+      const internalCacheReq = new Request(
+        `https://rgf-internal-cache.local/admin-users?l=${limit}&o=${offset}`,
+        { method: 'GET' }
+      );
+      if (edgeCache) {
+        const hit = await edgeCache.match(internalCacheReq);
+        if (hit) return hit;
+      }
+      const [users, requests, totalRow] = await Promise.all([
+        listMembers(db, limit, offset),
+        listRequests(db, undefined, 500, 0),
+        db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>(),
+      ]);
+      const total = Number(totalRow?.c) || users.length;
       const payload = {
         ok: true,
         users: users.map(publicUser),
         summary: buildUsersSummary(users),
         requests,
+        pagination: { limit, offset, total, hasMore: offset + users.length < total },
       };
-      adminUsersCache = { payload, exp: Date.now() + 45_000 };
-      return json({ ...payload, serverNow: Date.now() });
+      adminUsersCache = { key: cacheKeyStr, payload, exp: Date.now() + 120_000 };
+      const resp = json(
+        { ...payload, serverNow: Date.now() },
+        200,
+        { 'Cache-Control': 'private, max-age=30, s-maxage=120' }
+      );
+      if (edgeCache) {
+        try {
+          await edgeCache.put(internalCacheReq, resp.clone());
+        } catch {
+          // ignore edge cache put errors
+        }
+      }
+      return resp;
     }
 
     if (method === 'POST' && path === '/api/admin/users/import') {
@@ -2029,10 +2222,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const [users, requests, orders, supportMessages, appContent, siteControls] = await Promise.all([
-        listMembers(db),
-        listRequests(db),
-        listOrders(db),
-        listSupportMessages(db),
+        listAllPaged((l, o) => listMembers(db, l, o), 500, 10000),
+        listAllPaged((l, o) => listRequests(db, undefined, l, o), 500, 10000),
+        listAllPaged((l, o) => listOrders(db, l, o), 500, 10000),
+        listAllPaged((l, o) => listSupportMessages(db, undefined, l, o), 500, 10000),
         getKv<Record<string, unknown>>(db, 'app_content'),
         getKv<Record<string, unknown>>(db, 'site_controls'),
       ]);
@@ -2069,7 +2262,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const rawOrders = Array.isArray(body.orders) ? (body.orders as Record<string, unknown>[]) : [];
       const rawMsgs = Array.isArray(body.supportMessages) ? (body.supportMessages as Record<string, unknown>[]) : [];
 
-      const existingMembers = rawUsers.length > 0 ? await listMembers(db) : [];
+      const existingMembers = rawUsers.length > 0 ? await listAllPaged((l, o) => listMembers(db, l, o), 500, 10000) : [];
       const existingById = new Map<string, StoredUser>();
       for (const em of existingMembers) {
         existingById.set(em.id.toLowerCase(), em);
@@ -2337,11 +2530,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
 
       kvCache.clear();
+      invalidateMemberCache();
       invalidateAdminUsersCache();
       await Promise.all([
         purgeEdgeCachePath(url.origin, '/api/site/controls'),
         purgeEdgeCachePath(url.origin, '/api/app/content'),
+        purgeEdgeCachePath(url.origin, '/api/public/feed'),
         purgeEdgeCachePath(url.origin, '/api/health'),
+        purgeAdminUsersEdgeCache(),
       ]);
 
       const totalUsers = Number((await db.prepare('SELECT COUNT(*) as c FROM rgf_members').first<{ c: number }>())?.c) || 0;
@@ -2421,12 +2617,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const userId = decodeURIComponent(adminUserMatch[1]);
+      const variants = idCaseVariants(userId);
+      const placeholders = variants.map(() => '?').join(', ');
       await db.batch([
-        db.prepare('DELETE FROM rgf_members WHERE LOWER(id) = LOWER(?)').bind(userId),
-        db.prepare('DELETE FROM rgf_requests WHERE LOWER(user_id) = LOWER(?)').bind(userId),
-        db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId),
+        db.prepare(`DELETE FROM rgf_members WHERE id IN (${placeholders})`).bind(...variants),
+        db.prepare(`DELETE FROM rgf_requests WHERE user_id IN (${placeholders})`).bind(...variants),
+        db.prepare(`DELETE FROM rgf_support_messages WHERE user_id IN (${placeholders})`).bind(...variants),
       ]);
+      invalidateMemberCache(userId);
       invalidateAdminUsersCache();
+      await purgeAdminUsersEdgeCache();
       return json({ ok: true });
     }
 
@@ -2556,7 +2756,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!(await isValidAdminSession(req, db))) {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
-      return json({ ok: true, messages: await listSupportMessages(db) });
+      const { limit, offset } = clampPagination(url, 500, 1000);
+      const messages = await listSupportMessages(db, undefined, limit, offset);
+      return json({ ok: true, messages, pagination: { limit, offset, hasMore: messages.length === limit } });
     }
 
     if (method === 'POST' && path === '/api/admin/support/messages') {
@@ -2610,7 +2812,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return json({ ok: false, error: 'Admin authorization required' }, 401);
       }
       const userId = decodeURIComponent(adminDelSupportMatch[1]);
-      await db.prepare('DELETE FROM rgf_support_messages WHERE LOWER(user_id) = LOWER(?)').bind(userId).run();
+      const variants = idCaseVariants(userId);
+      const placeholders = variants.map(() => '?').join(', ');
+      await db.prepare(`DELETE FROM rgf_support_messages WHERE user_id IN (${placeholders})`).bind(...variants).run();
       return json({ ok: true });
     }
 

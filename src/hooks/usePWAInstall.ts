@@ -18,9 +18,15 @@ export function ensurePwaServiceWorker() {
   if (swRegistered || typeof window === 'undefined') return;
   swRegistered = true;
   try {
-    registerSW({ immediate: true });
+    registerSW({
+      immediate: true,
+      onRegisterError() {
+        // allow retry on next session if preview iframe blocks SW
+        swRegistered = false;
+      }
+    });
   } catch {
-    // ignore if SW registration is blocked in restricted preview frame
+    swRegistered = false;
   }
 }
 
@@ -65,6 +71,7 @@ export function usePWAInstall() {
   const [deviceInfo, setDeviceInfo] = useState(() => detectPlatform());
   const [isInIframe, setIsInIframe] = useState(() => checkIsInIframe());
   const [isCheckingPrompt, setIsCheckingPrompt] = useState(false);
+  const [promptDismissed, setPromptDismissed] = useState(false);
 
   useEffect(() => {
     ensurePwaServiceWorker();
@@ -100,17 +107,27 @@ export function usePWAInstall() {
       }, 2200);
     }
 
+    const syncFromWindowPrompt = () => {
+      if (window.__rgfDeferredPwaPrompt) {
+        setDeferredPrompt(window.__rgfDeferredPwaPrompt);
+        setPromptDismissed(false);
+        setIsCheckingPrompt(false);
+      }
+    };
+
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
       const evt = e as BeforeInstallPromptEvent;
       window.__rgfDeferredPwaPrompt = evt;
       setDeferredPrompt(evt);
+      setPromptDismissed(false);
       setIsCheckingPrompt(false);
     };
 
     const handleAppInstalled = () => {
       setIsInstalled(true);
       setDeferredPrompt(null);
+      setPromptDismissed(false);
       setIsCheckingPrompt(false);
       window.__rgfDeferredPwaPrompt = null;
     };
@@ -121,12 +138,14 @@ export function usePWAInstall() {
     };
 
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    window.addEventListener('rgf-pwa-prompt-ready', syncFromWindowPrompt);
     window.addEventListener('appinstalled', handleAppInstalled);
     mediaQuery.addEventListener?.('change', handleDisplayChange);
 
     return () => {
       if (checkTimer) clearTimeout(checkTimer);
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+      window.removeEventListener('rgf-pwa-prompt-ready', syncFromWindowPrompt);
       window.removeEventListener('appinstalled', handleAppInstalled);
       mediaQuery.removeEventListener?.('change', handleDisplayChange);
     };
@@ -139,14 +158,24 @@ export function usePWAInstall() {
     try {
       await activePrompt.prompt();
       const { outcome } = await activePrompt.userChoice;
+      // Chromium invalidates a BeforeInstallPromptEvent once prompt() is called;
+      // always clear it so a second click never throws InvalidStateError.
+      setDeferredPrompt(null);
+      if (typeof window !== 'undefined') {
+        window.__rgfDeferredPwaPrompt = null;
+      }
       if (outcome === 'accepted') {
         setIsInstalled(true);
-        setDeferredPrompt(null);
-        window.__rgfDeferredPwaPrompt = null;
+        setPromptDismissed(false);
         return 'accepted';
       }
+      setPromptDismissed(true);
       return 'dismissed';
     } catch {
+      setDeferredPrompt(null);
+      if (typeof window !== 'undefined') {
+        window.__rgfDeferredPwaPrompt = null;
+      }
       return 'unavailable';
     }
   };
@@ -155,6 +184,7 @@ export function usePWAInstall() {
     isInstallable: !!deferredPrompt,
     isInstalled,
     isCheckingPrompt,
+    promptDismissed,
     isIOS: deviceInfo.isIOS,
     isAndroid: deviceInfo.isAndroid,
     isInAppBrowser: deviceInfo.isInAppBrowser,

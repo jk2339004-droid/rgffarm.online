@@ -99,8 +99,7 @@ import {
   fetchAdminSupportMessagesFromServer,
   fetchAdminUsersFromServer,
   fetchMyServerAccount,
-  fetchPublicAppContent,
-  fetchPublicSiteControls,
+  fetchPublicFeed,
   fetchServerHealthStatus,
   fetchUserSupportMessagesFromServer,
   getStoredUserSessionToken,
@@ -118,15 +117,21 @@ import {
   saveAdminSiteControls,
   saveRequestToServer,
   saveRequestToServerDetailed,
-  sendAdminSupportMessageToServer,
-  sendUserSupportMessageToServer,
+  sendAdminSupportMessageToServerDetailed,
+  sendUserSupportMessageToServerDetailed,
   setStoredUserSessionToken,
   spinWheelOnServer,
   submitModeratorAppOnServer,
   syncUserProfileToServer,
+  syncUserProfileToServerDetailed,
   type PublicSiteControlsPayload,
   type UserDailyProgressPayload
 } from './utils/userDbApi';
+import {
+  clearRateLimitCooldown,
+  enqueueSyncAction,
+  flushSyncQueue
+} from './utils/syncQueue';
 import {
   ThemeModeId,
   RGF_THEME_MODES,
@@ -1195,7 +1200,7 @@ export default function App() {
   useEffect(() => {
     if (!isAuthenticated || activeUserDeleted || !getStoredUserSessionToken()) return;
     const timer = window.setTimeout(() => {
-      void syncUserProfileToServer({
+      const patchPayload: Partial<ManagedUser> = {
         fullName: userProfile.fullName,
         email: userProfile.email,
         phone: userProfile.phone,
@@ -1205,6 +1210,16 @@ export default function App() {
         realName: userProfile.realName,
         realNameVerified: userProfile.realNameVerified,
         freeTaskUsed
+      };
+      void syncUserProfileToServerDetailed(patchPayload).then((res) => {
+        if (!res.ok && (res.isRateLimited || !res.status)) {
+          enqueueSyncAction(
+            'user_sync',
+            userProfile.memberId || 'active-user',
+            patchPayload as Record<string, unknown>,
+            res.error || 'Profile update queued for sync.'
+          );
+        }
       });
     }, 800);
     return () => window.clearTimeout(timer);
@@ -1301,17 +1316,29 @@ export default function App() {
       }
       setSiteControlsSaving(true);
       try {
-        const res = await saveAdminSiteControls(
-          activeToken,
-          buildPublicControlsPayload(nextCfg || siteConfig)
-        );
+        const controlsPayload = buildPublicControlsPayload(nextCfg || siteConfig);
+        const res = await saveAdminSiteControls(activeToken, controlsPayload);
         if (res.ok) {
           setSiteControlsSyncedAt(
             new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
           );
           if (!silent) showToast('Feature controls saved & synced live to all user phones!');
-        } else if (!silent) {
-          showToast(res.error || 'Could not sync feature controls right now.');
+        } else {
+          if (res.isRateLimited || !res.status) {
+            enqueueSyncAction(
+              'admin_site_controls',
+              'global',
+              controlsPayload as unknown as Record<string, unknown>,
+              res.error || 'Feature controls queued for auto-sync.'
+            );
+          }
+          if (!silent) {
+            showToast(
+              res.isRateLimited
+                ? 'Saved locally & queued — will sync automatically once D1 limit resets.'
+                : res.error || 'Could not sync feature controls right now.'
+            );
+          }
         }
       } finally {
         setSiteControlsSaving(false);
@@ -1320,50 +1347,122 @@ export default function App() {
     [buildPublicControlsPayload, merchantAdminToken, openServerUnlockForAction, siteConfig]
   );
 
-  // Pull live public Feature Controls from server so every phone immediately reflects Admin switches
+  const handleFlushSyncQueue = React.useCallback(
+    async (force = false) => {
+      const result = await flushSyncQueue(
+        {
+          user_sync: async (payload) => {
+            if (!getStoredUserSessionToken()) return { ok: false, error: 'Sign in to sync profile.' };
+            const r = await syncUserProfileToServerDetailed(payload as Partial<ManagedUser>);
+            return {
+              ok: r.ok,
+              rateLimited: r.isRateLimited,
+              permanentError: r.status === 400 || r.status === 403,
+              error: r.error
+            };
+          },
+          user_support_msg: async (payload) => {
+            if (!getStoredUserSessionToken()) return { ok: false, error: 'Sign in to send message.' };
+            const r = await sendUserSupportMessageToServerDetailed({
+              id: String(payload.id || `msg-${Date.now()}`),
+              text: String(payload.text || ''),
+              timestamp: String(payload.timestamp || '')
+            });
+            return {
+              ok: r.ok,
+              rateLimited: r.isRateLimited,
+              permanentError: r.status === 400,
+              error: r.error
+            };
+          },
+          admin_site_controls: async (payload) => {
+            if (!merchantAdminToken) return { ok: false, error: 'Unlock Admin to sync controls.' };
+            const r = await saveAdminSiteControls(
+              merchantAdminToken,
+              payload as Partial<PublicSiteControlsPayload>
+            );
+            return {
+              ok: r.ok,
+              rateLimited: r.isRateLimited,
+              permanentError: r.status === 400,
+              error: r.error
+            };
+          },
+          admin_app_content: async (payload) => {
+            if (!merchantAdminToken) return { ok: false, error: 'Unlock Admin to sync CMS.' };
+            const r = await saveAdminAppContent(merchantAdminToken, payload);
+            return {
+              ok: r.ok,
+              rateLimited: r.isRateLimited,
+              permanentError: r.status === 400,
+              error: r.error
+            };
+          },
+          admin_support_msg: async (payload) => {
+            if (!merchantAdminToken) return { ok: false, error: 'Unlock Admin to send reply.' };
+            const r = await sendAdminSupportMessageToServerDetailed(merchantAdminToken, {
+              id: String(payload.id || `msg-${Date.now()}`),
+              userId: String(payload.userId || ''),
+              text: String(payload.text || ''),
+              timestamp: String(payload.timestamp || ''),
+              isChatInvite: Boolean(payload.isChatInvite)
+            });
+            return {
+              ok: r.ok,
+              rateLimited: r.isRateLimited,
+              permanentError: r.status === 400,
+              error: r.error
+            };
+          },
+          admin_user_patch: async (payload) => {
+            if (!merchantAdminToken) return { ok: false, error: 'Unlock Admin to sync user edit.' };
+            const targetId = String(payload.userId || '');
+            if (!targetId) return { ok: true };
+            const { userId: _uid, ...rest } = payload;
+            const r = await patchAdminUserOnServer(
+              merchantAdminToken,
+              targetId,
+              rest as Partial<ManagedUser>
+            );
+            return {
+              ok: r.ok,
+              rateLimited: r.isRateLimited,
+              permanentError: r.status === 400 || r.status === 404,
+              error: r.error
+            };
+          }
+        },
+        { force }
+      );
+      if (force) {
+        if (result.synced > 0) {
+          showToast(`Synced ${result.synced} queued update(s) back to Cloudflare D1!`);
+        } else if (result.skippedRateLimit) {
+          showToast('Cloudflare D1 rate limit is still active. Updates remain safely queued.');
+        } else if (result.remaining === 0) {
+          showToast('All updates are already synced with Cloudflare D1.');
+        }
+      }
+    },
+    [merchantAdminToken]
+  );
+
+  // Auto-flush queued non-monetary updates when browser comes back online or Admin connects
   useEffect(() => {
-    if (adminOpen) return;
-    let cancelled = false;
-    const pullControls = async () => {
-      const res = await fetchPublicSiteControls();
-      if (cancelled || !res.ok || !res.controls) return;
-      const c = res.controls;
-      setSiteConfig((prev) => ({
-        ...prev,
-        maintenanceMode: c.maintenanceMode,
-        maintenanceMessage: c.maintenanceMessage || prev.maintenanceMessage,
-        showEntryNotices: c.showEntryNotices,
-        requirePlanForTasks: c.requirePlanForTasks,
-        requireDepositApproval: c.requireDepositApproval,
-        allowWithdrawals: c.allowWithdrawals,
-        allowRegistrations: c.allowRegistrations,
-        allowDeposits: c.allowDeposits,
-        liveChatEnabled: c.liveChatEnabled,
-        cashCodesEnabled: c.cashCodesEnabled,
-        allowCheckIn: c.allowCheckIn,
-        allowBankBinding: c.allowBankBinding,
-        dailySpinEnabled: c.dailySpinEnabled,
-        moderatorApplicationsEnabled: c.moderatorApplicationsEnabled,
-        planCloseAutoReturnEnabled: c.planCloseAutoReturnEnabled,
-        minDeposit: c.minDeposit,
-        minWithdraw: c.minWithdraw,
-        closedDaysEnabled: c.closedDaysEnabled,
-        closedDaysOfWeek: c.closedDaysOfWeek,
-        closedDaysBlockIncome: c.closedDaysBlockIncome,
-        closedDaysBlockWithdraw: c.closedDaysBlockWithdraw,
-        closedDaysForceNow: c.closedDaysForceNow,
-        closedDaysMessage: c.closedDaysMessage || prev.closedDaysMessage
-      }));
+    const onOnline = () => {
+      void handleFlushSyncQueue(false);
     };
-    void pullControls();
+    window.addEventListener('online', onOnline);
     const id = window.setInterval(() => {
-      if (typeof document === 'undefined' || !document.hidden) void pullControls();
-    }, 300_000);
+      if (typeof document === 'undefined' || !document.hidden) {
+        void handleFlushSyncQueue(false);
+      }
+    }, 60_000);
     return () => {
-      cancelled = true;
+      window.removeEventListener('online', onOnline);
       window.clearInterval(id);
     };
-  }, [adminOpen]);
+  }, [handleFlushSyncQueue]);
 
   // Extract safe public CMS branding/settings (never includes adminEmail or adminPasscode)
   const buildPublicCmsPayload = React.useCallback((cfg: SiteConfig): Record<string, unknown> => {
@@ -1401,7 +1500,7 @@ export default function App() {
       setCmsSaving(true);
       try {
         const cfgToSave = nextCfg || siteConfig;
-        const res = await saveAdminAppContent(activeToken, {
+        const appContentPayload = {
           gateways: gateways as unknown as Record<string, unknown>[],
           tiers: tiers as unknown as Record<string, unknown>[],
           ranchTasks: ranchTasks as unknown as Record<string, unknown>[],
@@ -1410,19 +1509,32 @@ export default function App() {
           managementRanks: managementRanks as unknown as Record<string, unknown>[],
           planUpgradeReturns: planUpgradeReturns as unknown as Record<string, unknown>[],
           publicCms: buildPublicCmsPayload(cfgToSave)
-        });
+        };
+        const res = await saveAdminAppContent(activeToken, appContentPayload);
         if (res.ok) {
           adminContentHydratedRef.current = true;
           setCmsSyncedAt(
             new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
           );
           if (!silent) {
-            showToast('Community links & CMS settings saved permanently to Cloud SQL!');
+            showToast('Community links & CMS settings saved permanently to Cloudflare D1!');
           }
           return true;
         }
+        if (res.isRateLimited || !res.status) {
+          enqueueSyncAction(
+            'admin_app_content',
+            'global',
+            appContentPayload as unknown as Record<string, unknown>,
+            res.error || 'CMS update queued for auto-sync.'
+          );
+        }
         if (!silent) {
-          showToast(res.error || 'Could not save CMS settings to Cloud SQL right now.');
+          showToast(
+            res.isRateLimited
+              ? 'Saved locally & queued — will sync automatically once D1 limit resets.'
+              : res.error || 'Could not save CMS settings right now.'
+          );
         }
         return false;
       } finally {
@@ -1444,49 +1556,79 @@ export default function App() {
     ]
   );
 
-  // Pull live public content (plans, gateways/QR, tasks, ranks, WhatsApp/Telegram links, CMS) on all user phones
+  // Pull unified public feed (controls + plans + gateways/QR + tasks + ranks + CMS) in 1 cached request
   useEffect(() => {
     if (adminOpen) return;
     let cancelled = false;
-    const pullContent = async () => {
-      const res = await fetchPublicAppContent();
-      if (cancelled || !res.ok || !res.content) return;
-      const c = res.content;
-      if (Array.isArray(c.gateways) && c.gateways.length > 0) {
-        setGateways(c.gateways as unknown as PaymentGateway[]);
-      }
-      if (Array.isArray(c.tiers) && c.tiers.length > 0) {
-        setTiers(c.tiers as unknown as InvestmentTier[]);
-      }
-      if (Array.isArray(c.ranchTasks) && c.ranchTasks.length > 0) {
-        setRanchTasks(c.ranchTasks as unknown as RanchTaskItem[]);
-      }
-      if (Array.isArray(c.managementRanks) && c.managementRanks.length > 0) {
-        setManagementRanks(c.managementRanks as unknown as ManagementRankRule[]);
-      }
-      if (c.publicCms && typeof c.publicCms === 'object') {
+    const pullFeed = async () => {
+      const feed = await fetchPublicFeed();
+      if (cancelled) return;
+      if (feed.ok && feed.controls) {
+        const c = feed.controls;
         setSiteConfig((prev) => ({
           ...prev,
-          ...(c.publicCms as Partial<SiteConfig>),
-          // Always preserve local admin credentials if present
-          adminEmail: prev.adminEmail,
-          adminPasscode: prev.adminPasscode
+          maintenanceMode: c.maintenanceMode,
+          maintenanceMessage: c.maintenanceMessage || prev.maintenanceMessage,
+          showEntryNotices: c.showEntryNotices,
+          requirePlanForTasks: c.requirePlanForTasks,
+          requireDepositApproval: c.requireDepositApproval,
+          allowWithdrawals: c.allowWithdrawals,
+          allowRegistrations: c.allowRegistrations,
+          allowDeposits: c.allowDeposits,
+          liveChatEnabled: c.liveChatEnabled,
+          cashCodesEnabled: c.cashCodesEnabled,
+          allowCheckIn: c.allowCheckIn,
+          allowBankBinding: c.allowBankBinding,
+          dailySpinEnabled: c.dailySpinEnabled,
+          moderatorApplicationsEnabled: c.moderatorApplicationsEnabled,
+          planCloseAutoReturnEnabled: c.planCloseAutoReturnEnabled,
+          minDeposit: c.minDeposit,
+          minWithdraw: c.minWithdraw,
+          closedDaysEnabled: c.closedDaysEnabled,
+          closedDaysOfWeek: c.closedDaysOfWeek,
+          closedDaysBlockIncome: c.closedDaysBlockIncome,
+          closedDaysBlockWithdraw: c.closedDaysBlockWithdraw,
+          closedDaysForceNow: c.closedDaysForceNow,
+          closedDaysMessage: c.closedDaysMessage || prev.closedDaysMessage
         }));
       }
+      if (feed.ok && feed.content) {
+        const c = feed.content;
+        if (Array.isArray(c.gateways) && c.gateways.length > 0) {
+          setGateways(c.gateways as unknown as PaymentGateway[]);
+        }
+        if (Array.isArray(c.tiers) && c.tiers.length > 0) {
+          setTiers(c.tiers as unknown as InvestmentTier[]);
+        }
+        if (Array.isArray(c.ranchTasks) && c.ranchTasks.length > 0) {
+          setRanchTasks(c.ranchTasks as unknown as RanchTaskItem[]);
+        }
+        if (Array.isArray(c.managementRanks) && c.managementRanks.length > 0) {
+          setManagementRanks(c.managementRanks as unknown as ManagementRankRule[]);
+        }
+        if (c.publicCms && typeof c.publicCms === 'object') {
+          setSiteConfig((prev) => ({
+            ...prev,
+            ...(c.publicCms as Partial<SiteConfig>),
+            adminEmail: prev.adminEmail,
+            adminPasscode: prev.adminPasscode
+          }));
+        }
+      }
     };
-    void pullContent();
+    void pullFeed();
     let lastContentFocusMs = Date.now();
     const id = window.setInterval(() => {
       if (typeof document === 'undefined' || !document.hidden) {
         lastContentFocusMs = Date.now();
-        void pullContent();
+        void pullFeed();
       }
     }, 300_000);
     const onFocus = () => {
       if (Date.now() - lastContentFocusMs < 60_000) return;
       if (typeof document === 'undefined' || !document.hidden) {
         lastContentFocusMs = Date.now();
-        void pullContent();
+        void pullFeed();
       }
     };
     window.addEventListener('focus', onFocus);
@@ -2307,6 +2449,7 @@ export default function App() {
   const autoPushedMsgIdsRef = React.useRef<Set<string>>(new Set());
   const autoPushInFlightRef = React.useRef<boolean>(false);
   const autoPushCooldownUntilRef = React.useRef<number>(0);
+  const autoPushFailCountRef = React.useRef<number>(0);
   const managedUsersLatestRef = React.useRef<ManagedUser[]>(managedUsers);
   const requestsLatestRef = React.useRef<DepositWithdrawRequest[]>(requests);
   const supportMessagesLatestRef = React.useRef<SupportChatMessage[]>(supportMessages);
@@ -2432,10 +2575,15 @@ export default function App() {
             unsyncedMsgs
           );
           if (!res.ok) {
-            autoPushCooldownUntilRef.current = Date.now() + 15000;
-            setServerSyncError(res.error || 'Auto-save to Cloud SQL failed. Retrying shortly.');
+            autoPushFailCountRef.current += 1;
+            const steps = [15_000, 60_000, 180_000, 300_000];
+            const delay = steps[Math.min(autoPushFailCountRef.current - 1, steps.length - 1)];
+            autoPushCooldownUntilRef.current = Date.now() + delay;
+            setServerSyncError(res.error || 'Auto-save paused during rate limit. Retrying shortly.');
             return;
           }
+          autoPushFailCountRef.current = 0;
+          clearRateLimitCooldown();
           for (const u of unsyncedUsers) {
             if (u?.id) {
               autoPushedUserIdsRef.current.add(u.id);
@@ -2738,7 +2886,20 @@ export default function App() {
       broadcastSupportMessages(next);
       return next;
     });
-    void sendUserSupportMessageToServer({ id: newMsg.id, text: trimmed, timestamp: nowTime });
+    void sendUserSupportMessageToServerDetailed({
+      id: newMsg.id,
+      text: trimmed,
+      timestamp: nowTime
+    }).then((res) => {
+      if (!res.ok && (res.isRateLimited || !res.status)) {
+        enqueueSyncAction(
+          'user_support_msg',
+          newMsg.id,
+          { id: newMsg.id, text: trimmed, timestamp: nowTime },
+          res.error || 'Support message queued for delivery.'
+        );
+      }
+    });
   };
 
   const handleAdminSendSupportReply = (targetUserId: string, text: string) => {
@@ -2771,12 +2932,27 @@ export default function App() {
       broadcastSupportMessages(next);
       return next;
     });
-    void sendAdminSupportMessageToServer(merchantAdminToken, {
+    void sendAdminSupportMessageToServerDetailed(merchantAdminToken, {
       id: replyMsg.id,
       userId: uid,
       text: trimmed,
       timestamp: nowTime,
       isChatInvite: false
+    }).then((res) => {
+      if (!res.ok && (res.isRateLimited || !res.status)) {
+        enqueueSyncAction(
+          'admin_support_msg',
+          replyMsg.id,
+          {
+            id: replyMsg.id,
+            userId: uid,
+            text: trimmed,
+            timestamp: nowTime,
+            isChatInvite: false
+          },
+          res.error || 'Admin reply queued for delivery.'
+        );
+      }
     });
   };
 
@@ -2806,12 +2982,27 @@ export default function App() {
       broadcastSupportMessages(next);
       return next;
     });
-    void sendAdminSupportMessageToServer(merchantAdminToken, {
+    void sendAdminSupportMessageToServerDetailed(merchantAdminToken, {
       id: inviteMsg.id,
       userId: uid,
       text: inviteText,
       timestamp: nowTime,
       isChatInvite: true
+    }).then((res) => {
+      if (!res.ok && (res.isRateLimited || !res.status)) {
+        enqueueSyncAction(
+          'admin_support_msg',
+          inviteMsg.id,
+          {
+            id: inviteMsg.id,
+            userId: uid,
+            text: inviteText,
+            timestamp: nowTime,
+            isChatInvite: true
+          },
+          res.error || 'Chat invite queued for delivery.'
+        );
+      }
     });
     showToast(`Chat notification sent to ${targetName} (${uid})!`);
   };
@@ -2904,6 +3095,7 @@ export default function App() {
         showToast('Installing RGF Royal Goat Farm App!');
         return;
       }
+      setShowManualPwaGuide(true);
     }
     setActiveModal('download');
   };
@@ -4355,6 +4547,13 @@ export default function App() {
     receiptImage?: string
   ): string | null => {
     if (!pendingPaymentOrder) return null;
+    const duplicateForOrder = requests.find(
+      (r) => r.orderId === pendingPaymentOrder.orderId && r.type === 'deposit' && r.status !== 'rejected'
+    );
+    if (duplicateForOrder) {
+      showToast('Deposit proof for this order is already submitted and being tracked.');
+      return duplicateForOrder.id;
+    }
     const val = pendingPaymentOrder.amount;
     const refText = referenceNote.trim();
     const hasProof = refText.length >= 6 || Boolean(receiptImage);
@@ -6340,6 +6539,7 @@ export default function App() {
     knownServerUserIdsRef.current.clear();
     knownServerReqIdsRef.current.clear();
     autoPushCooldownUntilRef.current = 0;
+    autoPushFailCountRef.current = 0;
     setMerchantAdminToken(null);
     setAdminOpen(false);
     setShowAdminLoginModal(false);
@@ -6596,11 +6796,16 @@ export default function App() {
       showToast(`Welcome back, ${mergedUser.fullName} (${mergedUser.id})!`);
       return null;
     }
+    if (srvRes.isRateLimited || srvRes.status === 429) {
+      return (
+        srvRes.error ||
+        'Server daily limit reached (429 / Error 1027). Please try again shortly.'
+      );
+    }
     if (
       srvRes.status === 400 ||
       srvRes.status === 401 ||
-      srvRes.status === 403 ||
-      srvRes.status === 429
+      srvRes.status === 403
     ) {
       return srvRes.error || 'Incorrect password. Please try again.';
     }
@@ -6609,7 +6814,7 @@ export default function App() {
     }
 
     if (srvRes.backendUnavailable) {
-      return 'Cannot sign in right now: Cloud SQL server is unreachable on this link. Please open the live website URL.';
+      return 'Cannot sign in right now: server is temporarily unreachable. Please check your internet or try again shortly.';
     }
 
     // 2. Legacy member migration ONLY when live server is reachable and returned 404
@@ -6792,8 +6997,13 @@ export default function App() {
         freeTaskUsed: false
       };
       savedToServer = true;
+    } else if (srvRes.isRateLimited || srvRes.status === 429) {
+      return (
+        srvRes.error ||
+        'Server daily limit reached (429 / Error 1027). Please try registering again shortly.'
+      );
     } else if (srvRes.backendUnavailable) {
-      return 'Cannot create account right now: Cloud SQL server is unreachable on this link. Please open the live website URL and try again.';
+      return 'Cannot create account right now: server is temporarily unreachable. Please try again shortly.';
     } else {
       return (
         srvRes.error ||
@@ -7058,6 +7268,7 @@ export default function App() {
           serverSyncError={serverSyncError}
           onRefreshServerUsers={() => void handleRefreshServerUsers(false)}
           onRescueLocalUsers={() => void handleRescueLocalUsers()}
+          onFlushSyncQueue={() => void handleFlushSyncQueue(true)}
           onRestoreCloudData={(members, cloudReqs, cloudMessages) =>
             void handleRestoreCloudData(members, cloudReqs, cloudMessages)
           }
@@ -7242,7 +7453,7 @@ export default function App() {
     if (outcome === 'accepted') {
       setActiveModal(null);
       showToast('RGF Royal Goat Farm App installed successfully!');
-    } else if (outcome === 'unavailable') {
+    } else {
       setShowManualPwaGuide(true);
     }
   };

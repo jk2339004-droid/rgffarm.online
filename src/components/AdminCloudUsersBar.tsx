@@ -26,6 +26,11 @@ import {
   importAdminUsersToServer,
   restoreFullServerBackup
 } from '../utils/userDbApi';
+import {
+  getSyncQueueSnapshot,
+  subscribeSyncQueue,
+  type SyncQueueSnapshot
+} from '../utils/syncQueue';
 
 interface AdminCloudUsersBarProps {
   managedUsers: ManagedUser[];
@@ -46,6 +51,7 @@ interface AdminCloudUsersBarProps {
     cloudMessages?: SupportChatMessage[]
   ) => void;
   onServerTokenObtained?: (token: string) => void;
+  onFlushSyncQueue?: () => void;
   showToast: (msg: string) => void;
 }
 
@@ -64,8 +70,16 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
   onRescueLocalUsers,
   onRestoreCloudData,
   onServerTokenObtained,
+  onFlushSyncQueue,
   showToast
 }) => {
+  const [syncQueueSnap, setSyncQueueSnap] = useState<SyncQueueSnapshot>(() =>
+    getSyncQueueSnapshot()
+  );
+  useEffect(() => {
+    const unsub = subscribeSyncQueue(setSyncQueueSnap);
+    return unsub;
+  }, []);
   const [serverHealth, setServerHealth] = useState<{
     checked: boolean;
     reachable: boolean;
@@ -653,6 +667,35 @@ export const AdminCloudUsersBar: React.FC<AdminCloudUsersBarProps> = ({
       {serverSyncError && (
         <div className="text-[11px] font-bold text-[#991b1b] bg-[#fef2f2] border border-[#fecaca] rounded-xl px-3 py-2">
           {serverSyncError}
+        </div>
+      )}
+
+      {(syncQueueSnap.pendingCount > 0 || syncQueueSnap.rateLimitedUntilMs > Date.now()) && (
+        <div className="rounded-xl border border-[#fde68a] bg-[#fffbeb] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+          <div className="text-[#78350f] space-y-0.5 min-w-0">
+            <p className="font-extrabold flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#d97706] shrink-0" />
+              <span>
+                {syncQueueSnap.pendingCount > 0
+                  ? `${syncQueueSnap.pendingCount} pending update(s) queued safely for D1 auto-sync`
+                  : 'Server rate limit cooldown active — cached view running'}
+              </span>
+            </p>
+            {syncQueueSnap.lastError && (
+              <p className="text-[#92400e] truncate">{syncQueueSnap.lastError}</p>
+            )}
+          </div>
+          {syncQueueSnap.pendingCount > 0 && onFlushSyncQueue && (
+            <button
+              type="button"
+              onClick={onFlushSyncQueue}
+              disabled={syncQueueSnap.flushing}
+              className="px-3 py-1.5 rounded-lg bg-[#d97706] hover:bg-[#b45309] disabled:opacity-60 text-white text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0"
+            >
+              <RefreshCw className={`w-3 h-3 ${syncQueueSnap.flushing ? 'animate-spin' : ''}`} />
+              <span>{syncQueueSnap.flushing ? 'Syncing...' : 'Sync Now'}</span>
+            </button>
+          )}
         </div>
       )}
     </div>

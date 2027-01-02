@@ -1,6 +1,8 @@
 import type { DepositWithdrawRequest, ManagedUser } from '../types/rgf';
+import { markGlobalRateLimited } from './syncQueue';
 
 const USER_TOKEN_KEY = 'rgf_user_session_token_v1';
+const PUBLIC_FEED_CACHE_KEY = 'rgf_public_feed_cache_v1';
 
 export interface ServerUserSummary {
   total: number;
@@ -10,6 +12,111 @@ export interface ServerUserSummary {
   free: number;
   totalWalletBalance: number;
   totalEarnings: number;
+}
+
+export interface ServerPaginationMeta {
+  limit: number;
+  offset: number;
+  total: number;
+  hasMore: boolean;
+}
+
+interface SafeJsonResult<T = Record<string, unknown>> {
+  ok: boolean;
+  status: number;
+  data: T;
+  error?: string;
+  code?: string;
+  isRateLimited?: boolean;
+  backendUnavailable?: boolean;
+}
+
+async function safeFetchJson<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError = 'Request failed. Please try again.'
+): Promise<SafeJsonResult<T>> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    const snippet = (await res.text().catch(() => '')).slice(0, 4000).toLowerCase();
+    const isCfRateLimit =
+      res.status === 429 ||
+      snippet.includes('error 1027') ||
+      snippet.includes('temporarily rate limited') ||
+      (snippet.includes('d1') && snippet.includes('limit'));
+    if (isCfRateLimit) {
+      const msg =
+        'Cloudflare Free Plan daily limit reached (Error 1027). Data is cached locally & will auto-sync after reset or upgrade.';
+      markGlobalRateLimited(60_000, msg);
+      return {
+        ok: false,
+        status: 429,
+        data: {} as T,
+        error: msg,
+        code: 'CF_RATE_LIMITED',
+        isRateLimited: true,
+        backendUnavailable: true
+      };
+    }
+    const isProxyErr =
+      res.status === 404 ||
+      res.status === 405 ||
+      res.status === 502 ||
+      res.status === 503 ||
+      res.status === 504;
+    return {
+      ok: false,
+      status: res.status,
+      data: {} as T,
+      error: isProxyErr
+        ? 'Server API is temporarily unavailable. Please retry shortly.'
+        : 'Server returned an unexpected response. Please retry.',
+      backendUnavailable: true
+    };
+  }
+
+  const data = (await res.json().catch(() => ({}))) as T & {
+    ok?: boolean;
+    error?: string;
+    code?: string;
+  };
+  const code = typeof data?.code === 'string' ? data.code : undefined;
+  const isRateLimited =
+    res.status === 429 ||
+    code === 'D1_LIMIT_EXCEEDED' ||
+    code === 'CF_RATE_LIMITED';
+
+  if (isRateLimited) {
+    const msg =
+      typeof data?.error === 'string' && data.error.trim()
+        ? data.error
+        : 'Cloudflare D1 daily read limit reached (429). Cached view active; updates will sync shortly.';
+    markGlobalRateLimited(60_000, msg);
+    return {
+      ok: false,
+      status: 429,
+      data,
+      error: msg,
+      code: code || 'D1_LIMIT_EXCEEDED',
+      isRateLimited: true
+    };
+  }
+
+  const isProxyErr =
+    res.status === 502 || res.status === 503 || res.status === 504;
+
+  return {
+    ok: Boolean(res.ok && data?.ok !== false),
+    status: res.status,
+    data,
+    error:
+      typeof data?.error === 'string' && data.error.trim()
+        ? data.error
+        : !res.ok
+        ? `${fallbackError} (HTTP ${res.status})`
+        : undefined,
+    code,
+    backendUnavailable: isProxyErr && !data?.error
+  };
 }
 
 export function getStoredUserSessionToken(): string | null {
@@ -72,6 +179,7 @@ export async function registerUserOnServer(payload: {
   error?: string;
   code?: string;
   status?: number;
+  isRateLimited?: boolean;
   backendUnavailable?: boolean;
 }> {
   try {
@@ -82,31 +190,32 @@ export async function registerUserOnServer(payload: {
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      return {
-        ok: false,
-        status: res.status,
-        backendUnavailable: true,
-        error: 'Server API unavailable on this link.'
-      };
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      user?: ManagedUser;
+      token?: string;
+      error?: string;
+      code?: string;
+    }>(res, 'Registration failed');
+    if (parsed.data?.token) {
+      setStoredUserSessionToken(String(parsed.data.token));
     }
-    const data = await res.json().catch(() => ({}));
-    if (data?.token) {
-      setStoredUserSessionToken(String(data.token));
-    }
-    const isProxyErr = res.status === 404 || res.status === 405 || res.status === 502 || res.status === 503 || res.status === 504;
     return {
-      ok: Boolean(res.ok && data?.ok),
-      user: data?.user,
-      token: data?.token,
-      error: data?.error,
-      code: data?.code,
-      status: res.status,
-      backendUnavailable: isProxyErr && !data?.error
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      user: parsed.data?.user,
+      token: parsed.data?.token,
+      error: parsed.error,
+      code: parsed.code,
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      backendUnavailable: parsed.backendUnavailable
     };
   } catch {
-    return { ok: false, backendUnavailable: true, error: 'Network error while saving account.' };
+    return {
+      ok: false,
+      backendUnavailable: true,
+      error: 'Network error while saving account.'
+    };
   }
 }
 
@@ -127,6 +236,7 @@ export async function loginUserOnServer(
   token?: string;
   error?: string;
   status?: number;
+  isRateLimited?: boolean;
   backendUnavailable?: boolean;
 }> {
   try {
@@ -137,29 +247,27 @@ export async function loginUserOnServer(
       cache: 'no-store',
       body: JSON.stringify({ identifier, password })
     });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      return {
-        ok: false,
-        status: res.status,
-        backendUnavailable: true,
-        error: 'Server API unavailable on this link.'
-      };
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      user?: ManagedUser;
+      requests?: DepositWithdrawRequest[];
+      dailyProgress?: UserDailyProgressPayload;
+      token?: string;
+      error?: string;
+    }>(res, 'Sign in failed');
+    if (parsed.data?.token) {
+      setStoredUserSessionToken(String(parsed.data.token));
     }
-    const data = await res.json().catch(() => ({}));
-    if (data?.token) {
-      setStoredUserSessionToken(String(data.token));
-    }
-    const isProxyErr = res.status === 405 || res.status === 502 || res.status === 503 || res.status === 504;
     return {
-      ok: Boolean(res.ok && data?.ok),
-      user: data?.user,
-      requests: Array.isArray(data?.requests) ? data.requests : [],
-      dailyProgress: data?.dailyProgress,
-      token: data?.token,
-      error: data?.error,
-      status: res.status,
-      backendUnavailable: isProxyErr && !data?.error
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      user: parsed.data?.user,
+      requests: Array.isArray(parsed.data?.requests) ? parsed.data.requests : [],
+      dailyProgress: parsed.data?.dailyProgress,
+      token: parsed.data?.token,
+      error: parsed.error,
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      backendUnavailable: parsed.backendUnavailable
     };
   } catch {
     return { ok: false, backendUnavailable: true, error: 'Network error during sign in.' };
@@ -169,7 +277,7 @@ export async function loginUserOnServer(
 export async function changeUserPasswordOnServer(
   currentPassword: string,
   newPassword: string
-): Promise<{ ok: boolean; error?: string; status?: number }> {
+): Promise<{ ok: boolean; error?: string; status?: number; isRateLimited?: boolean }> {
   if (!getStoredUserSessionToken()) return { ok: true };
   try {
     const res = await fetch('/api/users/change-password', {
@@ -179,20 +287,27 @@ export async function changeUserPasswordOnServer(
       cache: 'no-store',
       body: JSON.stringify({ currentPassword, newPassword })
     });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
+    const parsed = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      res,
+      'Password update failed'
+    );
+    if (parsed.backendUnavailable && !parsed.isRateLimited) {
       return { ok: true };
     }
-    const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), error: data?.error, status: res.status };
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      error: parsed.error,
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited
+    };
   } catch {
     return { ok: true };
   }
 }
 
-export async function syncUserProfileToServer(
+export async function syncUserProfileToServerDetailed(
   profilePatch: Partial<ManagedUser>
-): Promise<boolean> {
+): Promise<{ ok: boolean; status?: number; isRateLimited?: boolean; error?: string }> {
   try {
     const res = await fetch('/api/users/sync', {
       method: 'POST',
@@ -200,10 +315,23 @@ export async function syncUserProfileToServer(
       credentials: 'include',
       body: JSON.stringify(profilePatch)
     });
-    return res.ok;
+    const parsed = await safeFetchJson<{ ok?: boolean; error?: string }>(res, 'Profile sync failed');
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      error: parsed.error
+    };
   } catch {
-    return false;
+    return { ok: false, error: 'Network unreachable.' };
   }
+}
+
+export async function syncUserProfileToServer(
+  profilePatch: Partial<ManagedUser>
+): Promise<boolean> {
+  const res = await syncUserProfileToServerDetailed(profilePatch);
+  return res.ok;
 }
 
 export async function saveRequestToServerDetailed(
@@ -213,6 +341,7 @@ export async function saveRequestToServerDetailed(
   status?: number;
   error?: string;
   walletBalance?: number;
+  isRateLimited?: boolean;
   backendUnavailable?: boolean;
 }> {
   try {
@@ -222,19 +351,24 @@ export async function saveRequestToServerDetailed(
       credentials: 'include',
       body: JSON.stringify(reqItem)
     });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      return { ok: false, status: res.status, backendUnavailable: true };
-    }
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      error?: string;
+      walletBalance?: number;
+    }>(res, 'Request submission failed');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      status: res.status,
-      error: typeof data?.error === 'string' ? data.error : undefined,
-      walletBalance: typeof data?.walletBalance === 'number' ? data.walletBalance : undefined
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      error: parsed.error,
+      walletBalance:
+        typeof parsed.data?.walletBalance === 'number'
+          ? parsed.data.walletBalance
+          : undefined,
+      isRateLimited: parsed.isRateLimited,
+      backendUnavailable: parsed.backendUnavailable
     };
   } catch {
-    return { ok: false, backendUnavailable: true };
+    return { ok: false, backendUnavailable: true, error: 'Network unreachable.' };
   }
 }
 
@@ -255,12 +389,17 @@ export async function migrateLegacyPhoneDataToServer(
       cache: 'no-store',
       body: JSON.stringify({ users, requests })
     });
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      importedUsers?: number;
+      importedRequests?: number;
+      userIds?: string[];
+    }>(res, 'Migration failed');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      importedUsers: data?.importedUsers,
-      importedRequests: data?.importedRequests,
-      userIds: Array.isArray(data?.userIds) ? data.userIds : []
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      importedUsers: parsed.data?.importedUsers,
+      importedRequests: parsed.data?.importedRequests,
+      userIds: Array.isArray(parsed.data?.userIds) ? parsed.data.userIds : []
     };
   } catch {
     return { ok: false };
@@ -294,12 +433,121 @@ export interface PublicSiteControlsPayload {
   updatedAtMs?: number;
 }
 
+export interface ServerAppContentPayload {
+  gateways?: Record<string, unknown>[];
+  tiers?: Record<string, unknown>[];
+  ranchTasks?: Record<string, unknown>[];
+  cashCodes?: Record<string, unknown>[];
+  moderatorApplications?: Record<string, unknown>[];
+  managementRanks?: Record<string, unknown>[];
+  planUpgradeReturns?: Record<string, unknown>[];
+  publicCms?: Record<string, unknown>;
+  updatedAtMs?: number;
+}
+
+function writePublicFeedCache(data: {
+  controls?: PublicSiteControlsPayload | null;
+  content?: ServerAppContentPayload | null;
+}): void {
+  try {
+    const prevRaw = localStorage.getItem(PUBLIC_FEED_CACHE_KEY);
+    const prev = prevRaw ? (JSON.parse(prevRaw) as Record<string, unknown>) : {};
+    localStorage.setItem(
+      PUBLIC_FEED_CACHE_KEY,
+      JSON.stringify({
+        controls: data.controls !== undefined ? data.controls : prev.controls ?? null,
+        content: data.content !== undefined ? data.content : prev.content ?? null,
+        savedAtMs: Date.now()
+      })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readPublicFeedCache(): {
+  controls: PublicSiteControlsPayload | null;
+  content: ServerAppContentPayload | null;
+} {
+  try {
+    const raw = localStorage.getItem(PUBLIC_FEED_CACHE_KEY);
+    if (!raw) return { controls: null, content: null };
+    const parsed = JSON.parse(raw) as {
+      controls?: PublicSiteControlsPayload | null;
+      content?: ServerAppContentPayload | null;
+    };
+    return {
+      controls: parsed?.controls || null,
+      content: parsed?.content || null
+    };
+  } catch {
+    return { controls: null, content: null };
+  }
+}
+
+export async function fetchPublicFeed(): Promise<{
+  ok: boolean;
+  controls?: PublicSiteControlsPayload | null;
+  content?: ServerAppContentPayload | null;
+  serverNow?: number;
+  fromCache?: boolean;
+  isRateLimited?: boolean;
+}> {
+  try {
+    const res = await fetch('/api/public/feed', {
+      credentials: 'include',
+      cache: 'default'
+    });
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      controls?: PublicSiteControlsPayload | null;
+      content?: ServerAppContentPayload | null;
+      serverNow?: number;
+    }>(res, 'Public feed unavailable');
+    if (parsed.ok && parsed.data?.ok) {
+      const controls = parsed.data.controls || null;
+      const content = parsed.data.content || null;
+      writePublicFeedCache({ controls, content });
+      return {
+        ok: true,
+        controls,
+        content,
+        serverNow: typeof parsed.data.serverNow === 'number' ? parsed.data.serverNow : undefined
+      };
+    }
+    const cached = readPublicFeedCache();
+    if (cached.controls || cached.content) {
+      return {
+        ok: true,
+        controls: cached.controls,
+        content: cached.content,
+        fromCache: true,
+        isRateLimited: parsed.isRateLimited
+      };
+    }
+    return { ok: false, isRateLimited: parsed.isRateLimited };
+  } catch {
+    const cached = readPublicFeedCache();
+    if (cached.controls || cached.content) {
+      return {
+        ok: true,
+        controls: cached.controls,
+        content: cached.content,
+        fromCache: true
+      };
+    }
+    return { ok: false };
+  }
+}
+
 export async function fetchMyServerAccount(): Promise<{
   ok: boolean;
   user?: ManagedUser;
   requests?: DepositWithdrawRequest[];
   dailyProgress?: UserDailyProgressPayload;
   status?: number;
+  isRateLimited?: boolean;
+  error?: string;
 }> {
   try {
     const res = await fetch('/api/users/me', {
@@ -307,15 +555,25 @@ export async function fetchMyServerAccount(): Promise<{
       credentials: 'include',
       cache: 'no-store'
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) {
-      return { ok: false, status: res.status };
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      user?: ManagedUser;
+      requests?: DepositWithdrawRequest[];
+      dailyProgress?: UserDailyProgressPayload;
+    }>(res, 'Account refresh failed');
+    if (!parsed.ok || !parsed.data?.ok) {
+      return {
+        ok: false,
+        status: parsed.status,
+        isRateLimited: parsed.isRateLimited,
+        error: parsed.error
+      };
     }
     return {
       ok: true,
-      user: data.user,
-      requests: Array.isArray(data.requests) ? data.requests : [],
-      dailyProgress: data.dailyProgress
+      user: parsed.data.user,
+      requests: Array.isArray(parsed.data.requests) ? parsed.data.requests : [],
+      dailyProgress: parsed.data.dailyProgress
     };
   } catch {
     return { ok: false };
@@ -330,6 +588,7 @@ export async function activatePlanOnServer(tierId: string): Promise<{
   spinsAwarded?: number;
   dailyProgress?: UserDailyProgressPayload;
   error?: string;
+  isRateLimited?: boolean;
   backendUnavailable?: boolean;
 }> {
   try {
@@ -340,22 +599,27 @@ export async function activatePlanOnServer(tierId: string): Promise<{
       cache: 'no-store',
       body: JSON.stringify({ tierId })
     });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      return { ok: false, status: res.status, backendUnavailable: true };
-    }
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      user?: ManagedUser;
+      closeReturnAmount?: number;
+      spinsAwarded?: number;
+      dailyProgress?: UserDailyProgressPayload;
+      error?: string;
+    }>(res, 'Plan activation failed');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      status: res.status,
-      user: data?.user,
-      closeReturnAmount: data?.closeReturnAmount,
-      spinsAwarded: data?.spinsAwarded,
-      dailyProgress: data?.dailyProgress,
-      error: data?.error
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      user: parsed.data?.user,
+      closeReturnAmount: parsed.data?.closeReturnAmount,
+      spinsAwarded: parsed.data?.spinsAwarded,
+      dailyProgress: parsed.data?.dailyProgress,
+      error: parsed.error,
+      isRateLimited: parsed.isRateLimited,
+      backendUnavailable: parsed.backendUnavailable
     };
   } catch {
-    return { ok: false, backendUnavailable: true };
+    return { ok: false, backendUnavailable: true, error: 'Network error activating plan.' };
   }
 }
 
@@ -369,6 +633,7 @@ export async function completeTaskOnServer(payload: {
   user?: ManagedUser;
   dailyProgress?: UserDailyProgressPayload;
   error?: string;
+  isRateLimited?: boolean;
   backendUnavailable?: boolean;
 }> {
   try {
@@ -379,21 +644,26 @@ export async function completeTaskOnServer(payload: {
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      return { ok: false, status: res.status, backendUnavailable: true };
-    }
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      credited?: number;
+      reward?: number;
+      user?: ManagedUser;
+      dailyProgress?: UserDailyProgressPayload;
+      error?: string;
+    }>(res, 'Task completion failed');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      status: res.status,
-      credited: data?.credited ?? data?.reward,
-      user: data?.user,
-      dailyProgress: data?.dailyProgress,
-      error: data?.error
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      credited: parsed.data?.credited ?? parsed.data?.reward,
+      user: parsed.data?.user,
+      dailyProgress: parsed.data?.dailyProgress,
+      error: parsed.error,
+      isRateLimited: parsed.isRateLimited,
+      backendUnavailable: parsed.backendUnavailable
     };
   } catch {
-    return { ok: false, backendUnavailable: true };
+    return { ok: false, backendUnavailable: true, error: 'Network error completing task.' };
   }
 }
 
@@ -403,6 +673,7 @@ export async function spinWheelOnServer(requestedPrize?: number): Promise<{
   bonus?: number;
   user?: ManagedUser;
   error?: string;
+  isRateLimited?: boolean;
   backendUnavailable?: boolean;
 }> {
   try {
@@ -413,36 +684,56 @@ export async function spinWheelOnServer(requestedPrize?: number): Promise<{
       cache: 'no-store',
       body: JSON.stringify({ requestedPrize })
     });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      return { ok: false, status: res.status, backendUnavailable: true };
-    }
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      bonus?: number;
+      user?: ManagedUser;
+      error?: string;
+    }>(res, 'Spin failed');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      status: res.status,
-      bonus: data?.bonus,
-      user: data?.user,
-      error: data?.error
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      bonus: parsed.data?.bonus,
+      user: parsed.data?.user,
+      error: parsed.error,
+      isRateLimited: parsed.isRateLimited,
+      backendUnavailable: parsed.backendUnavailable
     };
   } catch {
-    return { ok: false, backendUnavailable: true };
+    return { ok: false, backendUnavailable: true, error: 'Network error during spin.' };
   }
 }
 
 export async function fetchPublicSiteControls(): Promise<{
   ok: boolean;
   controls?: PublicSiteControlsPayload | null;
+  fromCache?: boolean;
+  isRateLimited?: boolean;
 }> {
   try {
     const res = await fetch('/api/site/controls', {
       credentials: 'include',
       cache: 'default'
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) return { ok: false };
-    return { ok: true, controls: data.controls || null };
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      controls?: PublicSiteControlsPayload | null;
+    }>(res, 'Could not load site controls');
+    if (parsed.ok && parsed.data?.ok) {
+      const controls = parsed.data.controls || null;
+      writePublicFeedCache({ controls });
+      return { ok: true, controls };
+    }
+    const cached = readPublicFeedCache();
+    if (cached.controls) {
+      return { ok: true, controls: cached.controls, fromCache: true, isRateLimited: parsed.isRateLimited };
+    }
+    return { ok: false, isRateLimited: parsed.isRateLimited };
   } catch {
+    const cached = readPublicFeedCache();
+    if (cached.controls) {
+      return { ok: true, controls: cached.controls, fromCache: true };
+    }
     return { ok: false };
   }
 }
@@ -450,7 +741,13 @@ export async function fetchPublicSiteControls(): Promise<{
 export async function saveAdminSiteControls(
   adminToken: string | null,
   controls: Partial<PublicSiteControlsPayload>
-): Promise<{ ok: boolean; status?: number; controls?: PublicSiteControlsPayload; error?: string }> {
+): Promise<{
+  ok: boolean;
+  status?: number;
+  controls?: PublicSiteControlsPayload;
+  error?: string;
+  isRateLimited?: boolean;
+}> {
   if (!adminToken) return { ok: false, status: 401, error: 'Unlock Server Admin first to sync across all phones.' };
   try {
     const res = await fetch('/api/admin/site/controls', {
@@ -460,43 +757,56 @@ export async function saveAdminSiteControls(
       cache: 'no-store',
       body: JSON.stringify(controls)
     });
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      controls?: PublicSiteControlsPayload;
+      error?: string;
+    }>(res, 'Could not save site controls');
+    if (parsed.ok && parsed.data?.controls) {
+      writePublicFeedCache({ controls: parsed.data.controls });
+    }
     return {
-      ok: Boolean(res.ok && data?.ok),
-      status: res.status,
-      controls: data?.controls,
-      error: data?.error
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      controls: parsed.data?.controls,
+      error: parsed.error,
+      isRateLimited: parsed.isRateLimited
     };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }
 }
 
-export interface ServerAppContentPayload {
-  gateways?: Record<string, unknown>[];
-  tiers?: Record<string, unknown>[];
-  ranchTasks?: Record<string, unknown>[];
-  cashCodes?: Record<string, unknown>[];
-  moderatorApplications?: Record<string, unknown>[];
-  managementRanks?: Record<string, unknown>[];
-  planUpgradeReturns?: Record<string, unknown>[];
-  publicCms?: Record<string, unknown>;
-  updatedAtMs?: number;
-}
-
 export async function fetchPublicAppContent(): Promise<{
   ok: boolean;
   content?: ServerAppContentPayload | null;
+  fromCache?: boolean;
+  isRateLimited?: boolean;
 }> {
   try {
     const res = await fetch('/api/app/content', {
       credentials: 'include',
       cache: 'default'
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) return { ok: false };
-    return { ok: true, content: data.content || null };
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      content?: ServerAppContentPayload | null;
+    }>(res, 'Could not load app content');
+    if (parsed.ok && parsed.data?.ok) {
+      const content = parsed.data.content || null;
+      writePublicFeedCache({ content });
+      return { ok: true, content };
+    }
+    const cached = readPublicFeedCache();
+    if (cached.content) {
+      return { ok: true, content: cached.content, fromCache: true, isRateLimited: parsed.isRateLimited };
+    }
+    return { ok: false, isRateLimited: parsed.isRateLimited };
   } catch {
+    const cached = readPublicFeedCache();
+    if (cached.content) {
+      return { ok: true, content: cached.content, fromCache: true };
+    }
     return { ok: false };
   }
 }
@@ -504,6 +814,7 @@ export async function fetchPublicAppContent(): Promise<{
 export async function fetchAdminAppContent(adminToken: string | null): Promise<{
   ok: boolean;
   content?: ServerAppContentPayload | null;
+  isRateLimited?: boolean;
 }> {
   if (!adminToken) return { ok: false };
   try {
@@ -512,9 +823,14 @@ export async function fetchAdminAppContent(adminToken: string | null): Promise<{
       credentials: 'include',
       cache: 'no-store'
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) return { ok: false };
-    return { ok: true, content: data.content || null };
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      content?: ServerAppContentPayload | null;
+    }>(res, 'Could not load admin content');
+    if (!parsed.ok || !parsed.data?.ok) {
+      return { ok: false, isRateLimited: parsed.isRateLimited };
+    }
+    return { ok: true, content: parsed.data.content || null };
   } catch {
     return { ok: false };
   }
@@ -523,7 +839,13 @@ export async function fetchAdminAppContent(adminToken: string | null): Promise<{
 export async function saveAdminAppContent(
   adminToken: string | null,
   payload: ServerAppContentPayload
-): Promise<{ ok: boolean; status?: number; updatedAtMs?: number; error?: string }> {
+): Promise<{
+  ok: boolean;
+  status?: number;
+  updatedAtMs?: number;
+  error?: string;
+  isRateLimited?: boolean;
+}> {
   if (!adminToken) return { ok: false, status: 401, error: 'Unlock Server Admin first.' };
   try {
     const res = await fetch('/api/admin/app/content', {
@@ -533,12 +855,17 @@ export async function saveAdminAppContent(
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      updatedAtMs?: number;
+      error?: string;
+    }>(res, 'Could not save app content');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      status: res.status,
-      updatedAtMs: data?.updatedAtMs,
-      error: data?.error
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      updatedAtMs: parsed.data?.updatedAtMs,
+      error: parsed.error,
+      isRateLimited: parsed.isRateLimited
     };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
@@ -553,9 +880,12 @@ export async function redeemCashCodeOnServer(code: string): Promise<{
   totalEarnings?: number;
   error?: string;
   status?: number;
+  isRateLimited?: boolean;
   backendUnavailable?: boolean;
 }> {
-  if (!getStoredUserSessionToken()) return { ok: false, status: 401, error: 'Please sign in on the live Cloud SQL server first.' };
+  if (!getStoredUserSessionToken()) {
+    return { ok: false, status: 401, error: 'Please sign in on the live server first.' };
+  }
   try {
     const res = await fetch('/api/cash-codes/redeem', {
       method: 'POST',
@@ -564,24 +894,24 @@ export async function redeemCashCodeOnServer(code: string): Promise<{
       cache: 'no-store',
       body: JSON.stringify({ code })
     });
-    const ct = res.headers.get('content-type') || '';
-    if (!ct.includes('application/json') || res.status === 502 || res.status === 503 || res.status === 504) {
-      return {
-        ok: false,
-        status: res.status,
-        backendUnavailable: true,
-        error: 'Cloud SQL server is unreachable from this link. Open the live website URL.'
-      };
-    }
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      code?: string;
+      bonus?: number;
+      walletBalance?: number;
+      totalEarnings?: number;
+      error?: string;
+    }>(res, 'Could not redeem Cash Code');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      code: data?.code,
-      bonus: data?.bonus,
-      walletBalance: data?.walletBalance,
-      totalEarnings: data?.totalEarnings,
-      error: data?.error,
-      status: res.status
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      code: parsed.data?.code,
+      bonus: parsed.data?.bonus,
+      walletBalance: parsed.data?.walletBalance,
+      totalEarnings: parsed.data?.totalEarnings,
+      error: parsed.error,
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      backendUnavailable: parsed.backendUnavailable
     };
   } catch {
     return { ok: false, backendUnavailable: true, error: 'Network error redeeming Cash Code.' };
@@ -595,9 +925,15 @@ export async function submitModeratorAppOnServer(payload: {
   targetRankTitle: string;
   experienceNote: string;
   appliedAt: string;
-}): Promise<{ ok: boolean; error?: string; status?: number; backendUnavailable?: boolean }> {
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  status?: number;
+  isRateLimited?: boolean;
+  backendUnavailable?: boolean;
+}> {
   if (!getStoredUserSessionToken()) {
-    return { ok: false, status: 401, error: 'Please sign in on the live Cloud SQL server first.' };
+    return { ok: false, status: 401, error: 'Please sign in on the live server first.' };
   }
   try {
     const res = await fetch('/api/moderator/apply', {
@@ -607,45 +943,71 @@ export async function submitModeratorAppOnServer(payload: {
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
-    const ct = res.headers.get('content-type') || '';
-    if (!ct.includes('application/json') || res.status === 502 || res.status === 503 || res.status === 504) {
-      return {
-        ok: false,
-        status: res.status,
-        backendUnavailable: true,
-        error: 'Cloud SQL server is unreachable from this link. Open the live website URL.'
-      };
-    }
-    const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), error: data?.error, status: res.status };
+    const parsed = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      res,
+      'Could not submit application'
+    );
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      error: parsed.error,
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      backendUnavailable: parsed.backendUnavailable
+    };
   } catch {
     return { ok: false, backendUnavailable: true, error: 'Network error submitting application.' };
   }
 }
 
-export async function fetchAdminUsersFromServer(adminToken: string | null): Promise<{
+export async function fetchAdminUsersFromServer(
+  adminToken: string | null,
+  options?: { limit?: number; offset?: number }
+): Promise<{
   ok: boolean;
   users?: ManagedUser[];
   summary?: ServerUserSummary;
   requests?: DepositWithdrawRequest[];
+  pagination?: ServerPaginationMeta;
   status?: number;
+  isRateLimited?: boolean;
   error?: string;
 }> {
   try {
-    const res = await fetch('/api/admin/users', {
+    const params = new URLSearchParams();
+    if (typeof options?.limit === 'number' && options.limit > 0) {
+      params.set('limit', String(Math.floor(options.limit)));
+    }
+    if (typeof options?.offset === 'number' && options.offset >= 0) {
+      params.set('offset', String(Math.floor(options.offset)));
+    }
+    const qs = params.toString();
+    const res = await fetch(`/api/admin/users${qs ? `?${qs}` : ''}`, {
       headers: buildAdminHeaders(adminToken),
       credentials: 'include',
       cache: 'no-store'
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) {
-      return { ok: false, status: res.status, error: data?.error || 'Admin authorization required.' };
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      users?: ManagedUser[];
+      summary?: ServerUserSummary;
+      requests?: DepositWithdrawRequest[];
+      pagination?: ServerPaginationMeta;
+      error?: string;
+    }>(res, 'Admin authorization required');
+    if (!parsed.ok || !parsed.data?.ok) {
+      return {
+        ok: false,
+        status: parsed.status,
+        isRateLimited: parsed.isRateLimited,
+        error: parsed.error || 'Admin authorization required.'
+      };
     }
     return {
       ok: true,
-      users: Array.isArray(data.users) ? data.users : [],
-      summary: data.summary,
-      requests: Array.isArray(data.requests) ? data.requests : []
+      users: Array.isArray(parsed.data.users) ? parsed.data.users : [],
+      summary: parsed.data.summary,
+      requests: Array.isArray(parsed.data.requests) ? parsed.data.requests : [],
+      pagination: parsed.data.pagination
     };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
@@ -673,6 +1035,7 @@ export async function importAdminUsersToServer(
   requestsImported?: number;
   messagesImported?: number;
   totalUsers?: number;
+  isRateLimited?: boolean;
   error?: string;
 }> {
   try {
@@ -700,21 +1063,31 @@ export async function importAdminUsersToServer(
         credentials: 'include',
         body: JSON.stringify({ users: uSlice, requests: rSlice, supportMessages: mSlice })
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) {
+      const parsed = await safeFetchJson<{
+        ok?: boolean;
+        imported?: number;
+        requestsImported?: number;
+        messagesImported?: number;
+        totalUsers?: number;
+        error?: string;
+      }>(res, 'Import failed');
+      if (!parsed.ok || !parsed.data?.ok) {
         return {
           ok: false,
           imported: totalImported,
           requestsImported: totalReqsImported,
           messagesImported: totalMsgsImported,
           totalUsers: latestTotalUsers,
-          error: data?.error || `Import failed (HTTP ${res.status}).`
+          isRateLimited: parsed.isRateLimited,
+          error: parsed.error || `Import failed (HTTP ${parsed.status}).`
         };
       }
-      totalImported += Number(data?.imported) || 0;
-      totalReqsImported += Number(data?.requestsImported) || 0;
-      totalMsgsImported += Number(data?.messagesImported) || 0;
-      if (typeof data?.totalUsers === 'number') latestTotalUsers = data.totalUsers;
+      totalImported += Number(parsed.data?.imported) || 0;
+      totalReqsImported += Number(parsed.data?.requestsImported) || 0;
+      totalMsgsImported += Number(parsed.data?.messagesImported) || 0;
+      if (typeof parsed.data?.totalUsers === 'number') {
+        latestTotalUsers = parsed.data.totalUsers;
+      }
     }
 
     return {
@@ -733,7 +1106,7 @@ export async function patchAdminUserOnServer(
   adminToken: string | null,
   userId: string,
   patch: Partial<ManagedUser> & { newPassword?: string; clearLegacySnapshot?: boolean }
-): Promise<{ ok: boolean; user?: ManagedUser; error?: string }> {
+): Promise<{ ok: boolean; user?: ManagedUser; status?: number; isRateLimited?: boolean; error?: string }> {
   try {
     const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
       method: 'PATCH',
@@ -741,8 +1114,18 @@ export async function patchAdminUserOnServer(
       credentials: 'include',
       body: JSON.stringify(patch)
     });
-    const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), user: data?.user, error: data?.error };
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      user?: ManagedUser;
+      error?: string;
+    }>(res, 'Could not update member');
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      user: parsed.data?.user,
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      error: parsed.error
+    };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }
@@ -751,15 +1134,23 @@ export async function patchAdminUserOnServer(
 export async function deleteAdminUserOnServer(
   adminToken: string | null,
   userId: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; status?: number; isRateLimited?: boolean; error?: string }> {
   try {
     const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
       method: 'DELETE',
       headers: buildAdminHeaders(adminToken),
       credentials: 'include'
     });
-    const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), error: data?.error };
+    const parsed = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      res,
+      'Could not delete member'
+    );
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      error: parsed.error
+    };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }
@@ -768,15 +1159,23 @@ export async function deleteAdminUserOnServer(
 export async function deleteAdminRequestOnServer(
   adminToken: string | null,
   reqId: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; status?: number; isRateLimited?: boolean; error?: string }> {
   try {
     const res = await fetch(`/api/admin/requests/${encodeURIComponent(reqId)}`, {
       method: 'DELETE',
       headers: buildAdminHeaders(adminToken),
       credentials: 'include'
     });
-    const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), error: data?.error };
+    const parsed = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      res,
+      'Could not delete request'
+    );
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      error: parsed.error
+    };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }
@@ -798,48 +1197,45 @@ export async function fetchServerHealthStatus(): Promise<{
       cache: 'no-store'
     });
     const ct = res.headers.get('content-type') || '';
-    if (!ct.includes('application/json')) {
-      const snippet = (await res.text().catch(() => '')).slice(0, 4000).toLowerCase();
-      const isCfRateLimit = snippet.includes('error 1027') || snippet.includes('temporarily rate limited');
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      sqlConfigured?: boolean;
+      sqlHydrated?: boolean;
+      usersCount?: number;
+      requestsCount?: number;
+      error?: string;
+    }>(res, 'Server health check failed');
+    if (!parsed.ok || !parsed.data?.ok) {
       return {
         reachable: false,
-        sqlConfigured: false,
-        sqlHydrated: false,
-        usersCount: 0,
-        requestsCount: 0,
-        httpStatus: isCfRateLimit ? 429 : res.status,
+        sqlConfigured: Boolean(parsed.data?.sqlConfigured),
+        sqlHydrated: Boolean(parsed.data?.sqlHydrated),
+        usersCount: Number(parsed.data?.usersCount) || 0,
+        requestsCount: Number(parsed.data?.requestsCount) || 0,
+        httpStatus: parsed.status,
         contentType: ct,
-        serverError: isCfRateLimit
-          ? 'Cloudflare Free Plan daily request limit reached (Error 1027). Wait until midnight UTC (6:00 AM BD / 8:00 AM MY) or upgrade Workers Paid ($5/mo).'
-          : undefined
-      };
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) {
-      return {
-        reachable: false,
-        sqlConfigured: Boolean(data?.sqlConfigured),
-        sqlHydrated: Boolean(data?.sqlHydrated),
-        usersCount: Number(data?.usersCount) || 0,
-        requestsCount: Number(data?.requestsCount) || 0,
-        httpStatus: res.status,
-        contentType: ct,
-        serverError: typeof data?.error === 'string' ? data.error : undefined
+        serverError: parsed.error
       };
     }
     return {
       reachable: true,
-      sqlConfigured: Boolean(data?.sqlConfigured),
-      sqlHydrated: Boolean(data?.sqlHydrated),
-      usersCount: Number(data?.usersCount) || 0,
-      requestsCount: Number(data?.requestsCount) || 0,
-      httpStatus: res.status,
+      sqlConfigured: Boolean(parsed.data?.sqlConfigured),
+      sqlHydrated: Boolean(parsed.data?.sqlHydrated),
+      usersCount: Number(parsed.data?.usersCount) || 0,
+      requestsCount: Number(parsed.data?.requestsCount) || 0,
+      httpStatus: parsed.status,
       contentType: ct
     };
   };
   try {
     const first = await attempt();
-    if (first.reachable || first.httpStatus === 429 || first.httpStatus === 401 || first.httpStatus === 403 || first.serverError) {
+    if (
+      first.reachable ||
+      first.httpStatus === 429 ||
+      first.httpStatus === 401 ||
+      first.httpStatus === 403 ||
+      first.serverError
+    ) {
       return first;
     }
   } catch {
@@ -849,7 +1245,13 @@ export async function fetchServerHealthStatus(): Promise<{
   try {
     return await attempt();
   } catch {
-    return { reachable: false, sqlConfigured: false, sqlHydrated: false, usersCount: 0, requestsCount: 0 };
+    return {
+      reachable: false,
+      sqlConfigured: false,
+      sqlHydrated: false,
+      usersCount: 0,
+      requestsCount: 0
+    };
   }
 }
 
@@ -876,6 +1278,7 @@ export interface FullServerBackupPayload {
 export async function exportFullServerBackup(adminToken: string | null): Promise<{
   ok: boolean;
   backup?: FullServerBackupPayload;
+  isRateLimited?: boolean;
   error?: string;
 }> {
   if (!adminToken) {
@@ -887,26 +1290,48 @@ export async function exportFullServerBackup(adminToken: string | null): Promise
       credentials: 'include',
       cache: 'no-store'
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) {
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      version?: number;
+      exportedAt?: string;
+      containsPasswordHashes?: boolean;
+      counts?: FullServerBackupPayload['counts'];
+      users?: Array<Record<string, unknown>>;
+      requests?: Array<Record<string, unknown>>;
+      orders?: Array<Record<string, unknown>>;
+      supportMessages?: Array<Record<string, unknown>>;
+      appContent?: Record<string, unknown> | null;
+      siteControls?: Record<string, unknown> | null;
+      error?: string;
+    }>(res, 'Backup export failed');
+    if (!parsed.ok || !parsed.data?.ok) {
       return {
         ok: false,
-        error: typeof data?.error === 'string' ? data.error : `Backup export failed (HTTP ${res.status}).`
+        isRateLimited: parsed.isRateLimited,
+        error: parsed.error || `Backup export failed (HTTP ${parsed.status}).`
       };
     }
     return {
       ok: true,
       backup: {
-        version: Number(data.version) || 2,
-        exportedAt: String(data.exportedAt || new Date().toISOString()),
-        containsPasswordHashes: Boolean(data.containsPasswordHashes),
-        counts: data.counts,
-        users: Array.isArray(data.users) ? data.users : [],
-        requests: Array.isArray(data.requests) ? data.requests : [],
-        orders: Array.isArray(data.orders) ? data.orders : [],
-        supportMessages: Array.isArray(data.supportMessages) ? data.supportMessages : [],
-        appContent: data.appContent && typeof data.appContent === 'object' ? data.appContent : null,
-        siteControls: data.siteControls && typeof data.siteControls === 'object' ? data.siteControls : null
+        version: Number(parsed.data.version) || 2,
+        exportedAt: String(parsed.data.exportedAt || new Date().toISOString()),
+        containsPasswordHashes: Boolean(parsed.data.containsPasswordHashes),
+        counts: parsed.data.counts,
+        users: Array.isArray(parsed.data.users) ? parsed.data.users : [],
+        requests: Array.isArray(parsed.data.requests) ? parsed.data.requests : [],
+        orders: Array.isArray(parsed.data.orders) ? parsed.data.orders : [],
+        supportMessages: Array.isArray(parsed.data.supportMessages)
+          ? parsed.data.supportMessages
+          : [],
+        appContent:
+          parsed.data.appContent && typeof parsed.data.appContent === 'object'
+            ? parsed.data.appContent
+            : null,
+        siteControls:
+          parsed.data.siteControls && typeof parsed.data.siteControls === 'object'
+            ? parsed.data.siteControls
+            : null
       }
     };
   } catch {
@@ -935,6 +1360,7 @@ export async function restoreFullServerBackup(
     siteControls: boolean;
   };
   totalUsers?: number;
+  isRateLimited?: boolean;
   error?: string;
 }> {
   if (!adminToken) {
@@ -948,23 +1374,38 @@ export async function restoreFullServerBackup(
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) {
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      restored?: {
+        users: number;
+        requests: number;
+        orders: number;
+        supportMessages: number;
+        appContent: boolean;
+        siteControls: boolean;
+      };
+      totalUsers?: number;
+      error?: string;
+    }>(res, 'Restore failed');
+    if (!parsed.ok || !parsed.data?.ok) {
       return {
         ok: false,
-        error: typeof data?.error === 'string' ? data.error : `Restore failed (HTTP ${res.status}).`
+        isRateLimited: parsed.isRateLimited,
+        error: parsed.error || `Restore failed (HTTP ${parsed.status}).`
       };
     }
     return {
       ok: true,
-      restored: data.restored,
-      totalUsers: typeof data.totalUsers === 'number' ? data.totalUsers : undefined
+      restored: parsed.data.restored,
+      totalUsers:
+        typeof parsed.data.totalUsers === 'number'
+          ? parsed.data.totalUsers
+          : undefined
     };
   } catch {
     return { ok: false, error: 'Server unreachable while restoring full backup.' };
   }
 }
-
 
 export async function resolveAdminRequestOnServer(
   adminToken: string | null,
@@ -975,23 +1416,33 @@ export async function resolveAdminRequestOnServer(
   request?: DepositWithdrawRequest;
   user?: ManagedUser;
   status?: number;
+  isRateLimited?: boolean;
   error?: string;
 }> {
   try {
-    const res = await fetch(`/api/admin/requests/${encodeURIComponent(reqId)}/resolve`, {
-      method: 'POST',
-      headers: buildAdminHeaders(adminToken),
-      credentials: 'include',
-      cache: 'no-store',
-      body: JSON.stringify({ status })
-    });
-    const data = await res.json().catch(() => ({}));
+    const res = await fetch(
+      `/api/admin/requests/${encodeURIComponent(reqId)}/resolve`,
+      {
+        method: 'POST',
+        headers: buildAdminHeaders(adminToken),
+        credentials: 'include',
+        cache: 'no-store',
+        body: JSON.stringify({ status })
+      }
+    );
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      request?: DepositWithdrawRequest;
+      user?: ManagedUser;
+      error?: string;
+    }>(res, 'Could not resolve request');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      request: data?.request,
-      user: data?.user,
-      status: res.status,
-      error: data?.error
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      request: parsed.data?.request,
+      user: parsed.data?.user,
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      error: parsed.error
     };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
@@ -1013,6 +1464,7 @@ export interface ServerSupportChatMessage {
 export async function fetchUserSupportMessagesFromServer(): Promise<{
   ok: boolean;
   messages?: ServerSupportChatMessage[];
+  isRateLimited?: boolean;
 }> {
   if (!getStoredUserSessionToken()) return { ok: false };
   try {
@@ -1021,22 +1473,26 @@ export async function fetchUserSupportMessagesFromServer(): Promise<{
       credentials: 'include',
       cache: 'no-store'
     });
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      messages?: ServerSupportChatMessage[];
+    }>(res, 'Could not load messages');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      messages: Array.isArray(data?.messages) ? data.messages : []
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      messages: Array.isArray(parsed.data?.messages) ? parsed.data.messages : [],
+      isRateLimited: parsed.isRateLimited
     };
   } catch {
     return { ok: false };
   }
 }
 
-export async function sendUserSupportMessageToServer(payload: {
+export async function sendUserSupportMessageToServerDetailed(payload: {
   id: string;
   text: string;
   timestamp: string;
-}): Promise<boolean> {
-  if (!getStoredUserSessionToken()) return false;
+}): Promise<{ ok: boolean; status?: number; isRateLimited?: boolean; error?: string }> {
+  if (!getStoredUserSessionToken()) return { ok: false, status: 401, error: 'Not signed in.' };
   try {
     const res = await fetch('/api/support/messages', {
       method: 'POST',
@@ -1045,10 +1501,28 @@ export async function sendUserSupportMessageToServer(payload: {
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
-    return res.ok;
+    const parsed = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      res,
+      'Message send failed'
+    );
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      error: parsed.error
+    };
   } catch {
-    return false;
+    return { ok: false, error: 'Network unreachable.' };
   }
+}
+
+export async function sendUserSupportMessageToServer(payload: {
+  id: string;
+  text: string;
+  timestamp: string;
+}): Promise<boolean> {
+  const res = await sendUserSupportMessageToServerDetailed(payload);
+  return res.ok;
 }
 
 export async function markUserSupportReadOnServer(): Promise<void> {
@@ -1067,7 +1541,7 @@ export async function markUserSupportReadOnServer(): Promise<void> {
 
 export async function fetchAdminSupportMessagesFromServer(
   adminToken: string | null
-): Promise<{ ok: boolean; messages?: ServerSupportChatMessage[] }> {
+): Promise<{ ok: boolean; messages?: ServerSupportChatMessage[]; isRateLimited?: boolean }> {
   if (!adminToken) return { ok: false };
   try {
     const res = await fetch('/api/admin/support/messages', {
@@ -1075,13 +1549,51 @@ export async function fetchAdminSupportMessagesFromServer(
       credentials: 'include',
       cache: 'no-store'
     });
-    const data = await res.json().catch(() => ({}));
+    const parsed = await safeFetchJson<{
+      ok?: boolean;
+      messages?: ServerSupportChatMessage[];
+    }>(res, 'Could not load support chats');
     return {
-      ok: Boolean(res.ok && data?.ok),
-      messages: Array.isArray(data?.messages) ? data.messages : []
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      messages: Array.isArray(parsed.data?.messages) ? parsed.data.messages : [],
+      isRateLimited: parsed.isRateLimited
     };
   } catch {
     return { ok: false };
+  }
+}
+
+export async function sendAdminSupportMessageToServerDetailed(
+  adminToken: string | null,
+  payload: {
+    id: string;
+    userId: string;
+    text: string;
+    timestamp: string;
+    isChatInvite?: boolean;
+  }
+): Promise<{ ok: boolean; status?: number; isRateLimited?: boolean; error?: string }> {
+  if (!adminToken) return { ok: false, status: 401, error: 'Unlock Server Admin first.' };
+  try {
+    const res = await fetch('/api/admin/support/messages', {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken),
+      credentials: 'include',
+      cache: 'no-store',
+      body: JSON.stringify(payload)
+    });
+    const parsed = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      res,
+      'Could not send reply'
+    );
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      error: parsed.error
+    };
+  } catch {
+    return { ok: false, error: 'Network unreachable.' };
   }
 }
 
@@ -1095,19 +1607,8 @@ export async function sendAdminSupportMessageToServer(
     isChatInvite?: boolean;
   }
 ): Promise<boolean> {
-  if (!adminToken) return false;
-  try {
-    const res = await fetch('/api/admin/support/messages', {
-      method: 'POST',
-      headers: buildAdminHeaders(adminToken),
-      credentials: 'include',
-      cache: 'no-store',
-      body: JSON.stringify(payload)
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
+  const res = await sendAdminSupportMessageToServerDetailed(adminToken, payload);
+  return res.ok;
 }
 
 export async function markAdminSupportReadOnServer(
@@ -1148,7 +1649,7 @@ export async function clearAdminSupportChatOnServer(
 export async function resetAdminUserDailyOnServer(
   adminToken: string | null,
   userId: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; status?: number; isRateLimited?: boolean; error?: string }> {
   if (!adminToken) return { ok: false, error: 'Unlock Server Admin first.' };
   try {
     const res = await fetch(
@@ -1160,8 +1661,16 @@ export async function resetAdminUserDailyOnServer(
         cache: 'no-store'
       }
     );
-    const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(res.ok && data?.ok), error: data?.error };
+    const parsed = await safeFetchJson<{ ok?: boolean; error?: string }>(
+      res,
+      'Could not reset daily progress'
+    );
+    return {
+      ok: Boolean(parsed.ok && parsed.data?.ok),
+      status: parsed.status,
+      isRateLimited: parsed.isRateLimited,
+      error: parsed.error
+    };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }

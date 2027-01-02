@@ -24,6 +24,9 @@
       window.addEventListener('beforeinstallprompt', function (e) {
         e.preventDefault();
         window.__rgfDeferredPwaPrompt = e;
+        try {
+          window.dispatchEvent(new Event('rgf-pwa-prompt-ready'));
+        } catch (err) {}
       });
     </script>
   </head>

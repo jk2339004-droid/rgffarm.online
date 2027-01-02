@@ -1,4 +1,5 @@
 import { GatewayProvider, ManagedUser } from '../types/rgf';
+import { markGlobalRateLimited } from './syncQueue';
 
 export type ServerOrderStatus =
   | 'created'
@@ -44,6 +45,73 @@ export interface MerchantAdminStatus {
   provider: string;
 }
 
+interface SafeMerchantResponse {
+  ok: boolean;
+  status?: number;
+  code?: string;
+  isRateLimited?: boolean;
+  backendUnavailable?: boolean;
+  error?: string;
+  [k: string]: unknown;
+}
+
+async function safeApiJson(res: Response): Promise<SafeMerchantResponse> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    const snippet = (await res.text().catch(() => '')).slice(0, 4000).toLowerCase();
+    const isCfRateLimit =
+      res.status === 429 ||
+      snippet.includes('error 1027') ||
+      snippet.includes('temporarily rate limited') ||
+      snippet.includes('exceeded') && snippet.includes('limit');
+    if (isCfRateLimit) {
+      const msg =
+        'Cloudflare daily limit reached (Error 1027). Please retry after reset or upgrade Workers Paid.';
+      markGlobalRateLimited(60_000, msg);
+      return {
+        ok: false,
+        status: 429,
+        code: 'CF_RATE_LIMITED',
+        isRateLimited: true,
+        backendUnavailable: true,
+        error: msg
+      };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      backendUnavailable: true,
+      error:
+        'Backend API unavailable on this link. Please open the live website URL.'
+    };
+  }
+  try {
+    const data = (await res.json()) as SafeMerchantResponse;
+    const isLimit = res.status === 429 || data?.code === 'D1_LIMIT_EXCEEDED' || data?.code === 'CF_RATE_LIMITED';
+    if (isLimit) {
+      const msg =
+        typeof data?.error === 'string' && data.error.trim()
+          ? data.error
+          : 'Cloudflare D1 daily read limit reached (429). Please wait or retry shortly.';
+      markGlobalRateLimited(60_000, msg);
+      return {
+        ...data,
+        ok: false,
+        status: 429,
+        isRateLimited: true,
+        error: msg
+      };
+    }
+    return {
+      ...data,
+      ok: Boolean(res.ok && data?.ok),
+      status: res.status
+    };
+  } catch {
+    return { ok: false, status: res.status, error: 'Invalid server response. Please retry.' };
+  }
+}
+
 export async function createServerMerchantOrder(payload: {
   orderId: string;
   userId: string;
@@ -54,14 +122,20 @@ export async function createServerMerchantOrder(payload: {
   accountName: string;
   accountNumber: string;
   ttlSeconds: number;
-}): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string }> {
+}): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string; isRateLimited?: boolean; status?: number }> {
   try {
     const res = await fetch('/api/payments/orders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    return await res.json();
+    return (await safeApiJson(res)) as {
+      ok: boolean;
+      order?: ServerMerchantOrder;
+      error?: string;
+      isRateLimited?: boolean;
+      status?: number;
+    };
   } catch {
     return { ok: false, error: 'Merchant server unreachable.' };
   }
@@ -69,10 +143,18 @@ export async function createServerMerchantOrder(payload: {
 
 export async function fetchServerOrder(
   orderId: string
-): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string }> {
+): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string; isRateLimited?: boolean; status?: number }> {
   try {
-    const res = await fetch(`/api/payments/orders/${encodeURIComponent(orderId)}`);
-    return await res.json();
+    const res = await fetch(`/api/payments/orders/${encodeURIComponent(orderId)}`, {
+      cache: 'no-store'
+    });
+    return (await safeApiJson(res)) as {
+      ok: boolean;
+      order?: ServerMerchantOrder;
+      error?: string;
+      isRateLimited?: boolean;
+      status?: number;
+    };
   } catch {
     return { ok: false, error: 'Could not reach merchant server.' };
   }
@@ -87,6 +169,7 @@ export async function claimServerOrderPaid(
   order?: ServerMerchantOrder;
   error?: string;
   backendUnavailable?: boolean;
+  isRateLimited?: boolean;
 }> {
   try {
     const res = await fetch(`/api/payments/orders/${encodeURIComponent(orderId)}/claim`, {
@@ -94,39 +177,31 @@ export async function claimServerOrderPaid(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (!ct.includes('application/json')) {
-      return {
-        ok: false,
-        status: res.status,
-        backendUnavailable: true,
-        error: 'Cloud SQL server is unreachable on this link.',
-      };
-    }
-    const data = await res.json().catch(() => ({}));
-    return {
-      ok: Boolean(res.ok && data?.ok),
-      status: res.status,
-      order: data?.order,
-      error: data?.error,
+    return (await safeApiJson(res)) as {
+      ok: boolean;
+      status?: number;
+      order?: ServerMerchantOrder;
+      error?: string;
+      backendUnavailable?: boolean;
+      isRateLimited?: boolean;
     };
   } catch {
     return {
       ok: false,
       backendUnavailable: true,
-      error: 'Could not reach Cloud SQL server to submit your deposit.',
+      error: 'Could not reach the server to submit your deposit. Please check your internet.',
     };
   }
 }
 
 export async function cancelServerOrder(
   orderId: string
-): Promise<{ ok: boolean; order?: ServerMerchantOrder }> {
+): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string }> {
   try {
     const res = await fetch(`/api/payments/orders/${encodeURIComponent(orderId)}/cancel`, {
       method: 'POST',
     });
-    return await res.json();
+    return (await safeApiJson(res)) as { ok: boolean; order?: ServerMerchantOrder; error?: string };
   } catch {
     return { ok: false };
   }
@@ -134,30 +209,14 @@ export async function cancelServerOrder(
 
 export async function ackServerOrderCredit(
   orderId: string
-): Promise<{ ok: boolean; order?: ServerMerchantOrder }> {
+): Promise<{ ok: boolean; order?: ServerMerchantOrder; error?: string }> {
   try {
     const res = await fetch(`/api/payments/orders/${encodeURIComponent(orderId)}/ack-credit`, {
       method: 'POST',
     });
-    return await res.json();
+    return (await safeApiJson(res)) as { ok: boolean; order?: ServerMerchantOrder; error?: string };
   } catch {
     return { ok: false };
-  }
-}
-
-async function safeApiJson(res: Response): Promise<{ ok: boolean; [k: string]: unknown }> {
-  const ct = (res.headers.get('content-type') || '').toLowerCase();
-  if (!ct.includes('application/json')) {
-    return {
-      ok: false,
-      error:
-        'Backend API unavailable on this link (received HTML instead of JSON). Open the live Development/Full-Stack URL to connect Cloud SQL.'
-    };
-  }
-  try {
-    return (await res.json()) as { ok: boolean; [k: string]: unknown };
-  } catch {
-    return { ok: false, error: 'Invalid server response. Please retry.' };
   }
 }
 
@@ -375,7 +434,7 @@ export async function rejectAdminServerOrder(
         headers,
       }
     );
-    return await res.json();
+    return (await safeApiJson(res)) as { ok: boolean; order?: ServerMerchantOrder; error?: string };
   } catch {
     return { ok: false, error: 'Server unreachable.' };
   }

@@ -1,6 +1,6 @@
 -- Cloudflare D1 Schema for RGF Royal Goat Farm
--- Matches the 5 core tables used by server.ts / Cloud SQL.
--- Note: functions/api/[[path]].ts also runs CREATE TABLE IF NOT EXISTS automatically on first request.
+-- Pure non-expression B-tree indexes so SQLite/D1 always uses index lookups (zero LOWER() full-table scans).
+-- All email/id normalization is performed in JavaScript before writing & querying.
 
 CREATE TABLE IF NOT EXISTS rgf_members (
   id TEXT PRIMARY KEY,
@@ -12,9 +12,8 @@ CREATE TABLE IF NOT EXISTS rgf_members (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rgf_members_email ON rgf_members (email);
-CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_id ON rgf_members (LOWER(id));
-CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_email ON rgf_members (LOWER(email));
 CREATE INDEX IF NOT EXISTS idx_rgf_members_phone ON rgf_members (phone);
+CREATE INDEX IF NOT EXISTS idx_rgf_members_updated_at ON rgf_members (updated_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS rgf_requests (
   id TEXT PRIMARY KEY,
@@ -27,9 +26,9 @@ CREATE TABLE IF NOT EXISTS rgf_requests (
   updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_rgf_requests_user_id ON rgf_requests (user_id);
-CREATE INDEX IF NOT EXISTS idx_rgf_requests_lower_user_id ON rgf_requests (LOWER(user_id));
+CREATE INDEX IF NOT EXISTS idx_rgf_requests_user_id ON rgf_requests (user_id, updated_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_rgf_requests_updated_at ON rgf_requests (updated_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS rgf_orders (
   order_id TEXT PRIMARY KEY,
@@ -41,9 +40,9 @@ CREATE TABLE IF NOT EXISTS rgf_orders (
   data TEXT NOT NULL DEFAULT '{}'
 );
 
-CREATE INDEX IF NOT EXISTS idx_rgf_orders_user_id ON rgf_orders (user_id);
-CREATE INDEX IF NOT EXISTS idx_rgf_orders_lower_user_id ON rgf_orders (LOWER(user_id));
+CREATE INDEX IF NOT EXISTS idx_rgf_orders_user_id ON rgf_orders (user_id, created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_rgf_orders_request_id ON rgf_orders (request_id);
+CREATE INDEX IF NOT EXISTS idx_rgf_orders_created_at ON rgf_orders (created_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS rgf_support_messages (
   id TEXT PRIMARY KEY,
@@ -55,8 +54,8 @@ CREATE TABLE IF NOT EXISTS rgf_support_messages (
   created_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_rgf_support_user_id ON rgf_support_messages (user_id);
-CREATE INDEX IF NOT EXISTS idx_rgf_support_lower_user_id ON rgf_support_messages (LOWER(user_id), created_at_ms ASC);
+CREATE INDEX IF NOT EXISTS idx_rgf_support_user_id ON rgf_support_messages (user_id, created_at_ms ASC);
+CREATE INDEX IF NOT EXISTS idx_rgf_support_created_at ON rgf_support_messages (created_at_ms ASC);
 
 CREATE TABLE IF NOT EXISTS rgf_app_store (
   key TEXT PRIMARY KEY,

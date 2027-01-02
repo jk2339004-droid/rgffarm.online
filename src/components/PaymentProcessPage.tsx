@@ -336,11 +336,10 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
     [onServerOrderPaid]
   );
 
-  // Create authoritative order on Express backend + subscribe to real-time SSE updates
+  // Create authoritative order on backend (visibility-aware polling checks status cleanly without SSE 404 storms)
   useEffect(() => {
     if (!selectedGateway || !orderId || !memberId) return;
     let cancelled = false;
-    let es: EventSource | null = null;
 
     const bootServerOrder = async () => {
       const created = await createServerMerchantOrder({
@@ -357,39 +356,16 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
 
       if (cancelled) return;
       if (created.ok && created.order) {
+        setServerLive(true);
         applyServerOrderState(created.order);
-        setLastCheckedLabel('Server live · Listening');
-
-        try {
-          es = new EventSource(`/api/payments/orders/${encodeURIComponent(orderId)}/stream`);
-          es.onopen = () => {
-            if (!cancelled) {
-              setServerLive(true);
-              setLastCheckedLabel('SSE live · Auto-tracking');
-            }
-          };
-          es.onmessage = (event) => {
-            if (cancelled) return;
-            try {
-              const payload = JSON.parse(event.data);
-              if (payload?.order) {
-                applyServerOrderState(payload.order as ServerMerchantOrder);
-              }
-            } catch {
-              // ignore malformed chunk
-            }
-          };
-          es.onerror = () => {
-            if (!cancelled) {
-              setServerLive(false);
-            }
-          };
-        } catch {
-          setServerLive(false);
-        }
+        setLastCheckedLabel('Server live · Auto-tracking');
       } else {
         setServerLive(false);
-        setLastCheckedLabel('Local fallback active');
+        setLastCheckedLabel(
+          created.isRateLimited
+            ? 'Server busy · Tap Check Status to retry'
+            : 'Local fallback active'
+        );
       }
     };
 
@@ -397,9 +373,6 @@ export const PaymentProcessPage: React.FC<PaymentProcessPageProps> = ({
 
     return () => {
       cancelled = true;
-      if (es) {
-        es.close();
-      }
     };
   }, [orderId, memberId, amount, selectedGateway?.id, countdownSeconds, applyServerOrderState]);
 
