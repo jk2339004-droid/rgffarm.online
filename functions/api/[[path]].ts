@@ -383,6 +383,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
           'idx_rgf_members_lower_id',
           'idx_rgf_members_lower_email',
           'idx_rgf_members_phone',
+          'idx_rgf_members_updated_at',
           'idx_rgf_requests_lower_user_id',
           'idx_rgf_requests_status',
           'idx_rgf_support_lower_user_id',
@@ -390,7 +391,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
         )`
       )
       .first<{ c: number }>();
-    if ((Number(idxRow?.c) || 0) >= 7) {
+    if ((Number(idxRow?.c) || 0) >= 8) {
       schemaReady = true;
       return;
     }
@@ -398,6 +399,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_id ON rgf_members (LOWER(id))`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_email ON rgf_members (LOWER(email))`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_phone ON rgf_members (phone)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_updated_at ON rgf_members (updated_at_ms DESC)`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_lower_user_id ON rgf_requests (LOWER(user_id))`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC)`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_lower_user_id ON rgf_support_messages (LOWER(user_id), created_at_ms ASC)`),
@@ -453,6 +455,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_id ON rgf_members (LOWER(id))`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_lower_email ON rgf_members (LOWER(email))`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_phone ON rgf_members (phone)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_members_updated_at ON rgf_members (updated_at_ms DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_lower_user_id ON rgf_requests (LOWER(user_id))`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_requests_status ON rgf_requests (status, updated_at_ms DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_rgf_support_lower_user_id ON rgf_support_messages (LOWER(user_id), created_at_ms ASC)`),
